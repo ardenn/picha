@@ -1,0 +1,3 @@
+/target
+dev/immich/data/
+dev/.env.test

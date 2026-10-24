@@ -1,0 +1,10 @@
+[package]
+name = "picha-app"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+gtk.workspace = true
+
+[lints]
+workspace = true
