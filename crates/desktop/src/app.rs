@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use adw::prelude::*;
 use picha_core::{
-    ServerName,
+    ServerId,
     connection::find_connection,
     immich::{Client, ImmichError},
     sync::{Summary, SyncEvent, sync},
@@ -49,7 +49,7 @@ pub enum TaskMessage {
 #[relm4::component(pub)]
 impl Component for App {
     /// The server to use, instead of the default one.
-    type Init = Option<ServerName>;
+    type Init = Option<ServerId>;
     type Input = Input;
     type Output = ();
     type CommandOutput = TaskMessage;
@@ -139,7 +139,7 @@ impl Component for App {
     }
 
     fn init(
-        name: Self::Init,
+        id: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -150,7 +150,7 @@ impl Component for App {
             progress: Progress::default(),
         };
         // In the background, because the keyring may stop to ask for its password.
-        sender.oneshot_command(async { TaskMessage::Connected(connect(name).await) });
+        sender.oneshot_command(async { TaskMessage::Connected(connect(id).await) });
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -224,8 +224,8 @@ impl App {
 }
 
 /// Finds the server to use and its key. The server itself is first contacted by a sync.
-async fn connect(name: Option<ServerName>) -> anyhow::Result<Server> {
-    let connection = find_connection(name.as_ref()).await?;
+async fn connect(id: Option<ServerId>) -> anyhow::Result<Server> {
+    let connection = find_connection(id.as_ref()).await?;
     Ok(Server {
         label: format!("{} ({})", connection.name, connection.address),
         client: Client::new(&connection.address, connection.api_key.as_str())?,

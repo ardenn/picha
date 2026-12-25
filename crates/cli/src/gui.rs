@@ -9,20 +9,20 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use picha_core::ServerName;
+use picha_core::ServerId;
 
 const PROGRAM: &str = "picha-desktop";
 const HINT: &str = "To sync from the terminal, use `picha sync <folder>`.";
 
-/// Starts the GUI and returns without waiting for it to close. It uses the default server unless one is named.
-pub fn open(server: Option<&ServerName>) -> anyhow::Result<()> {
+/// Starts the GUI and returns without waiting for it to close. It uses the default server unless one is given.
+pub fn open(server: Option<&ServerId>) -> anyhow::Result<()> {
     if !has_display() {
         bail!("there is no display to open the Picha GUI on. {HINT}");
     }
     let this_program = env::current_exe().context("could not find where picha is installed")?;
     let mut command = Command::new(locate(&this_program));
-    if let Some(name) = server {
-        command.args(["--server", &name.to_string()]);
+    if let Some(id) = server {
+        command.args(["--server", &id.to_string()]);
     }
     let started = command
         .stdin(Stdio::null())

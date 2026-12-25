@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::{
-    ServerName,
+    ServerId,
     config::{self, Config, ConfigError, ServerConfig, UnknownServer},
     connection::{Connection, api_key_from_env},
     keyring::{KeyringError, delete_api_key, save_api_key},
@@ -11,17 +11,14 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
-    #[error("there is already a server called `{0}`; change it with `picha server edit {0}`")]
-    AlreadyExists(ServerName),
+    #[error("there is already a server with the ID `{0}`; change it with `picha server edit {0}`")]
+    AlreadyExists(ServerId),
     #[error(transparent)]
     Unknown(#[from] UnknownServer),
-    #[error("`{0}` is the default server; choose another with `picha server default <name>` first")]
-    IsDefault(ServerName),
-    #[error("could not save the API key; {} can be set instead", name.api_key_variable())]
-    SaveKey {
-        name: ServerName,
-        source: KeyringError,
-    },
+    #[error("`{0}` is the default server; choose another with `picha server default <id>` first")]
+    IsDefault(ServerId),
+    #[error("could not save the API key; {} can be set instead", id.api_key_variable())]
+    SaveKey { id: ServerId, source: KeyringError },
     #[error("could not delete the API key from the keyring")]
     DeleteKey(#[source] KeyringError),
     #[error(transparent)]
@@ -34,12 +31,12 @@ pub enum ServerError {
 ///
 /// # Errors
 ///
-/// Returns an error if the name is taken, or the key or settings can't be saved.
+/// Returns an error if the ID is taken, or the key or settings can't be saved.
 pub async fn add_server(connection: &Connection) -> Result<(), ServerError> {
     add_to(&config::default_path()?, connection, save_key).await
 }
 
-/// Replaces the address and key of the server called `connection.name`. The connection isn't tested first.
+/// Replaces the name, address and key of the server with the ID `connection.id`. The connection isn't tested first.
 ///
 /// The key goes in the keyring, unless it is given by the server's environment variable.
 ///
@@ -50,30 +47,30 @@ pub async fn edit_server(connection: &Connection) -> Result<(), ServerError> {
     edit_in(&config::default_path()?, connection, save_key).await
 }
 
-/// Makes the server called `name` the default.
+/// Makes this server the default.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no such server, or the settings can't be saved.
-pub fn set_default_server(name: &ServerName) -> Result<(), ServerError> {
-    set_default_in(&config::default_path()?, name)
+pub fn set_default_server(id: &ServerId) -> Result<(), ServerError> {
+    set_default_in(&config::default_path()?, id)
 }
 
-/// Removes the server called `name`, and its key. The default can only be removed if it is the only server.
+/// Removes a server and its key. The default can only be removed if it is the only server.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no such server, or its key or the settings can't be changed.
-pub async fn remove_server(name: &ServerName) -> Result<(), ServerError> {
-    let delete_key = async |name: &ServerName| ignore_no_keyring(delete_api_key(name).await);
-    remove_from(&config::default_path()?, name, delete_key).await
+pub async fn remove_server(id: &ServerId) -> Result<(), ServerError> {
+    let delete_key = async |id: &ServerId| ignore_no_keyring(delete_api_key(id).await);
+    remove_from(&config::default_path()?, id, delete_key).await
 }
 
 async fn save_key(new: &Connection) -> Result<(), KeyringError> {
-    if api_key_from_env(&new.name).is_some() {
+    if api_key_from_env(&new.id).is_some() {
         return Ok(());
     }
-    save_api_key(&new.name, &new.api_key).await
+    save_api_key(&new.id, &new.api_key).await
 }
 
 /// Without a keyring there is no key to delete.
@@ -84,25 +81,31 @@ fn ignore_no_keyring(result: Result<(), KeyringError>) -> Result<(), ServerError
     }
 }
 
+fn server_config(connection: &Connection) -> ServerConfig {
+    ServerConfig {
+        name: connection.name.clone(),
+        url: connection.address.to_string(),
+    }
+}
+
 async fn add_to(
     config_path: &Path,
     new: &Connection,
     save_key: impl AsyncFnOnce(&Connection) -> Result<(), KeyringError>,
 ) -> Result<(), ServerError> {
     let mut config = Config::load(config_path)?;
-    let name = &new.name;
-    if config.servers.contains_key(name) {
-        return Err(ServerError::AlreadyExists(name.clone()));
+    let id = &new.id;
+    if config.servers.contains_key(id) {
+        return Err(ServerError::AlreadyExists(id.clone()));
     }
     if config.servers.is_empty() {
-        config.default = Some(name.clone());
+        config.default = Some(id.clone());
     }
-    let url = new.address.to_string();
-    config.servers.insert(name.clone(), ServerConfig { url });
+    config.servers.insert(id.clone(), server_config(new));
 
     // The key goes first, so that a server is never set up without one.
     save_key(new).await.map_err(|source| ServerError::SaveKey {
-        name: name.clone(),
+        id: id.clone(),
         source,
     })?;
     config.save(config_path)?;
@@ -115,45 +118,42 @@ async fn edit_in(
     save_key: impl AsyncFnOnce(&Connection) -> Result<(), KeyringError>,
 ) -> Result<(), ServerError> {
     let mut config = Config::load(config_path)?;
-    config.server(&new.name)?;
-    let url = new.address.to_string();
-    config
-        .servers
-        .insert(new.name.clone(), ServerConfig { url });
+    config.server(&new.id)?;
+    config.servers.insert(new.id.clone(), server_config(new));
 
     save_key(new).await.map_err(|source| ServerError::SaveKey {
-        name: new.name.clone(),
+        id: new.id.clone(),
         source,
     })?;
     config.save(config_path)?;
     Ok(())
 }
 
-fn set_default_in(config_path: &Path, name: &ServerName) -> Result<(), ServerError> {
+fn set_default_in(config_path: &Path, id: &ServerId) -> Result<(), ServerError> {
     let mut config = Config::load(config_path)?;
-    config.server(name)?;
-    config.default = Some(name.clone());
+    config.server(id)?;
+    config.default = Some(id.clone());
     config.save(config_path)?;
     Ok(())
 }
 
 async fn remove_from(
     config_path: &Path,
-    name: &ServerName,
-    delete_key: impl AsyncFnOnce(&ServerName) -> Result<(), ServerError>,
+    id: &ServerId,
+    delete_key: impl AsyncFnOnce(&ServerId) -> Result<(), ServerError>,
 ) -> Result<(), ServerError> {
     let mut config = Config::load(config_path)?;
-    config.server(name)?;
-    if config.default.as_ref() == Some(name) {
+    config.server(id)?;
+    if config.default.as_ref() == Some(id) {
         if config.servers.len() > 1 {
-            return Err(ServerError::IsDefault(name.clone()));
+            return Err(ServerError::IsDefault(id.clone()));
         }
         config.default = None;
     }
-    config.servers.remove(name);
+    config.servers.remove(id);
 
     // The key goes first: if that fails, the server is still listed and can be removed again.
-    delete_key(name).await?;
+    delete_key(id).await?;
     config.save(config_path)?;
     Ok(())
 }
@@ -176,14 +176,15 @@ mod tests {
         (folder, path)
     }
 
-    fn name(text: &str) -> ServerName {
+    fn id(text: &str) -> ServerId {
         text.parse().unwrap()
     }
 
-    fn connection(name: &str) -> Connection {
+    fn connection(id: &str) -> Connection {
         Connection {
-            name: name.parse().unwrap(),
-            address: format!("https://{name}.example.com").parse().unwrap(),
+            id: id.parse().unwrap(),
+            name: id.to_uppercase(),
+            address: format!("https://{id}.example.com").parse().unwrap(),
             api_key: ApiKey::new("key".to_owned()),
         }
     }
@@ -215,7 +216,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.toml");
         add_to(&path, &connection("home"), saved).await.unwrap();
-        // `locked` would give another error, if the key were saved before checking the name.
+        // `locked` would give another error, if the key were saved before checking the id.
         let result = add_to(&path, &connection("home"), locked).await;
         assert!(matches!(result, Err(ServerError::AlreadyExists(_))));
     }
@@ -233,19 +234,15 @@ mod tests {
     async fn edits_only_the_named_server() {
         let (_folder, path) = two_servers().await;
         let mut new = connection("test");
+        new.name = "New name".to_owned();
         new.address = "https://new.example.com".parse().unwrap();
         edit_in(&path, &new, saved).await.unwrap();
 
         let config = Config::load(&path).unwrap();
-        assert_eq!(
-            config.servers[&name("test")].url,
-            "https://new.example.com/"
-        );
-        assert_eq!(
-            config.servers[&name("home")].url,
-            "https://home.example.com/"
-        );
-        assert_eq!(config.default, Some(name("home")));
+        assert_eq!(config.servers[&id("test")].url, "https://new.example.com/");
+        assert_eq!(config.servers[&id("home")].url, "https://home.example.com/");
+        assert_eq!(config.servers[&id("test")].name, "New name");
+        assert_eq!(config.default, Some(id("home")));
     }
 
     #[tokio::test]
@@ -262,20 +259,20 @@ mod tests {
     #[tokio::test]
     async fn changes_the_default() {
         let (_folder, path) = two_servers().await;
-        set_default_in(&path, &name("test")).unwrap();
-        assert_eq!(Config::load(&path).unwrap().default, Some(name("test")));
+        set_default_in(&path, &id("test")).unwrap();
+        assert_eq!(Config::load(&path).unwrap().default, Some(id("test")));
     }
 
     #[tokio::test]
     async fn the_default_is_removed_last() {
         let (_folder, path) = two_servers().await;
-        let result = remove_from(&path, &name("home"), async |_| panic!("deleted a key")).await;
+        let result = remove_from(&path, &id("home"), async |_| panic!("deleted a key")).await;
         assert!(matches!(result, Err(ServerError::IsDefault(_))));
 
-        remove_from(&path, &name("test"), async |_| Ok(()))
+        remove_from(&path, &id("test"), async |_| Ok(()))
             .await
             .unwrap();
-        remove_from(&path, &name("home"), async |_| Ok(()))
+        remove_from(&path, &id("home"), async |_| Ok(()))
             .await
             .unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
@@ -284,13 +281,13 @@ mod tests {
     #[tokio::test]
     async fn a_server_stays_if_its_key_is_not_deleted() {
         let (_folder, path) = two_servers().await;
-        let fail = async |_: &ServerName| Err(ServerError::DeleteKey(KeyringError::Locked));
-        remove_from(&path, &name("test"), fail).await.unwrap_err();
+        let fail = async |_: &ServerId| Err(ServerError::DeleteKey(KeyringError::Locked));
+        remove_from(&path, &id("test"), fail).await.unwrap_err();
         assert!(
             Config::load(&path)
                 .unwrap()
                 .servers
-                .contains_key(&name("test"))
+                .contains_key(&id("test"))
         );
     }
 
@@ -299,9 +296,9 @@ mod tests {
         let (_folder, path) = two_servers().await;
         let edited = edit_in(&path, &connection("tset"), saved).await;
         assert!(matches!(edited, Err(ServerError::Unknown(_))));
-        let chosen = set_default_in(&path, &name("tset"));
+        let chosen = set_default_in(&path, &id("tset"));
         assert!(matches!(chosen, Err(ServerError::Unknown(_))));
-        let removed = remove_from(&path, &name("tset"), async |_| Ok(())).await;
+        let removed = remove_from(&path, &id("tset"), async |_| Ok(())).await;
         assert!(matches!(removed, Err(ServerError::Unknown(_))));
     }
 }

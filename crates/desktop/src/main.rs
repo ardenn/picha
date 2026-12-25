@@ -8,7 +8,7 @@ use adw::{
     prelude::*,
 };
 use clap::Parser;
-use picha_core::ServerName;
+use picha_core::ServerId;
 use relm4::{RelmApp, adw};
 
 use crate::app::App;
@@ -19,14 +19,14 @@ const APP_ID: &str = "dev.makalila.Picha";
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Name of the server to use, instead of the default one.
-    #[arg(long, value_name = "NAME")]
-    server: Option<ServerName>,
+    /// ID of the server to use, instead of the default one.
+    #[arg(long, value_name = "ID")]
+    server: Option<ServerId>,
 }
 
 fn main() {
     let args = Args::parse();
-    // An open window may be using another server, so naming a server always opens a new one.
+    // An open window may be using another server, so giving a server always opens a new one.
     let flags = if args.server.is_some() {
         ApplicationFlags::NON_UNIQUE
     } else if show_open_window() {

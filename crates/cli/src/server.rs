@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use picha_core::{
-    ServerName,
-    config::{self, Config},
+    ServerId,
+    config::{self, Config, ServerConfig},
     connection::{Connection, api_key_from_env, find_connection},
     immich::{Client, Url, User, parse_address},
     keyring::{ApiKey, check_keyring, load_api_key},
@@ -16,33 +16,43 @@ use picha_core::{
 };
 
 /// Asks for a server's details, and saves them if Immich accepts them.
-pub async fn add(name: Option<ServerName>) -> anyhow::Result<()> {
-    let name = match name {
-        Some(name) => name,
-        None => ask("Name for this server, such as home: ")?.parse()?,
+pub async fn add() -> anyhow::Result<()> {
+    let config = Config::load(&config::default_path()?)?;
+    let name = ask("Name for this server, such as Home: ")?;
+    if name.is_empty() {
+        bail!("no name was entered");
+    }
+    let suggested = config.suggest_id(&name);
+    let answer = ask(&format!(
+        "ID to use in commands (leave blank for {suggested}): "
+    ))?;
+    let id = if answer.is_empty() {
+        suggested
+    } else {
+        answer.parse()?
     };
     // `add_server` checks this too, but only after all the questions.
-    let config = Config::load(&config::default_path()?)?;
-    if config.servers.contains_key(&name) {
-        bail!(ServerError::AlreadyExists(name));
+    if config.servers.contains_key(&id) {
+        bail!(ServerError::AlreadyExists(id));
     }
 
-    let given_key = api_key_from_env(&name);
+    let given_key = api_key_from_env(&id);
     if given_key.is_none() {
-        check_can_save_key(&name).await?;
+        check_can_save_key(&id).await?;
     }
 
     let address = parse_address(&ask("Immich address: ")?)?;
     warn_if_exposed(&address);
     let api_key = match given_key {
         Some(key) => {
-            println!("Using the API key in {}.", name.api_key_variable());
+            println!("Using the API key in {}.", id.api_key_variable());
             key
         }
         None => ask_for_key()?,
     };
 
     let connection = Connection {
+        id,
         name,
         address,
         api_key,
@@ -51,33 +61,40 @@ pub async fn add(name: Option<ServerName>) -> anyhow::Result<()> {
     add_server(&connection).await?;
     println!("Connected as {}.", describe(&user));
     let role = if config.servers.is_empty() {
-        " as the default server"
+        ", the default server"
     } else {
         ""
     };
-    println!("Saved `{}`{role}.", connection.name);
+    println!("Saved {} as `{}`{role}.", connection.name, connection.id);
     Ok(())
 }
 
 /// Asks for a server's details again, keeping what is left blank, and saves them if Immich accepts them.
-pub async fn edit(name: ServerName) -> anyhow::Result<()> {
+pub async fn edit(id: ServerId) -> anyhow::Result<()> {
     let config = Config::load(&config::default_path()?)?;
-    let old = &config.server(&name)?.url;
-    let given_key = api_key_from_env(&name);
+    let server = config.server(&id)?;
+    let old = &server.url;
+    let given_key = api_key_from_env(&id);
     if given_key.is_none() {
-        check_can_save_key(&name).await?;
+        check_can_save_key(&id).await?;
     }
 
+    let answer = ask(&format!("Name (leave blank to keep {}): ", server.name))?;
+    let name = if answer.is_empty() {
+        server.name.clone()
+    } else {
+        answer
+    };
     let answer = ask(&format!("Immich address (leave blank to keep {old}): "))?;
     let address = parse_address(if answer.is_empty() { old } else { &answer })?;
     warn_if_exposed(&address);
     let saved_key = match given_key {
         Some(_) => None,
-        None => load_api_key(&name).await?,
+        None => load_api_key(&id).await?,
     };
     let api_key = match (given_key, saved_key) {
         (Some(key), _) => {
-            println!("Using the API key in {}.", name.api_key_variable());
+            println!("Using the API key in {}.", id.api_key_variable());
             key
         }
         (None, Some(saved)) => {
@@ -88,6 +105,7 @@ pub async fn edit(name: ServerName) -> anyhow::Result<()> {
     };
 
     let connection = Connection {
+        id,
         name,
         address,
         api_key,
@@ -95,21 +113,21 @@ pub async fn edit(name: ServerName) -> anyhow::Result<()> {
     let user = test(&connection).await?;
     edit_server(&connection).await?;
     println!("Connected as {}.", describe(&user));
-    println!("Saved `{}`.", connection.name);
+    println!("Saved {} (`{}`).", connection.name, connection.id);
     Ok(())
 }
 
-/// Chooses the server to use when none is named.
-pub fn set_default(name: &ServerName) -> anyhow::Result<()> {
-    set_default_server(name)?;
-    println!("`{name}` is now the default server.");
+/// Chooses the server to use when none is given.
+pub fn set_default(id: &ServerId) -> anyhow::Result<()> {
+    set_default_server(id)?;
+    println!("`{id}` is now the default server.");
     Ok(())
 }
 
 /// Removes a server and its key.
-pub async fn remove(name: &ServerName) -> anyhow::Result<()> {
-    remove_server(name).await?;
-    println!("Removed `{name}`.");
+pub async fn remove(id: &ServerId) -> anyhow::Result<()> {
+    remove_server(id).await?;
+    println!("Removed `{id}`.");
     Ok(())
 }
 
@@ -118,20 +136,47 @@ pub fn list() -> anyhow::Result<()> {
     let config = Config::load(&config::default_path()?)?;
     if config.servers.is_empty() {
         println!("No servers are set up. Add one with `picha server add`.");
+        return Ok(());
     }
-    let names = config.servers.keys().map(|name| name.to_string().len());
-    let width = names.max().unwrap_or(0);
-    for (name, server) in &config.servers {
-        let is_default = config.default.as_ref() == Some(name);
-        let mark = if is_default { "  (default)" } else { "" };
-        println!("{name:width$}  {}{mark}", server.url);
+    let mut rows = vec![["ID", "NAME", "ADDRESS", "DEFAULT"].map(str::to_owned)];
+    for (id, ServerConfig { name, url }) in &config.servers {
+        let is_default = config.default.as_ref() == Some(id);
+        let default = if is_default { "yes" } else { "" };
+        rows.push([
+            id.to_string(),
+            name.clone(),
+            url.clone(),
+            default.to_owned(),
+        ]);
     }
+    print!("{}", format_table(&rows));
     Ok(())
 }
 
+/// Lines up the columns, with two spaces between them.
+fn format_table<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut widths = [0; N];
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            // Characters rather than bytes, as names can contain accents.
+            *width = cell.chars().count().max(*width);
+        }
+    }
+    let mut table = String::new();
+    for row in rows {
+        let cells = row.iter().zip(widths);
+        let padded: Vec<_> = cells
+            .map(|(cell, width)| format!("{cell:width$}"))
+            .collect();
+        table.push_str(padded.join("  ").trim_end());
+        table.push('\n');
+    }
+    table
+}
+
 /// Connects to a server, and shows whose API key is used.
-pub async fn show_status(name: Option<&ServerName>) -> anyhow::Result<()> {
-    let connection = find_connection(name).await?;
+pub async fn show_status(id: Option<&ServerId>) -> anyhow::Result<()> {
+    let connection = find_connection(id).await?;
     println!("Server: {} ({})", connection.name, connection.address);
     let user = test(&connection).await?;
     println!("User: {}", describe(&user));
@@ -145,9 +190,9 @@ async fn test(connection: &Connection) -> anyhow::Result<User> {
 }
 
 /// Called before asking for a key, so that nobody types one in for nothing.
-async fn check_can_save_key(name: &ServerName) -> anyhow::Result<()> {
+async fn check_can_save_key(id: &ServerId) -> anyhow::Result<()> {
     check_keyring().await.with_context(|| {
-        let variable = name.api_key_variable();
+        let variable = id.api_key_variable();
         format!("the API key can't be saved; set {variable} to the key, then run this again")
     })
 }
@@ -211,6 +256,17 @@ fn describe(user: &User) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_up_table_columns() {
+        let rows = [
+            ["ID", "NAME", "DEFAULT"],
+            ["a", "Café", "yes"],
+            ["b-2", "X", ""],
+        ];
+        let table = format_table(&rows.map(|row| row.map(str::to_owned)));
+        assert_eq!(table, "ID   NAME  DEFAULT\na    Café  yes\nb-2  X\n");
+    }
 
     #[test]
     fn only_plain_http_to_another_computer_is_exposed() {

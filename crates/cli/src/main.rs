@@ -10,7 +10,7 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use picha_core::{
-    ServerName,
+    ServerId,
     connection::find_connection,
     immich::Client,
     sync::{SkipReason, SyncEvent, sync},
@@ -22,9 +22,9 @@ use tokio::sync::mpsc::{self, Receiver};
 // Makes `picha --server test sync` an error. The option is only for the GUI there, and `sync` has its own.
 #[command(name = "picha", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Name of the server to open the GUI on, instead of the default one.
-    #[arg(long, value_name = "NAME")]
-    server: Option<ServerName>,
+    /// ID of the server to open the GUI on, instead of the default one.
+    #[arg(long, value_name = "ID")]
+    server: Option<ServerId>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -33,14 +33,14 @@ struct Cli {
 enum Command {
     /// Upload the photos and videos in a folder that Immich doesn't have yet.
     ///
-    /// The server's API key comes from the desktop's keyring, unless an environment variable named after the server is
+    /// The server's API key comes from the desktop's keyring, unless an environment variable for that server is
     /// set, such as `PICHA_IMMICH_API_KEY_HOME` for `home`.
     Sync {
         /// Folder to upload, including its subfolders.
         folder: PathBuf,
-        /// Name of the server to use, instead of the default one.
-        #[arg(long, value_name = "NAME")]
-        server: Option<ServerName>,
+        /// ID of the server to use, instead of the default one.
+        #[arg(long, value_name = "ID")]
+        server: Option<ServerId>,
     },
     /// Set up the Immich servers to use.
     #[command(subcommand)]
@@ -51,27 +51,24 @@ enum Command {
 enum ServerCommand {
     /// Add a server, and save its API key in the desktop's keyring.
     ///
-    /// Asks for the address and key, and saves them once Immich has accepted them. The first server added becomes the
-    /// default. If the server's own environment variable is set, such as `PICHA_IMMICH_API_KEY_HOME` for `home`, that
+    /// Asks for a name, an ID to use in commands, the address and the key, and saves them once Immich has accepted them.
+    /// The first server added becomes the default. If the server's own environment variable is set, such as `PICHA_IMMICH_API_KEY_HOME` for `home`, that
     /// key is used and is not saved.
-    Add {
-        /// Name for the server, such as `home`.
-        name: Option<ServerName>,
-    },
+    Add,
     /// List the servers.
     List,
-    /// Change a server's address or API key.
+    /// Change a server's name, address or API key. Its ID stays the same.
     ///
-    /// Asks for both again, keeping what is left blank, and saves them once Immich has accepted them.
-    Edit { name: ServerName },
-    /// Choose the server to use when none is named.
-    Default { name: ServerName },
+    /// Asks for each again, keeping what is left blank, and saves them once Immich has accepted them.
+    Edit { id: ServerId },
+    /// Choose the server to use when none is given.
+    Default { id: ServerId },
     /// Remove a server, and delete its API key from the keyring.
-    Remove { name: ServerName },
+    Remove { id: ServerId },
     /// Check the connection to a server, and show whose API key is used.
     Status {
-        /// Name of the server, instead of the default one.
-        name: Option<ServerName>,
+        /// ID of the server, instead of the default one.
+        id: Option<ServerId>,
     },
 }
 
@@ -82,12 +79,12 @@ async fn main() -> anyhow::Result<ExitCode> {
         Some(Command::Sync { folder, server }) => run_sync(&folder, server.as_ref()).await,
         Some(Command::Server(command)) => {
             match command {
-                ServerCommand::Add { name } => server::add(name).await?,
+                ServerCommand::Add => server::add().await?,
                 ServerCommand::List => server::list()?,
-                ServerCommand::Edit { name } => server::edit(name).await?,
-                ServerCommand::Default { name } => server::set_default(&name)?,
-                ServerCommand::Remove { name } => server::remove(&name).await?,
-                ServerCommand::Status { name } => server::show_status(name.as_ref()).await?,
+                ServerCommand::Edit { id } => server::edit(id).await?,
+                ServerCommand::Default { id } => server::set_default(&id)?,
+                ServerCommand::Remove { id } => server::remove(&id).await?,
+                ServerCommand::Status { id } => server::show_status(id.as_ref()).await?,
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -98,7 +95,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
-async fn run_sync(folder: &Path, server: Option<&ServerName>) -> anyhow::Result<ExitCode> {
+async fn run_sync(folder: &Path, server: Option<&ServerId>) -> anyhow::Result<ExitCode> {
     let connection = find_connection(server).await?;
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
 

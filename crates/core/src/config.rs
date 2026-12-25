@@ -11,7 +11,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::ServerName;
+use crate::ServerId;
 
 /// The contents of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,13 +19,15 @@ use crate::ServerName;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The server to use unless another is asked for. The first server added becomes the default.
-    pub default: Option<ServerName>,
-    pub servers: BTreeMap<ServerName, ServerConfig>,
+    pub default: Option<ServerId>,
+    pub servers: BTreeMap<ServerId, ServerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// What the server is called on screen. Can be anything, and can change.
+    pub name: String,
     /// Address of the Immich server.
     pub url: String,
 }
@@ -46,9 +48,9 @@ pub enum ConfigError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("there is no server called `{name}`; the servers set up are: {}", if known.is_empty() { "none" } else { known })]
+#[error("there is no server with the ID `{id}`; the IDs set up are: {}", if known.is_empty() { "none" } else { known })]
 pub struct UnknownServer {
-    name: ServerName,
+    id: ServerId,
     known: String,
 }
 
@@ -83,19 +85,32 @@ impl Config {
         })
     }
 
-    /// Returns the server called `name`.
+    /// Returns the server with this ID.
     ///
     /// # Errors
     ///
     /// Returns an error that lists the known servers if there is no such server.
-    pub fn server(&self, name: &ServerName) -> Result<&ServerConfig, UnknownServer> {
-        self.servers.get(name).ok_or_else(|| {
-            let names: Vec<_> = self.servers.keys().map(ToString::to_string).collect();
+    pub fn server(&self, id: &ServerId) -> Result<&ServerConfig, UnknownServer> {
+        self.servers.get(id).ok_or_else(|| {
+            let ids: Vec<_> = self.servers.keys().map(ToString::to_string).collect();
             UnknownServer {
-                name: name.clone(),
-                known: names.join(", "),
+                id: id.clone(),
+                known: ids.join(", "),
             }
         })
+    }
+
+    /// Makes an ID from a new server's name, adding a number if it is taken.
+    #[must_use]
+    pub fn suggest_id(&self, name: &str) -> ServerId {
+        let first = ServerId::from_name(name);
+        let mut id = first.clone();
+        let mut number = 2;
+        while self.servers.contains_key(&id) {
+            id = ServerId::from_name(&format!("{first}-{number}"));
+            number += 1;
+        }
+        id
     }
 
     /// Writes the settings to `path`, creating its folder if needed. Comments in an existing file are lost.
@@ -143,8 +158,9 @@ mod tests {
 
     /// Settings with one server, `home`, which is the default.
     fn with_url(url: &str) -> Config {
-        let home: ServerName = "home".parse().unwrap();
+        let home: ServerId = "home".parse().unwrap();
         let server = ServerConfig {
+            name: "Home".to_owned(),
             url: url.to_owned(),
         };
         Config {
@@ -163,7 +179,7 @@ mod tests {
     #[test]
     fn reads_a_file_written_by_hand() {
         let (_folder, path) = config_file(
-            "# Mine\ndefault = 'home'\n[servers.home]\nurl = 'https://photos.example.com'\n",
+            "# Mine\ndefault = 'home'\n[servers.home]\nname = 'Home'\nurl = 'https://photos.example.com'\n",
         );
         let config = Config::load(&path).unwrap();
         assert_eq!(config, with_url("https://photos.example.com"));
@@ -206,10 +222,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_server_name_that_is_not_allowed() {
-        let (_folder, path) = config_file("[servers.Home]\nurl = 'http://host'\n");
+    fn rejects_a_server_id_that_is_not_allowed() {
+        let (_folder, path) = config_file("[servers.Home]\nname = 'Home'\nurl = 'http://host'\n");
         let error = Config::load(&path).unwrap_err();
         let cause = error.source().unwrap().to_string();
-        assert!(cause.contains("`Home` can't be a server name"), "{cause}");
+        assert!(cause.contains("`Home` can't be a server ID"), "{cause}");
+    }
+
+    #[test]
+    fn suggests_an_id_that_is_not_taken() {
+        let mut config = with_url("http://host");
+        assert_eq!(config.suggest_id("Cabin").to_string(), "cabin");
+        assert_eq!(config.suggest_id("Home").to_string(), "home-2");
+
+        let server = config.servers[&"home".parse().unwrap()].clone();
+        config.servers.insert("home-2".parse().unwrap(), server);
+        assert_eq!(config.suggest_id("HOME").to_string(), "home-3");
     }
 }
