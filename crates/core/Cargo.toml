@@ -10,12 +10,13 @@ reqwest.workspace = true
 serde.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 walkdir.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
 
 [lints]
