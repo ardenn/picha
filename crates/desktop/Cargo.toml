@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 picha-core.workspace = true
 relm4.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }

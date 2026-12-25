@@ -46,7 +46,7 @@ pub enum ConfigError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("there is no server called `{name}`; the servers set up are: {known}")]
+#[error("there is no server called `{name}`; the servers set up are: {}", if known.is_empty() { "none" } else { known })]
 pub struct UnknownServer {
     name: ServerName,
     known: String,

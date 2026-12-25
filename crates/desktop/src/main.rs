@@ -3,22 +3,77 @@
 mod app;
 mod progress;
 
-use std::env;
-
-use anyhow::Context;
-use picha_core::immich::{Client, parse_address};
-use relm4::RelmApp;
+use adw::{
+    gio::{self, ApplicationFlags},
+    prelude::*,
+};
+use clap::Parser;
+use picha_core::ServerName;
+use relm4::{RelmApp, adw};
 
 use crate::app::App;
 
-fn main() {
-    RelmApp::new("dev.makalila.Picha").run::<App>(connect());
+const APP_ID: &str = "dev.makalila.Picha";
+
+/// The Picha GUI.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Name of the server to use, instead of the default one.
+    #[arg(long, value_name = "NAME")]
+    server: Option<ServerName>,
 }
 
-/// Prepares a client from the `PICHA_IMMICH_URL` and `PICHA_IMMICH_API_KEY` environment variables.
-fn connect() -> anyhow::Result<Client> {
-    let address = env::var("PICHA_IMMICH_URL").context("could not read PICHA_IMMICH_URL")?;
-    let api_key =
-        env::var("PICHA_IMMICH_API_KEY").context("could not read PICHA_IMMICH_API_KEY")?;
-    Ok(Client::new(&parse_address(&address)?, &api_key)?)
+fn main() {
+    let args = Args::parse();
+    // An open window may be using another server, so naming a server always opens a new one.
+    let flags = if args.server.is_some() {
+        ApplicationFlags::NON_UNIQUE
+    } else if show_open_window() {
+        return;
+    } else {
+        ApplicationFlags::default()
+    };
+    let app = adw::Application::new(Some(APP_ID), flags);
+    // Sent when Picha is opened again.
+    app.connect_activate(|app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+        }
+    });
+    RelmApp::from_app(app)
+        // The arguments are already handled, and GTK would reject `--server`.
+        .with_args(Vec::new())
+        .run::<App>(args.server);
+}
+
+/// Brings the window of a Picha that is already open to the front. Returns whether there was one.
+///
+/// GTK does this by itself, but Relm4 0.11 then never lets the second program exit.
+fn show_open_window() -> bool {
+    // With this flag, registering fails if the application isn't already running.
+    let running = gio::Application::new(Some(APP_ID), ApplicationFlags::IS_LAUNCHER);
+    let is_registered = running.register(gio::Cancellable::NONE).is_ok();
+    // It also succeeds when there is no message bus to ask.
+    if !is_registered || !running.is_remote() {
+        return false;
+    }
+    running.activate();
+    // The request is sent in the background, so exiting straight away could lose it.
+    if let Some(connection) = running.dbus_connection() {
+        let _ = connection.flush_sync(gio::Cancellable::NONE);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn command_line_is_well_formed() {
+        Args::command().debug_assert();
+    }
 }

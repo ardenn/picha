@@ -19,8 +19,12 @@ use tokio::sync::mpsc::{self, Receiver};
 
 /// A desktop companion for Immich. Without a command, opens the GUI.
 #[derive(Parser)]
-#[command(name = "picha", version)]
+// Makes `picha --server test sync` an error. The option is only for the GUI there, and `sync` has its own.
+#[command(name = "picha", version, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Name of the server to open the GUI on, instead of the default one.
+    #[arg(long, value_name = "NAME")]
+    server: Option<ServerName>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -73,7 +77,8 @@ enum ServerCommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    match cli.command {
         Some(Command::Sync { folder, server }) => run_sync(&folder, server.as_ref()).await,
         Some(Command::Server(command)) => {
             match command {
@@ -87,7 +92,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         None => {
-            gui::open()?;
+            gui::open(cli.server.as_ref())?;
             Ok(ExitCode::SUCCESS)
         }
     }

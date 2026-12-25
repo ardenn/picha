@@ -1782,6 +1782,7 @@ name = "picha-desktop"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "clap",
  "picha-core",
  "relm4",
  "tokio",

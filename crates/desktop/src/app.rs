@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use adw::prelude::*;
 use picha_core::{
+    ServerName,
+    connection::find_connection,
     immich::{Client, ImmichError},
     sync::{Summary, SyncEvent, sync},
 };
@@ -13,11 +15,19 @@ use tokio::sync::mpsc;
 use crate::progress::Progress;
 
 pub struct App {
-    /// `None` if the server settings are missing or wrong.
-    client: Option<Client>,
+    /// `None` until the server and its key are found, or if they can't be.
+    server: Option<Server>,
     folder: Option<PathBuf>,
     is_syncing: bool,
     progress: Progress,
+}
+
+/// The server in use.
+#[derive(Debug)]
+pub struct Server {
+    /// Its name and address.
+    label: String,
+    client: Client,
 }
 
 /// What the person using the window can do.
@@ -28,19 +38,21 @@ pub enum Input {
     Sync,
 }
 
-/// What the sync running in the background sends back.
+/// What the work in the background sends back.
 #[derive(Debug)]
-pub enum SyncMessage {
+pub enum TaskMessage {
+    Connected(anyhow::Result<Server>),
     Event(SyncEvent),
     Finished(Result<Summary, ImmichError>),
 }
 
 #[relm4::component(pub)]
 impl Component for App {
-    type Init = anyhow::Result<Client>;
+    /// The server to use, instead of the default one.
+    type Init = Option<ServerName>;
     type Input = Input;
     type Output = ();
-    type CommandOutput = SyncMessage;
+    type CommandOutput = TaskMessage;
 
     view! {
         adw::ApplicationWindow {
@@ -58,6 +70,13 @@ impl Component for App {
                         set_spacing: 18,
 
                         adw::PreferencesGroup {
+                            adw::ActionRow {
+                                set_title: "Server",
+                                set_use_markup: false,
+                                #[watch]
+                                set_subtitle: model.server_label(),
+                            },
+
                             adw::ActionRow {
                                 set_title: "Folder",
                                 // Otherwise an `&` in a folder's name would be read as markup.
@@ -120,24 +139,18 @@ impl Component for App {
     }
 
     fn init(
-        client: Self::Init,
+        name: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let mut progress = Progress::default();
-        let client = match client {
-            Ok(client) => Some(client),
-            Err(error) => {
-                progress.status = format!("{error:#}");
-                None
-            }
-        };
         let model = App {
-            client,
+            server: None,
             folder: None,
             is_syncing: false,
-            progress,
+            progress: Progress::default(),
         };
+        // In the background, because the keyring may stop to ask for its password.
+        sender.oneshot_command(async { TaskMessage::Connected(connect(name).await) });
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -152,13 +165,15 @@ impl Component for App {
 
     fn update_cmd(
         &mut self,
-        message: SyncMessage,
+        message: TaskMessage,
         _sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         match message {
-            SyncMessage::Event(event) => self.progress.apply(event),
-            SyncMessage::Finished(result) => {
+            TaskMessage::Connected(Ok(server)) => self.server = Some(server),
+            TaskMessage::Connected(Err(error)) => self.progress.status = format!("{error:#}"),
+            TaskMessage::Event(event) => self.progress.apply(event),
+            TaskMessage::Finished(result) => {
                 self.is_syncing = false;
                 self.progress.status = match result {
                     Ok(summary) => format!(
@@ -173,6 +188,13 @@ impl Component for App {
 }
 
 impl App {
+    fn server_label(&self) -> &str {
+        match &self.server {
+            Some(server) => &server.label,
+            None => "Not connected",
+        }
+    }
+
     fn folder_name(&self) -> String {
         match &self.folder {
             Some(folder) => folder.display().to_string(),
@@ -181,14 +203,15 @@ impl App {
     }
 
     fn can_sync(&self) -> bool {
-        self.client.is_some() && self.folder.is_some() && !self.is_syncing
+        self.server.is_some() && self.folder.is_some() && !self.is_syncing
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
     fn start_sync(&mut self, sender: &ComponentSender<Self>) {
-        let (Some(client), Some(folder)) = (self.client.clone(), self.folder.clone()) else {
+        let (Some(server), Some(folder)) = (&self.server, self.folder.clone()) else {
             return;
         };
+        let client = server.client.clone();
         self.is_syncing = true;
         self.progress = Progress::default();
 
@@ -200,15 +223,24 @@ impl App {
     }
 }
 
-async fn run_sync(client: Client, folder: PathBuf, output: Sender<SyncMessage>) {
+/// Finds the server to use and its key. The server itself is first contacted by a sync.
+async fn connect(name: Option<ServerName>) -> anyhow::Result<Server> {
+    let connection = find_connection(name.as_ref()).await?;
+    Ok(Server {
+        label: format!("{} ({})", connection.name, connection.address),
+        client: Client::new(&connection.address, connection.api_key.as_str())?,
+    })
+}
+
+async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) {
     let (events, mut receiver) = mpsc::channel(100);
     let forward = async {
         while let Some(event) = receiver.recv().await {
-            output.emit(SyncMessage::Event(event));
+            output.emit(TaskMessage::Event(event));
         }
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, events), forward);
-    output.emit(SyncMessage::Finished(result));
+    output.emit(TaskMessage::Finished(result));
 }
 
 /// Shows the system's folder chooser. Nothing is sent if it is cancelled.
