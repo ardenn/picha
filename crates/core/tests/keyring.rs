@@ -3,6 +3,7 @@
 //! To run them: `cargo nextest run -p picha-core --test keyring --run-ignored only`
 
 use picha_core::{
+    ServerName,
     immich::Url,
     keyring::{ApiKey, delete_api_key, load_api_key, save_api_key},
 };
@@ -10,16 +11,20 @@ use picha_core::{
 #[tokio::test]
 #[ignore = "needs a desktop keyring"]
 async fn saves_replaces_and_deletes_a_key() {
-    let server: Url = "http://picha-test.invalid".parse().unwrap();
+    let name: ServerName = "picha-test".parse().unwrap();
+    let address: Url = "http://picha-test.invalid".parse().unwrap();
+    let other: Url = "http://picha-other.invalid".parse().unwrap();
     let key = |text: &str| ApiKey::new(text.to_owned());
 
-    save_api_key(&server, &key("first")).await.unwrap();
-    save_api_key(&server, &key("second")).await.unwrap();
-    let saved = load_api_key(&server).await;
+    save_api_key(&name, &address, &key("first")).await.unwrap();
+    save_api_key(&name, &address, &key("second")).await.unwrap();
+    let saved = load_api_key(&name, &address).await;
+    let elsewhere = load_api_key(&name, &other).await;
     // Deleted before checking anything, so that a failure doesn't leave the key behind.
-    delete_api_key(&server).await.unwrap();
-    let after_deleting = load_api_key(&server).await;
+    delete_api_key(&name, &address).await.unwrap();
+    let after_deleting = load_api_key(&name, &address).await;
 
     assert_eq!(saved.unwrap(), Some(key("second")));
+    assert_eq!(elsewhere.unwrap(), None);
     assert_eq!(after_deleting.unwrap(), None);
 }

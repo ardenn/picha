@@ -9,8 +9,9 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use picha_core::{
-    connection::{SERVER_VARIABLE, find_connection},
-    immich::{Client, Url, parse_address},
+    ServerName,
+    connection::find_connection,
+    immich::Client,
     sync::{SkipReason, SyncEvent, sync},
 };
 use tokio::sync::mpsc::{self, Receiver};
@@ -27,21 +28,21 @@ struct Cli {
 enum Command {
     /// Upload the photos and videos in a folder that Immich doesn't have yet.
     ///
-    /// Uses the saved server and API key. To use others, set the `PICHA_IMMICH_API_KEY` environment variable, and give
-    /// the server with `--server` or `PICHA_IMMICH_URL`.
+    /// The server's API key comes from the desktop's keyring, unless an environment variable named after the server is
+    /// set, such as `PICHA_IMMICH_API_KEY_HOME` for `home`.
     Sync {
         /// Folder to upload, including its subfolders.
         folder: PathBuf,
-        /// Address of the Immich server, such as `https://photos.example.com`.
-        #[arg(long, env = SERVER_VARIABLE, value_parser = parse_address)]
-        server: Option<Url>,
+        /// Name of the server to use, instead of the default one.
+        #[arg(long, value_name = "NAME")]
+        server: Option<ServerName>,
     },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     match Cli::parse().command {
-        Some(Command::Sync { folder, server }) => run_sync(&folder, server).await,
+        Some(Command::Sync { folder, server }) => run_sync(&folder, server.as_ref()).await,
         None => {
             gui::open()?;
             Ok(ExitCode::SUCCESS)
@@ -49,9 +50,9 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
-async fn run_sync(folder: &Path, server: Option<Url>) -> anyhow::Result<ExitCode> {
+async fn run_sync(folder: &Path, server: Option<&ServerName>) -> anyhow::Result<ExitCode> {
     let connection = find_connection(server).await?;
-    let client = Client::new(&connection.server, connection.api_key.as_str())?;
+    let client = Client::new(&connection.address, connection.api_key.as_str())?;
 
     let (sender, receiver) = mpsc::channel(100);
     let (result, ()) = tokio::join!(sync(&client, folder, sender), print_events(receiver));

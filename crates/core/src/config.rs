@@ -1,6 +1,7 @@
 //! Settings kept in a file between runs. The API key is not one of them, as the file isn't encrypted.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
@@ -10,19 +11,23 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::ServerName;
+
 /// The contents of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 // A misspelt setting is an error, rather than being ignored without a word.
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub server: ServerConfig,
+    /// The server to use unless another is asked for. The first server added becomes the default.
+    pub default: Option<ServerName>,
+    pub servers: BTreeMap<ServerName, ServerConfig>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Address of the Immich server, as entered.
-    pub url: Option<String>,
+    /// Address of the Immich server.
+    pub url: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,11 +114,15 @@ mod tests {
         (folder, path)
     }
 
+    /// Settings with one server, `home`, which is the default.
     fn with_url(url: &str) -> Config {
+        let home: ServerName = "home".parse().unwrap();
+        let server = ServerConfig {
+            url: url.to_owned(),
+        };
         Config {
-            server: ServerConfig {
-                url: Some(url.to_owned()),
-            },
+            default: Some(home.clone()),
+            servers: BTreeMap::from([(home, server)]),
         }
     }
 
@@ -126,14 +135,16 @@ mod tests {
 
     #[test]
     fn reads_a_file_written_by_hand() {
-        let (_folder, path) = config_file("# Home\n[server]\nurl = 'https://photos.example.com'\n");
+        let (_folder, path) = config_file(
+            "# Mine\ndefault = 'home'\n[servers.home]\nurl = 'https://photos.example.com'\n",
+        );
         let config = Config::load(&path).unwrap();
         assert_eq!(config, with_url("https://photos.example.com"));
     }
 
     #[test]
     fn missing_settings_are_left_unset() {
-        for text in ["", "[server]\n"] {
+        for text in ["", "[servers]\n"] {
             let (_folder, path) = config_file(text);
             assert_eq!(Config::load(&path).unwrap(), Config::default());
         }
@@ -161,9 +172,17 @@ mod tests {
 
     #[test]
     fn points_out_a_misspelt_setting() {
-        let (_folder, path) = config_file("[server]\nadress = 'http://host'\n");
+        let (_folder, path) = config_file("[servers.home]\nadress = 'http://host'\n");
         let error = Config::load(&path).unwrap_err();
         let cause = error.source().unwrap().to_string();
         assert!(cause.contains("adress"), "{cause}");
+    }
+
+    #[test]
+    fn rejects_a_server_name_that_is_not_allowed() {
+        let (_folder, path) = config_file("[servers.Home]\nurl = 'http://host'\n");
+        let error = Config::load(&path).unwrap_err();
+        let cause = error.source().unwrap().to_string();
+        assert!(cause.contains("`Home` can't be a server name"), "{cause}");
     }
 }
