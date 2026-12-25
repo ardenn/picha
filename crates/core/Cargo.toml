@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+sha1.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 
