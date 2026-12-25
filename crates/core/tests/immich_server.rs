@@ -12,12 +12,12 @@ use picha_core::{
 };
 
 fn client(api_key: &str) -> Client {
-    let server = env::var("IMMICH_URL").expect("IMMICH_URL is set");
+    let server = env::var("PICHA_IMMICH_URL").expect("PICHA_IMMICH_URL is set");
     Client::new(&server.parse().unwrap(), api_key).unwrap()
 }
 
 fn api_key() -> String {
-    env::var("IMMICH_API_KEY").expect("IMMICH_API_KEY is set")
+    env::var("PICHA_IMMICH_API_KEY").expect("PICHA_IMMICH_API_KEY is set")
 }
 
 #[tokio::test]

@@ -15,9 +15,10 @@ fn main() {
     RelmApp::new("dev.makalila.Picha").run::<App>(connect());
 }
 
-/// Prepares a client from the `IMMICH_URL` and `IMMICH_API_KEY` environment variables.
+/// Prepares a client from the `PICHA_IMMICH_URL` and `PICHA_IMMICH_API_KEY` environment variables.
 fn connect() -> anyhow::Result<Client> {
-    let address = env::var("IMMICH_URL").context("could not read IMMICH_URL")?;
-    let api_key = env::var("IMMICH_API_KEY").context("could not read IMMICH_API_KEY")?;
+    let address = env::var("PICHA_IMMICH_URL").context("could not read PICHA_IMMICH_URL")?;
+    let api_key =
+        env::var("PICHA_IMMICH_API_KEY").context("could not read PICHA_IMMICH_API_KEY")?;
     Ok(Client::new(&parse_address(&address)?, &api_key)?)
 }

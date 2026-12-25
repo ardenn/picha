@@ -25,5 +25,5 @@ token=$(curl -sf -H 'Content-Type: application/json' "$url/api/auth/login" \
 key=$(curl -sf -H 'Content-Type: application/json' -H "Authorization: Bearer $token" "$url/api/api-keys" \
   -d "{\"name\":\"picha-tests\",\"permissions\":$permissions}" | jq -r .secret)
 
-printf 'IMMICH_URL=%s\nIMMICH_API_KEY=%s\n' "$url" "$key" >"$dev/.env.test"
+printf 'PICHA_IMMICH_URL=%s\nPICHA_IMMICH_API_KEY=%s\n' "$url" "$key" >"$dev/.env.test"
 echo "Test server ready at $url (web login: $email / $password)"

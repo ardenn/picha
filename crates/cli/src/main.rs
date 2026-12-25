@@ -28,12 +28,12 @@ struct Cli {
 enum Command {
     /// Upload the photos and videos in a folder that Immich doesn't have yet.
     ///
-    /// The API key is read from the `IMMICH_API_KEY` environment variable.
+    /// The API key is read from the `PICHA_IMMICH_API_KEY` environment variable.
     Sync {
         /// Folder to upload, including its subfolders.
         folder: PathBuf,
         /// Address of the Immich server, such as `https://photos.example.com`.
-        #[arg(long, env = "IMMICH_URL", value_parser = parse_address)]
+        #[arg(long, env = "PICHA_IMMICH_URL", value_parser = parse_address)]
         server: Url,
     },
 }
@@ -51,7 +51,8 @@ async fn main() -> anyhow::Result<ExitCode> {
 
 async fn run_sync(folder: &Path, server: &Url) -> anyhow::Result<ExitCode> {
     // Not a command-line option, because other users of the computer can see those.
-    let api_key = env::var("IMMICH_API_KEY").context("could not read IMMICH_API_KEY")?;
+    let api_key =
+        env::var("PICHA_IMMICH_API_KEY").context("could not read PICHA_IMMICH_API_KEY")?;
     let client = Client::new(server, &api_key)?;
 
     let (sender, receiver) = mpsc::channel(100);
