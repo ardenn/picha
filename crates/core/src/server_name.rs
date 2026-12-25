@@ -52,7 +52,8 @@ impl From<ServerName> for String {
 
 impl fmt::Display for ServerName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        // Unlike `write_str`, this respects a width, as in `{name:10}`.
+        f.pad(&self.0)
     }
 }
 

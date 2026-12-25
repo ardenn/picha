@@ -32,6 +32,8 @@ pub struct ServerConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("there is no home folder to keep the settings in")]
+    NoHomeFolder,
     #[error("could not read {}", path.display())]
     Read { path: PathBuf, source: io::Error },
     #[error("{} is not valid", path.display())]
@@ -43,11 +45,14 @@ pub enum ConfigError {
     Save { path: PathBuf, source: io::Error },
 }
 
-/// Where the settings are kept, usually `~/.config/picha/config.toml`. `None` if the user has no home folder.
-#[must_use]
-pub fn default_path() -> Option<PathBuf> {
-    let folders = ProjectDirs::from("dev", "makalila", "picha")?;
-    Some(folders.config_dir().join("config.toml"))
+/// Where the settings are kept, usually `~/.config/picha/config.toml`.
+///
+/// # Errors
+///
+/// Returns an error if the user has no home folder.
+pub fn default_path() -> Result<PathBuf, ConfigError> {
+    let folders = ProjectDirs::from("dev", "makalila", "picha").ok_or(ConfigError::NoHomeFolder)?;
+    Ok(folders.config_dir().join("config.toml"))
 }
 
 impl Config {

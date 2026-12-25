@@ -49,6 +49,16 @@ impl From<oo7::Error> for KeyringError {
     }
 }
 
+/// Checks that keys can be saved, unlocking the keyring if needed.
+///
+/// # Errors
+///
+/// Returns an error if there is no keyring, or it stays locked.
+pub async fn check_keyring() -> Result<(), KeyringError> {
+    open().await?;
+    Ok(())
+}
+
 /// Saves the key for the server `name` at `address`, replacing any earlier one.
 ///
 /// # Errors

@@ -19,7 +19,7 @@ pub struct Connection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionError {
-    #[error("no Immich server is set up")]
+    #[error("no Immich server is set up; add one with `picha server add`")]
     NotSetUp,
     #[error("no default server is set; choose one with `picha server default <name>`")]
     NoDefault,
@@ -47,17 +47,23 @@ pub enum ConnectionError {
 ///
 /// Returns an error if the server isn't set up, its key is missing, or the settings can't be read.
 pub async fn find_connection(name: Option<&ServerName>) -> Result<Connection, ConnectionError> {
-    let path = config::default_path().ok_or(ConnectionError::NotSetUp)?;
+    let path = config::default_path()?;
     let config = Config::load(&path)?;
-    let key_from_env = |variable: &str| env::var(variable).ok();
-    choose(&config, name, key_from_env, load_api_key).await
+    choose(&config, name, api_key_from_env, load_api_key).await
 }
 
-/// `key_from_env` reads an environment variable, and `load_key` looks up the key saved for a server.
+/// Returns the API key in the server's own environment variable. An empty one counts as not set.
+#[must_use]
+pub fn api_key_from_env(name: &ServerName) -> Option<ApiKey> {
+    let key = env::var(name.api_key_variable()).ok()?;
+    (!key.is_empty()).then(|| ApiKey::new(key))
+}
+
+/// `given_key` returns the key given for this run, if any, and `load_key` looks up the one saved for a server.
 async fn choose(
     config: &Config,
     name: Option<&ServerName>,
-    key_from_env: impl FnOnce(&str) -> Option<String>,
+    given_key: impl FnOnce(&ServerName) -> Option<ApiKey>,
     load_key: impl AsyncFnOnce(&ServerName, &Url) -> Result<Option<ApiKey>, KeyringError>,
 ) -> Result<Connection, ConnectionError> {
     if config.servers.is_empty() {
@@ -77,10 +83,8 @@ async fn choose(
         Err(source) => return Err(ConnectionError::Address { name, source }),
     };
 
-    // An empty variable counts as not set.
-    let given = key_from_env(&name.api_key_variable()).filter(|key| !key.is_empty());
-    let api_key = match given {
-        Some(key) => ApiKey::new(key),
+    let api_key = match given_key(&name) {
+        Some(key) => key,
         None => match load_key(&name, &address).await {
             Ok(Some(key)) => key,
             Ok(None) => return Err(ConnectionError::NoKey { name }),
@@ -115,7 +119,7 @@ mod tests {
         }
     }
 
-    fn no_variables(_: &str) -> Option<String> {
+    fn no_variables(_: &ServerName) -> Option<ApiKey> {
         None
     }
 
@@ -158,8 +162,8 @@ mod tests {
     #[tokio::test]
     async fn a_variable_replaces_the_saved_key_of_its_own_server_only() {
         let config = config();
-        let variables = |variable: &str| {
-            (variable == "PICHA_IMMICH_API_KEY_HOME").then(|| "from variable".to_owned())
+        let variables = |server: &ServerName| {
+            (*server == name("home")).then(|| ApiKey::new("from variable".to_owned()))
         };
 
         let home = choose(&config, None, variables, not_looked_up).await;
@@ -168,14 +172,6 @@ mod tests {
         let test = choose(&config, Some(&name("test")), variables, saved_key).await;
         let key = test.unwrap().api_key;
         assert_eq!(key.as_str(), "saved for test at test.example.com");
-    }
-
-    #[tokio::test]
-    async fn an_empty_variable_counts_as_not_set() {
-        let config = config();
-        let empty = |_: &str| Some(String::new());
-        let found = choose(&config, None, empty, saved_key).await.unwrap();
-        assert_eq!(found.api_key.as_str(), "saved for home at home.example.com");
     }
 
     #[tokio::test]

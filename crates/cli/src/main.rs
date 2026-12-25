@@ -1,6 +1,7 @@
 //! The `picha` command.
 
 mod gui;
+mod server;
 
 use std::{
     path::{Path, PathBuf},
@@ -37,12 +38,43 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         server: Option<ServerName>,
     },
+    /// Set up the Immich servers to use.
+    #[command(subcommand)]
+    Server(ServerCommand),
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// Add a server, and save its API key in the desktop's keyring.
+    ///
+    /// Asks for the address and key, and saves them once Immich has accepted them. The first server added becomes the
+    /// default. If the server's own environment variable is set, such as `PICHA_IMMICH_API_KEY_HOME` for `home`, that
+    /// key is used and is not saved.
+    Add {
+        /// Name for the server, such as `home`.
+        name: Option<ServerName>,
+    },
+    /// List the servers.
+    List,
+    /// Check the connection to a server, and show whose API key is used.
+    Status {
+        /// Name of the server, instead of the default one.
+        name: Option<ServerName>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     match Cli::parse().command {
         Some(Command::Sync { folder, server }) => run_sync(&folder, server.as_ref()).await,
+        Some(Command::Server(command)) => {
+            match command {
+                ServerCommand::Add { name } => server::add(name).await?,
+                ServerCommand::List => server::list()?,
+                ServerCommand::Status { name } => server::show_status(name.as_ref()).await?,
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             gui::open()?;
             Ok(ExitCode::SUCCESS)
