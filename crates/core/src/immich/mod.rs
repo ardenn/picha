@@ -2,7 +2,7 @@
 
 mod error;
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, net::IpAddr, time::Duration};
 
 use jiff::Timestamp;
 
@@ -158,6 +158,16 @@ impl Client {
         let upload = send(request).await?.json().await?;
         Ok(upload)
     }
+}
+
+/// Whether requests to `address` cross a network without encryption.
+#[must_use]
+pub fn is_exposed(address: &Url) -> bool {
+    let host = address.host_str().unwrap_or_default();
+    // IPv6 addresses are in brackets.
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    let is_this_computer = host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback());
+    address.scheme() == "http" && !is_this_computer
 }
 
 /// Reads a server address, accepting only web addresses.
@@ -439,5 +449,19 @@ mod tests {
     fn debug_output_hides_the_key() {
         let output = format!("{:?}", client("http://host"));
         assert!(!output.contains("secret-key"), "{output}");
+    }
+
+    #[test]
+    fn only_plain_http_to_another_computer_is_exposed() {
+        for (address, expected) in [
+            ("http://192.168.1.5:2283", true),
+            ("http://photos.example.com", true),
+            ("https://photos.example.com", false),
+            ("http://localhost:2283", false),
+            ("http://127.0.0.1:2283", false),
+            ("http://[::1]:2283", false),
+        ] {
+            assert_eq!(is_exposed(&address.parse().unwrap()), expected, "{address}");
+        }
     }
 }

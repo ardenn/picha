@@ -1,16 +1,13 @@
 //! The `picha server` commands.
 
-use std::{
-    io::{self, Write},
-    net::IpAddr,
-};
+use std::io::{self, Write};
 
 use anyhow::{Context, bail};
 use picha_core::{
     ServerId,
     config::{self, Config, ServerConfig},
     connection::{Connection, api_key_from_env, find_connection},
-    immich::{Client, Url, User, parse_address},
+    immich::{Client, Url, User, is_exposed, parse_address},
     keyring::{ApiKey, check_keyring, load_api_key},
     servers::{ServerError, add_server, edit_server, remove_server, set_default_server},
 };
@@ -237,15 +234,6 @@ fn warn_if_exposed(address: &Url) {
     }
 }
 
-/// Whether requests to `address` cross a network without encryption.
-fn is_exposed(address: &Url) -> bool {
-    let host = address.host_str().unwrap_or_default();
-    // IPv6 addresses are in brackets.
-    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
-    let is_this_computer = host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback());
-    address.scheme() == "http" && !is_this_computer
-}
-
 fn describe(user: &User) -> String {
     match &user.name {
         Some(name) => format!("{name} ({})", user.email),
@@ -266,19 +254,5 @@ mod tests {
         ];
         let table = format_table(&rows.map(|row| row.map(str::to_owned)));
         assert_eq!(table, "ID   NAME  DEFAULT\na    Café  yes\nb-2  X\n");
-    }
-
-    #[test]
-    fn only_plain_http_to_another_computer_is_exposed() {
-        for (address, expected) in [
-            ("http://192.168.1.5:2283", true),
-            ("http://photos.example.com", true),
-            ("https://photos.example.com", false),
-            ("http://localhost:2283", false),
-            ("http://127.0.0.1:2283", false),
-            ("http://[::1]:2283", false),
-        ] {
-            assert_eq!(is_exposed(&address.parse().unwrap()), expected, "{address}");
-        }
     }
 }

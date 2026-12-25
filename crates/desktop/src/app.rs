@@ -5,16 +5,22 @@ use std::path::PathBuf;
 use adw::prelude::*;
 use picha_core::{
     ServerId,
-    connection::find_connection,
+    connection::{Connection, ConnectionError, find_connection},
     immich::{Client, ImmichError},
     sync::{Summary, SyncEvent, sync},
 };
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, Sender, adw, gtk};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    Sender, adw, gtk,
+};
 use tokio::sync::mpsc;
 
-use crate::progress::Progress;
+use crate::{progress::Progress, welcome::Welcome};
 
 pub struct App {
+    /// Shown instead of the rest while there is no server set up.
+    welcome: Controller<Welcome>,
+    is_set_up: bool,
     /// `None` until the server and its key are found, or if they can't be.
     server: Option<Server>,
     folder: Option<PathBuf>,
@@ -30,9 +36,19 @@ pub struct Server {
     client: Client,
 }
 
-/// What the person using the window can do.
+impl Server {
+    fn new(connection: &Connection) -> Result<Self, ImmichError> {
+        Ok(Self {
+            label: format!("{} ({})", connection.name, connection.address),
+            client: Client::new(&connection.address, connection.api_key.as_str())?,
+        })
+    }
+}
+
+/// What the person using the window can do, here or on the welcome screen.
 #[derive(Debug)]
 pub enum Input {
+    ServerAdded(Connection),
     ChooseFolder,
     FolderChosen(PathBuf),
     Sync,
@@ -41,7 +57,7 @@ pub enum Input {
 /// What the work in the background sends back.
 #[derive(Debug)]
 pub enum TaskMessage {
-    Connected(anyhow::Result<Server>),
+    Connected(Result<Connection, ConnectionError>),
     Event(SyncEvent),
     Finished(Result<Summary, ImmichError>),
 }
@@ -57,79 +73,92 @@ impl Component for App {
     view! {
         adw::ApplicationWindow {
             set_title: Some("Picha"),
-            set_default_size: (520, 420),
+            set_default_size: (520, 620),
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {},
 
-                adw::Clamp {
-                    set_margin_all: 24,
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 18,
+                    #[local_ref]
+                    welcome_page -> adw::StatusPage {
+                        #[watch]
+                        set_visible: !model.is_set_up,
+                        set_vexpand: true,
+                    },
 
-                        adw::PreferencesGroup {
-                            adw::ActionRow {
-                                set_title: "Server",
-                                set_use_markup: false,
-                                #[watch]
-                                set_subtitle: model.server_label(),
-                            },
+                    adw::Clamp {
+                        #[watch]
+                        set_visible: model.is_set_up,
+                        set_margin_all: 24,
 
-                            adw::ActionRow {
-                                set_title: "Folder",
-                                // Otherwise an `&` in a folder's name would be read as markup.
-                                set_use_markup: false,
-                                #[watch]
-                                set_subtitle: &model.folder_name(),
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 18,
 
-                                add_suffix = &gtk::Button {
-                                    set_label: "Choose…",
-                                    set_valign: gtk::Align::Center,
+                            adw::PreferencesGroup {
+                                adw::ActionRow {
+                                    set_title: "Server",
+                                    set_use_markup: false,
                                     #[watch]
-                                    set_sensitive: !model.is_syncing,
-                                    connect_clicked => Input::ChooseFolder,
+                                    set_subtitle: model.server_label(),
+                                },
+
+                                adw::ActionRow {
+                                    set_title: "Folder",
+                                    // Otherwise an `&` in a folder's name would be read as markup.
+                                    set_use_markup: false,
+                                    #[watch]
+                                    set_subtitle: &model.folder_name(),
+
+                                    add_suffix = &gtk::Button {
+                                        set_label: "Choose…",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: !model.is_syncing,
+                                        connect_clicked => Input::ChooseFolder,
+                                    },
                                 },
                             },
-                        },
 
-                        gtk::Button {
-                            set_label: "Sync",
-                            set_halign: gtk::Align::Center,
-                            add_css_class: "suggested-action",
-                            add_css_class: "pill",
-                            #[watch]
-                            set_sensitive: model.can_sync(),
-                            connect_clicked => Input::Sync,
-                        },
+                            gtk::Button {
+                                set_label: "Sync",
+                                set_halign: gtk::Align::Center,
+                                add_css_class: "suggested-action",
+                                add_css_class: "pill",
+                                #[watch]
+                                set_sensitive: model.can_sync(),
+                                connect_clicked => Input::Sync,
+                            },
 
-                        gtk::ProgressBar {
-                            #[watch]
-                            set_visible: model.is_syncing,
-                            #[watch]
-                            set_fraction: model.progress.fraction(),
-                        },
-
-                        gtk::Label {
-                            set_wrap: true,
-                            #[watch]
-                            set_label: &model.progress.status,
-                        },
-
-                        gtk::ScrolledWindow {
-                            set_vexpand: true,
-                            #[watch]
-                            set_visible: !model.progress.failures.is_empty(),
+                            gtk::ProgressBar {
+                                #[watch]
+                                set_visible: model.is_syncing,
+                                #[watch]
+                                set_fraction: model.progress.fraction(),
+                            },
 
                             gtk::Label {
                                 set_wrap: true,
-                                set_selectable: true,
-                                set_xalign: 0.0,
-                                set_valign: gtk::Align::Start,
-                                add_css_class: "error",
                                 #[watch]
-                                set_label: &model.progress.failures.join("\n"),
+                                set_label: &model.progress.status,
+                            },
+
+                            gtk::ScrolledWindow {
+                                set_vexpand: true,
+                                #[watch]
+                                set_visible: !model.progress.failures.is_empty(),
+
+                                gtk::Label {
+                                    set_wrap: true,
+                                    set_selectable: true,
+                                    set_xalign: 0.0,
+                                    set_valign: gtk::Align::Start,
+                                    add_css_class: "error",
+                                    #[watch]
+                                    set_label: &model.progress.failures.join("\n"),
+                                },
                             },
                         },
                     },
@@ -143,20 +172,29 @@ impl Component for App {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let welcome = Welcome::builder()
+            .launch(())
+            .forward(sender.input_sender(), Input::ServerAdded);
         let model = App {
+            welcome,
+            is_set_up: true,
             server: None,
             folder: None,
             is_syncing: false,
             progress: Progress::default(),
         };
         // In the background, because the keyring may stop to ask for its password.
-        sender.oneshot_command(async { TaskMessage::Connected(connect(id).await) });
+        sender.oneshot_command(async move {
+            TaskMessage::Connected(find_connection(id.as_ref()).await)
+        });
+        let welcome_page = model.welcome.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
+            Input::ServerAdded(connection) => self.use_server(&connection),
             Input::ChooseFolder => choose_folder(root, sender.input_sender().clone()),
             Input::FolderChosen(folder) => self.folder = Some(folder),
             Input::Sync => self.start_sync(&sender),
@@ -170,8 +208,11 @@ impl Component for App {
         _root: &Self::Root,
     ) {
         match message {
-            TaskMessage::Connected(Ok(server)) => self.server = Some(server),
-            TaskMessage::Connected(Err(error)) => self.progress.status = format!("{error:#}"),
+            TaskMessage::Connected(Ok(connection)) => self.use_server(&connection),
+            TaskMessage::Connected(Err(ConnectionError::NotSetUp)) => self.is_set_up = false,
+            TaskMessage::Connected(Err(error)) => {
+                self.progress.status = format!("{:#}", anyhow::Error::from(error));
+            }
             TaskMessage::Event(event) => self.progress.apply(event),
             TaskMessage::Finished(result) => {
                 self.is_syncing = false;
@@ -188,6 +229,14 @@ impl Component for App {
 }
 
 impl App {
+    fn use_server(&mut self, connection: &Connection) {
+        self.is_set_up = true;
+        match Server::new(connection) {
+            Ok(server) => self.server = Some(server),
+            Err(error) => self.progress.status = format!("{:#}", anyhow::Error::from(error)),
+        }
+    }
+
     fn server_label(&self) -> &str {
         match &self.server {
             Some(server) => &server.label,
@@ -221,15 +270,6 @@ impl App {
                 .drop_on_shutdown()
         });
     }
-}
-
-/// Finds the server to use and its key. The server itself is first contacted by a sync.
-async fn connect(id: Option<ServerId>) -> anyhow::Result<Server> {
-    let connection = find_connection(id.as_ref()).await?;
-    Ok(Server {
-        label: format!("{} ({})", connection.name, connection.address),
-        client: Client::new(&connection.address, connection.api_key.as_str())?,
-    })
 }
 
 async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) {

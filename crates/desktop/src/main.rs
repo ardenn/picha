@@ -2,6 +2,7 @@
 
 mod app;
 mod progress;
+mod welcome;
 
 use adw::{
     gio::{self, ApplicationFlags},
