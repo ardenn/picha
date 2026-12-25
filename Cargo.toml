@@ -11,6 +11,7 @@ license = "GPL-3.0-or-later"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 directories = "6.0.0"
+oo7 = "0.7.3"
 picha-core = { path = "crates/core" }
 jiff = "1.1.1"
 relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_45"] }
