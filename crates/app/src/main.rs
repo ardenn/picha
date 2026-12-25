@@ -1,19 +1,23 @@
-use gtk::{Application, ApplicationWindow, glib, prelude::*};
+//! The Picha window.
 
-fn main() -> glib::ExitCode {
-    let app = Application::builder()
-        .application_id("dev.makalila.Picha")
-        .build();
-    app.connect_activate(build_ui);
-    app.run()
+mod app;
+mod progress;
+
+use std::env;
+
+use anyhow::Context;
+use picha_core::immich::{Client, parse_address};
+use relm4::RelmApp;
+
+use crate::app::App;
+
+fn main() {
+    RelmApp::new("dev.makalila.Picha").run::<App>(connect());
 }
 
-fn build_ui(app: &Application) {
-    let window = ApplicationWindow::builder()
-        .application(app)
-        .title("Picha")
-        .default_height(100)
-        .default_width(100)
-        .build();
-    window.present();
+/// Prepares a client from the `IMMICH_URL` and `IMMICH_API_KEY` environment variables.
+fn connect() -> anyhow::Result<Client> {
+    let address = env::var("IMMICH_URL").context("could not read IMMICH_URL")?;
+    let api_key = env::var("IMMICH_API_KEY").context("could not read IMMICH_API_KEY")?;
+    Ok(Client::new(&parse_address(&address)?, &api_key)?)
 }

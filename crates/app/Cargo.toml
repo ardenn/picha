@@ -5,7 +5,10 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-gtk.workspace = true
+anyhow.workspace = true
+picha-core.workspace = true
+relm4.workspace = true
+tokio = { workspace = true, features = ["macros", "sync"] }
 
 [lints]
 workspace = true

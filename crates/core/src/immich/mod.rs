@@ -15,7 +15,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use self::error::ImmichError;
+pub use self::error::{AddressError, ImmichError};
 use crate::{hash::Checksum, scan::MediaFile};
 
 // `from_static` only accepts lowercase names. HTTP ignores their case.
@@ -157,6 +157,20 @@ impl Client {
             .multipart(form);
         let upload = send(request).await?.json().await?;
         Ok(upload)
+    }
+}
+
+/// Reads a server address, accepting only web addresses.
+///
+/// # Errors
+///
+/// Returns an error if the address is malformed or doesn't start with `http://` or `https://`.
+pub fn parse_address(address: &str) -> Result<Url, AddressError> {
+    match address.parse::<Url>() {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
+        // `localhost:2283` ends up here, as it is read as an address of type `localhost`.
+        Ok(_) => Err(AddressError::NotWeb),
+        Err(error) => Err(AddressError::Malformed(error.to_string())),
     }
 }
 
@@ -401,6 +415,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ImmichError::Network(_)));
+    }
+
+    #[test]
+    fn accepts_only_web_addresses() {
+        assert!(parse_address("http://localhost:2283").is_ok());
+        assert!(parse_address("https://photos.example.com").is_ok());
+        assert_eq!(parse_address("localhost:2283"), Err(AddressError::NotWeb));
+        assert!(matches!(
+            parse_address("photos.example.com"),
+            Err(AddressError::Malformed(_))
+        ));
     }
 
     #[test]

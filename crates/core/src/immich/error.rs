@@ -2,6 +2,15 @@ use std::io;
 
 use reqwest::{StatusCode, header::InvalidHeaderValue};
 
+/// Why a server address can't be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AddressError {
+    #[error("the address must start with http:// or https://")]
+    NotWeb,
+    #[error("the address is not valid: {0}")]
+    Malformed(String),
+}
+
 /// Why a request to Immich failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ImmichError {

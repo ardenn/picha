@@ -9,7 +9,7 @@ use std::{
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use picha_core::{
-    immich::{Client, Url},
+    immich::{Client, Url, parse_address},
     sync::{SkipReason, SyncEvent, sync},
 };
 use tokio::sync::mpsc::{self, Receiver};
@@ -31,7 +31,7 @@ enum Command {
         /// Folder to upload, including its subfolders.
         folder: PathBuf,
         /// Address of the Immich server, such as `https://photos.example.com`.
-        #[arg(long, env = "IMMICH_URL", value_parser = parse_server)]
+        #[arg(long, env = "IMMICH_URL", value_parser = parse_address)]
         server: Url,
     },
 }
@@ -86,15 +86,6 @@ async fn print_events(mut events: Receiver<SyncEvent>) {
     }
 }
 
-/// Accepts only web addresses. `localhost:2283` would otherwise be read as an address of type `localhost`.
-fn parse_server(address: &str) -> Result<Url, String> {
-    match address.parse::<Url>() {
-        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
-        Ok(_) => Err("the address must start with http:// or https://".to_owned()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -104,13 +95,5 @@ mod tests {
     #[test]
     fn command_line_is_well_formed() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn accepts_only_web_addresses() {
-        assert!(parse_server("http://localhost:2283").is_ok());
-        assert!(parse_server("https://photos.example.com").is_ok());
-        assert!(parse_server("localhost:2283").is_err());
-        assert!(parse_server("photos.example.com").is_err());
     }
 }
