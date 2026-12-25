@@ -41,6 +41,7 @@ pub fn scan(root: &Path) -> impl Iterator<Item = Result<MediaFile, ScanError>> {
     WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
+        // Unlike `filter`, this also stops the walk from entering the folders it rejects.
         .filter_entry(|entry| entry.depth() == 0 || !is_ignored(entry))
         .filter_map(|entry| media_file(entry).transpose())
 }
@@ -48,6 +49,7 @@ pub fn scan(root: &Path) -> impl Iterator<Item = Result<MediaFile, ScanError>> {
 fn is_ignored(entry: &DirEntry) -> bool {
     let is_system_folder =
         entry.file_type().is_dir() && SYSTEM_FOLDERS.iter().any(|name| entry.file_name() == *name);
+    // Hidden items include the `._IMG_1.JPG` files macOS leaves on cards, which hold metadata rather than photos.
     entry.is_hidden() || is_system_folder
 }
 

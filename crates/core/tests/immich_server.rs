@@ -3,9 +3,13 @@
 //! They are ignored by default. To run them:
 //! `(set -a; . dev/.env.test; cargo nextest run -p picha-core --run-ignored only)`
 
-use std::{env, fs};
+use std::{env, fs, time::SystemTime};
 
-use picha_core::{hash::hash_file, immich::Client};
+use picha_core::{
+    hash::hash_file,
+    immich::{Client, UploadStatus},
+    scan::scan,
+};
 
 fn client(api_key: &str) -> Client {
     let server = env::var("IMMICH_URL").expect("IMMICH_URL is set");
@@ -41,4 +45,25 @@ async fn does_not_find_a_file_it_never_received() {
     let existing = client(&api_key()).find_existing(&[checksum]).await.unwrap();
 
     assert!(existing.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs the test server"]
+async fn uploads_a_file_only_once() {
+    let folder = tempfile::tempdir().unwrap();
+    // Different contents on every run, or the first upload would be a duplicate too.
+    let contents = format!("not really a photo {:?}", SystemTime::now());
+    fs::write(folder.path().join("test upload é.jpg"), contents).unwrap();
+    let file = scan(folder.path()).next().unwrap().unwrap();
+    let checksum = hash_file(&file.path).unwrap();
+    let client = client(&api_key());
+
+    let first = client.upload(&file, checksum).await.unwrap();
+    let second = client.upload(&file, checksum).await.unwrap();
+    let existing = client.find_existing(&[checksum]).await.unwrap();
+
+    assert_eq!(first.status, UploadStatus::Created);
+    assert_eq!(second.status, UploadStatus::Duplicate);
+    assert_eq!(second.asset_id, first.asset_id);
+    assert_eq!(existing.get(&checksum), Some(&first.asset_id));
 }

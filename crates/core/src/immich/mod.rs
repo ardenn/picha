@@ -4,18 +4,23 @@ mod error;
 
 use std::{collections::HashMap, time::Duration};
 
+use jiff::Timestamp;
+
 pub use reqwest::Url;
 use reqwest::{
     RequestBuilder, Response, StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
+    multipart::Form,
     redirect,
 };
 use serde::{Deserialize, Serialize};
 
 pub use self::error::ImmichError;
-use crate::hash::Checksum;
+use crate::{hash::Checksum, scan::MediaFile};
 
+// `from_static` only accepts lowercase names. HTTP ignores their case.
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const X_IMMICH_CHECKSUM: HeaderName = HeaderName::from_static("x-immich-checksum");
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// For requests that send and receive a small amount of JSON.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,8 +37,25 @@ pub struct Client {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct User {
     pub id: String,
-    pub name: String,
+    /// `None` if the user has not set one, which Immich allows from version 4.
+    pub name: Option<String>,
     pub email: String,
+}
+
+/// The outcome of a successful upload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Upload {
+    #[serde(rename = "id")]
+    pub asset_id: String,
+    pub status: UploadStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadStatus {
+    Created,
+    /// The server already had a file with the same contents and kept that one.
+    Duplicate,
 }
 
 impl Client {
@@ -62,7 +84,10 @@ impl Client {
     ///
     /// Returns an error if the server can't be reached or rejects the key.
     pub async fn current_user(&self) -> Result<User, ImmichError> {
-        let request = self.http.get(format!("{}/users/me", self.api_url));
+        let request = self
+            .http
+            .get(format!("{}/users/me", self.api_url))
+            .timeout(REQUEST_TIMEOUT);
         let user = send(request).await?.json().await?;
         Ok(user)
     }
@@ -86,7 +111,8 @@ impl Client {
         let request = self
             .http
             .post(format!("{}/assets/bulk-upload-check", self.api_url))
-            .json(&CheckRequest { assets });
+            .json(&CheckRequest { assets })
+            .timeout(REQUEST_TIMEOUT);
         let response: CheckResponse = send(request).await?.json().await?;
 
         let mut asset_ids: HashMap<String, String> = response
@@ -99,11 +125,40 @@ impl Client {
             .filter_map(|checksum| Some((*checksum, asset_ids.remove(&checksum.to_string())?)))
             .collect())
     }
+
+    /// Uploads a file, streaming it from disk. There is no time limit, as a large file can take hours.
+    ///
+    /// The server stores the modified time as the capture date only if the file's own metadata has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, the server can't be reached or it refuses the file.
+    pub async fn upload(
+        &self,
+        file: &MediaFile,
+        checksum: Checksum,
+    ) -> Result<Upload, ImmichError> {
+        let modified = Timestamp::try_from(file.modified)?.to_string();
+        let form = Form::new()
+            .text("fileCreatedAt", modified.clone())
+            .text("fileModifiedAt", modified)
+            .file("assetData", &file.path)
+            .await
+            .map_err(ImmichError::OpenFile)?;
+        let request = self
+            .http
+            .post(format!("{}/assets", self.api_url))
+            // Lets the server recognise a duplicate before receiving the file.
+            .header(X_IMMICH_CHECKSUM, checksum.to_string())
+            .multipart(form);
+        let upload = send(request).await?.json().await?;
+        Ok(upload)
+    }
 }
 
 /// Sends a request and turns any status other than success into an error.
 async fn send(request: RequestBuilder) -> Result<Response, ImmichError> {
-    let response = request.timeout(REQUEST_TIMEOUT).send().await?;
+    let response = request.send().await?;
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -150,14 +205,17 @@ struct ErrorReply {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, time::UNIX_EPOCH};
+
     use serde_json::json;
+    use tempfile::TempDir;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{body_json, header, method, path},
+        matchers::{body_json, body_string_contains, header, method, path},
     };
 
     use super::*;
-    use crate::hash::hash_file;
+    use crate::{hash::hash_file, media::MediaKind};
 
     fn client(server: &str) -> Client {
         Client::new(&server.parse().unwrap(), "secret-key").unwrap()
@@ -173,10 +231,24 @@ mod tests {
         server
     }
 
+    /// Creates a file with a fixed modified time. It is deleted when the returned folder is dropped.
+    fn photo() -> (TempDir, MediaFile) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("IMG_1.jpg");
+        fs::write(&path, "photo data").unwrap();
+        let file = MediaFile {
+            path,
+            kind: MediaKind::Photo,
+            size: 10,
+            modified: UNIX_EPOCH + Duration::from_secs(1),
+        };
+        (folder, file)
+    }
+
     fn checksum_of(contents: &str) -> Checksum {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("file");
-        std::fs::write(&file, contents).unwrap();
+        fs::write(&file, contents).unwrap();
         hash_file(&file).unwrap()
     }
 
@@ -195,6 +267,14 @@ mod tests {
         let user = client(&server.uri()).current_user().await.unwrap();
 
         assert_eq!(user.email, "admin@picha.test");
+    }
+
+    #[tokio::test]
+    async fn accepts_a_user_without_a_name() {
+        let reply = json!({ "id": "u1", "name": null, "email": "admin@picha.test" });
+        let server = server_answering(ResponseTemplate::new(200).set_body_json(reply)).await;
+        let user = client(&server.uri()).current_user().await.unwrap();
+        assert_eq!(user.name, None);
     }
 
     #[tokio::test]
@@ -220,6 +300,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(existing, HashMap::from([(known, "a1".to_owned())]));
+    }
+
+    #[tokio::test]
+    async fn uploads_a_file_with_its_details() {
+        let (_folder, file) = photo();
+        let checksum = hash_file(&file.path).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/assets"))
+            .and(header("x-immich-checksum", checksum.to_string()))
+            .and(body_string_contains("filename=\"IMG_1.jpg\""))
+            .and(body_string_contains("photo data"))
+            .and(body_string_contains("1970-01-01T00:00:01Z"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(json!({ "id": "a1", "status": "created" })),
+            )
+            .mount(&server)
+            .await;
+
+        let upload = client(&server.uri()).upload(&file, checksum).await.unwrap();
+
+        let expected = Upload {
+            asset_id: "a1".to_owned(),
+            status: UploadStatus::Created,
+        };
+        assert_eq!(upload, expected);
+    }
+
+    #[tokio::test]
+    async fn reports_a_file_that_disappeared() {
+        let (folder, file) = photo();
+        let checksum = hash_file(&file.path).unwrap();
+        folder.close().unwrap();
+
+        let error = client("http://host")
+            .upload(&file, checksum)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ImmichError::OpenFile(_)));
     }
 
     #[tokio::test]

@@ -1,3 +1,5 @@
+use std::io;
+
 use reqwest::{StatusCode, header::InvalidHeaderValue};
 
 /// Why a request to Immich failed.
@@ -5,12 +7,17 @@ use reqwest::{StatusCode, header::InvalidHeaderValue};
 pub enum ImmichError {
     #[error("the API key contains characters that can't be sent")]
     MalformedKey(#[from] InvalidHeaderValue),
+    #[error("could not open the file to upload")]
+    OpenFile(#[source] io::Error),
+    #[error("the file's modified time is out of range")]
+    ModifiedTime(#[from] jiff::Error),
     #[error("the server did not accept the API key")]
     Unauthorised,
     #[error("the server refused the request ({status}): {message}")]
     Refused { status: StatusCode, message: String },
     #[error("the server sent a reply Picha doesn't understand")]
     UnexpectedReply(#[source] reqwest::Error),
+    /// Also covers a file that becomes unreadable during its upload.
     #[error("could not reach the server")]
     Network(#[source] reqwest::Error),
 }

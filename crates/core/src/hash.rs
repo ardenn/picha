@@ -41,6 +41,7 @@ fn hash_reader(mut reader: impl Read) -> io::Result<Checksum> {
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(Checksum(hasher.finalize().into())),
+            // A read may fill only part of the buffer; the rest is left over from earlier reads.
             Ok(count) => hasher.update(&buffer[..count]),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),

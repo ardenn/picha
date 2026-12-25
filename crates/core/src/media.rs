@@ -15,7 +15,8 @@ pub enum MediaKind {
 impl MediaKind {
     /// Works out the kind from the file extension, ignoring case. The file itself is not opened.
     ///
-    /// Returns `None` if the extension is missing or not a media type.
+    /// Returns `None` if the extension is missing or not a media type. A name like `.jpg` has no extension: the leading
+    /// dot marks a hidden file.
     #[must_use]
     pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
