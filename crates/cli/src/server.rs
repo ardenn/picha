@@ -11,8 +11,8 @@ use picha_core::{
     config::{self, Config},
     connection::{Connection, api_key_from_env, find_connection},
     immich::{Client, Url, User, parse_address},
-    keyring::{ApiKey, check_keyring},
-    servers::{ServerError, add_server},
+    keyring::{ApiKey, check_keyring, load_api_key},
+    servers::{ServerError, add_server, edit_server, remove_server, set_default_server},
 };
 
 /// Asks for a server's details, and saves them if Immich accepts them.
@@ -33,11 +33,7 @@ pub async fn add(name: Option<ServerName>) -> anyhow::Result<()> {
     }
 
     let address = parse_address(&ask("Immich address: ")?)?;
-    if is_exposed(&address) {
-        println!(
-            "Warning: this address is not encrypted, so others on the network could read your API key."
-        );
-    }
+    warn_if_exposed(&address);
     let api_key = match given_key {
         Some(key) => {
             println!("Using the API key in {}.", name.api_key_variable());
@@ -60,6 +56,60 @@ pub async fn add(name: Option<ServerName>) -> anyhow::Result<()> {
         ""
     };
     println!("Saved `{}`{role}.", connection.name);
+    Ok(())
+}
+
+/// Asks for a server's details again, keeping what is left blank, and saves them if Immich accepts them.
+pub async fn edit(name: ServerName) -> anyhow::Result<()> {
+    let config = Config::load(&config::default_path()?)?;
+    let old = &config.server(&name)?.url;
+    let given_key = api_key_from_env(&name);
+    if given_key.is_none() {
+        check_can_save_key(&name).await?;
+    }
+
+    let answer = ask(&format!("Immich address (leave blank to keep {old}): "))?;
+    let address = parse_address(if answer.is_empty() { old } else { &answer })?;
+    warn_if_exposed(&address);
+    let saved_key = match given_key {
+        Some(_) => None,
+        None => load_api_key(&name).await?,
+    };
+    let api_key = match (given_key, saved_key) {
+        (Some(key), _) => {
+            println!("Using the API key in {}.", name.api_key_variable());
+            key
+        }
+        (None, Some(saved)) => {
+            let is_moved = parse_address(old).ok().as_ref() != Some(&address);
+            ask_for_new_key(is_moved.then_some(&address))?.unwrap_or(saved)
+        }
+        (None, None) => ask_for_key()?,
+    };
+
+    let connection = Connection {
+        name,
+        address,
+        api_key,
+    };
+    let user = test(&connection).await?;
+    edit_server(&connection).await?;
+    println!("Connected as {}.", describe(&user));
+    println!("Saved `{}`.", connection.name);
+    Ok(())
+}
+
+/// Chooses the server to use when none is named.
+pub fn set_default(name: &ServerName) -> anyhow::Result<()> {
+    set_default_server(name)?;
+    println!("`{name}` is now the default server.");
+    Ok(())
+}
+
+/// Removes a server and its key.
+pub async fn remove(name: &ServerName) -> anyhow::Result<()> {
+    remove_server(name).await?;
+    println!("Removed `{name}`.");
     Ok(())
 }
 
@@ -113,13 +163,33 @@ fn ask(question: &str) -> io::Result<String> {
 
 fn ask_for_key() -> anyhow::Result<ApiKey> {
     println!("Create an API key in Immich, under Account Settings > API Keys.");
-    let key = rpassword::prompt_password("API key (hidden as you type): ")
-        .context("could not read the API key")?;
+    read_key("API key (hidden as you type): ")?.context("no API key was entered")
+}
+
+/// Returns `None` if the current key is to be kept. `new_address` is where it will be sent, if that has changed.
+fn ask_for_new_key(new_address: Option<&Url>) -> anyhow::Result<Option<ApiKey>> {
+    let if_blank = match new_address {
+        Some(address) => format!("send the current one to {address}"),
+        None => "keep the current one".to_owned(),
+    };
+    read_key(&format!(
+        "API key (hidden as you type, leave blank to {if_blank}): "
+    ))
+}
+
+/// Returns `None` if nothing was entered.
+fn read_key(question: &str) -> anyhow::Result<Option<ApiKey>> {
+    let key = rpassword::prompt_password(question).context("could not read the API key")?;
     let key = key.trim();
-    if key.is_empty() {
-        bail!("no API key was entered");
+    Ok((!key.is_empty()).then(|| ApiKey::new(key.to_owned())))
+}
+
+fn warn_if_exposed(address: &Url) {
+    if is_exposed(address) {
+        println!(
+            "Warning: this address is not encrypted, so others on the network could read your API key."
+        );
     }
-    Ok(ApiKey::new(key.to_owned()))
 }
 
 /// Whether requests to `address` cross a network without encryption.

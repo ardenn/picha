@@ -4,7 +4,7 @@ use std::fmt;
 
 use oo7::{Keyring, dbus};
 
-use crate::{ServerName, immich::Url};
+use crate::ServerName;
 
 /// An Immich API key. It is left out of debug output, so that it can't end up in a log.
 #[derive(Clone, PartialEq, Eq)]
@@ -59,38 +59,28 @@ pub async fn check_keyring() -> Result<(), KeyringError> {
     Ok(())
 }
 
-/// Saves the key for the server `name` at `address`, replacing any earlier one.
+/// Saves the key for the server `name`, replacing any earlier one.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no keyring, or it stays locked.
-pub async fn save_api_key(
-    name: &ServerName,
-    address: &Url,
-    key: &ApiKey,
-) -> Result<(), KeyringError> {
-    let label = format!("Picha: API key for {name} ({address})");
+pub async fn save_api_key(name: &ServerName, key: &ApiKey) -> Result<(), KeyringError> {
+    let label = format!("Picha: API key for {name}");
     let replace = true;
     open()
         .await?
-        .create_item(&label, &attributes(name, address), key.as_str(), replace)
+        .create_item(&label, &attributes(name), key.as_str(), replace)
         .await?;
     Ok(())
 }
 
-/// Returns the key saved for the server `name` at `address`, or `None` if there isn't one.
+/// Returns the key saved for the server `name`, or `None` if there isn't one.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no keyring, or it stays locked.
-pub async fn load_api_key(
-    name: &ServerName,
-    address: &Url,
-) -> Result<Option<ApiKey>, KeyringError> {
-    let items = open()
-        .await?
-        .search_items(&attributes(name, address))
-        .await?;
+pub async fn load_api_key(name: &ServerName) -> Result<Option<ApiKey>, KeyringError> {
+    let items = open().await?.search_items(&attributes(name)).await?;
     let Some(item) = items.first() else {
         return Ok(None);
     };
@@ -98,13 +88,13 @@ pub async fn load_api_key(
     Ok(secret.as_str().map(|key| ApiKey::new(key.to_owned())))
 }
 
-/// Deletes the key saved for the server `name` at `address`, if there is one.
+/// Deletes the key saved for the server `name`, if there is one.
 ///
 /// # Errors
 ///
 /// Returns an error if there is no keyring, or it stays locked.
-pub async fn delete_api_key(name: &ServerName, address: &Url) -> Result<(), KeyringError> {
-    open().await?.delete(&attributes(name, address)).await?;
+pub async fn delete_api_key(name: &ServerName) -> Result<(), KeyringError> {
+    open().await?.delete(&attributes(name)).await?;
     Ok(())
 }
 
@@ -116,14 +106,10 @@ async fn open() -> Result<Keyring, KeyringError> {
 }
 
 /// What the keyring files a key under. These are not encrypted.
-///
-/// Includes the address, so that a server whose address is changed doesn't get the key meant for the old one.
-fn attributes(name: &ServerName, address: &Url) -> [(&'static str, String); 3] {
-    let address = address.as_str().trim_end_matches('/').to_owned();
+fn attributes(name: &ServerName) -> [(&'static str, String); 2] {
     [
         ("application", "dev.makalila.Picha".to_owned()),
-        ("name", name.to_string()),
-        ("address", address),
+        ("server", name.to_string()),
     ]
 }
 
@@ -135,13 +121,5 @@ mod tests {
     fn debug_output_hides_the_key() {
         let output = format!("{:?}", ApiKey::new("secret-key".to_owned()));
         assert_eq!(output, "ApiKey(hidden)");
-    }
-
-    #[test]
-    fn a_trailing_slash_does_not_matter() {
-        let name = "home".parse().unwrap();
-        let with = attributes(&name, &"https://host/immich/".parse().unwrap());
-        let without = attributes(&name, &"https://host/immich".parse().unwrap());
-        assert_eq!(with, without);
     }
 }

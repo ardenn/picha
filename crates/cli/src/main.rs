@@ -56,6 +56,14 @@ enum ServerCommand {
     },
     /// List the servers.
     List,
+    /// Change a server's address or API key.
+    ///
+    /// Asks for both again, keeping what is left blank, and saves them once Immich has accepted them.
+    Edit { name: ServerName },
+    /// Choose the server to use when none is named.
+    Default { name: ServerName },
+    /// Remove a server, and delete its API key from the keyring.
+    Remove { name: ServerName },
     /// Check the connection to a server, and show whose API key is used.
     Status {
         /// Name of the server, instead of the default one.
@@ -71,6 +79,9 @@ async fn main() -> anyhow::Result<ExitCode> {
             match command {
                 ServerCommand::Add { name } => server::add(name).await?,
                 ServerCommand::List => server::list()?,
+                ServerCommand::Edit { name } => server::edit(name).await?,
+                ServerCommand::Default { name } => server::set_default(&name)?,
+                ServerCommand::Remove { name } => server::remove(&name).await?,
                 ServerCommand::Status { name } => server::show_status(name.as_ref()).await?,
             }
             Ok(ExitCode::SUCCESS)

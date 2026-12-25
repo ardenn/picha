@@ -45,6 +45,13 @@ pub enum ConfigError {
     Save { path: PathBuf, source: io::Error },
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("there is no server called `{name}`; the servers set up are: {known}")]
+pub struct UnknownServer {
+    name: ServerName,
+    known: String,
+}
+
 /// Where the settings are kept, usually `~/.config/picha/config.toml`.
 ///
 /// # Errors
@@ -73,6 +80,21 @@ impl Config {
         toml::from_str(&text).map_err(|source| ConfigError::Invalid {
             path: path.to_owned(),
             source,
+        })
+    }
+
+    /// Returns the server called `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that lists the known servers if there is no such server.
+    pub fn server(&self, name: &ServerName) -> Result<&ServerConfig, UnknownServer> {
+        self.servers.get(name).ok_or_else(|| {
+            let names: Vec<_> = self.servers.keys().map(ToString::to_string).collect();
+            UnknownServer {
+                name: name.clone(),
+                known: names.join(", "),
+            }
         })
     }
 

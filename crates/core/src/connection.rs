@@ -4,7 +4,7 @@ use std::env;
 
 use crate::{
     ServerName,
-    config::{self, Config, ConfigError},
+    config::{self, Config, ConfigError, UnknownServer},
     immich::{AddressError, Url, parse_address},
     keyring::{ApiKey, KeyringError, load_api_key},
 };
@@ -23,14 +23,14 @@ pub enum ConnectionError {
     NotSetUp,
     #[error("no default server is set; choose one with `picha server default <name>`")]
     NoDefault,
-    #[error("there is no server called `{name}`; the servers set up are: {known}")]
-    Unknown { name: ServerName, known: String },
+    #[error(transparent)]
+    Unknown(#[from] UnknownServer),
     #[error("the address of `{name}` can't be used")]
     Address {
         name: ServerName,
         source: AddressError,
     },
-    #[error("no API key is saved for `{name}`; {} can be set instead", name.api_key_variable())]
+    #[error("no API key is saved for `{name}`; add it with `picha server edit {name}`, or set {}", name.api_key_variable())]
     NoKey { name: ServerName },
     #[error("could not look up the API key for `{name}`; {} can be set instead", name.api_key_variable())]
     Keyring {
@@ -64,7 +64,7 @@ async fn choose(
     config: &Config,
     name: Option<&ServerName>,
     given_key: impl FnOnce(&ServerName) -> Option<ApiKey>,
-    load_key: impl AsyncFnOnce(&ServerName, &Url) -> Result<Option<ApiKey>, KeyringError>,
+    load_key: impl AsyncFnOnce(&ServerName) -> Result<Option<ApiKey>, KeyringError>,
 ) -> Result<Connection, ConnectionError> {
     if config.servers.is_empty() {
         return Err(ConnectionError::NotSetUp);
@@ -73,11 +73,7 @@ async fn choose(
         .or(config.default.as_ref())
         .ok_or(ConnectionError::NoDefault)?
         .clone();
-    let Some(server) = config.servers.get(&name) else {
-        let names: Vec<_> = config.servers.keys().map(ToString::to_string).collect();
-        let known = names.join(", ");
-        return Err(ConnectionError::Unknown { name, known });
-    };
+    let server = config.server(&name)?;
     let address = match parse_address(&server.url) {
         Ok(address) => address,
         Err(source) => return Err(ConnectionError::Address { name, source }),
@@ -85,7 +81,7 @@ async fn choose(
 
     let api_key = match given_key(&name) {
         Some(key) => key,
-        None => match load_key(&name, &address).await {
+        None => match load_key(&name).await {
             Ok(Some(key)) => key,
             Ok(None) => return Err(ConnectionError::NoKey { name }),
             Err(source) => return Err(ConnectionError::Keyring { name, source }),
@@ -124,20 +120,19 @@ mod tests {
     }
 
     /// Stands in for a keyring with a different key for every server.
-    async fn saved_key(name: &ServerName, address: &Url) -> Result<Option<ApiKey>, KeyringError> {
-        let host = address.host_str().unwrap();
-        Ok(Some(ApiKey::new(format!("saved for {name} at {host}"))))
+    async fn saved_key(name: &ServerName) -> Result<Option<ApiKey>, KeyringError> {
+        Ok(Some(ApiKey::new(format!("saved for {name}"))))
     }
 
-    async fn no_key(_: &ServerName, _: &Url) -> Result<Option<ApiKey>, KeyringError> {
+    async fn no_key(_: &ServerName) -> Result<Option<ApiKey>, KeyringError> {
         Ok(None)
     }
 
-    async fn locked(_: &ServerName, _: &Url) -> Result<Option<ApiKey>, KeyringError> {
+    async fn locked(_: &ServerName) -> Result<Option<ApiKey>, KeyringError> {
         Err(KeyringError::Locked)
     }
 
-    async fn not_looked_up(_: &ServerName, _: &Url) -> Result<Option<ApiKey>, KeyringError> {
+    async fn not_looked_up(_: &ServerName) -> Result<Option<ApiKey>, KeyringError> {
         panic!("the keyring should not be used")
     }
 
@@ -147,7 +142,7 @@ mod tests {
         let found = choose(&config, None, no_variables, saved_key).await;
         let found = found.unwrap();
         assert_eq!(found.address.as_str(), "https://home.example.com/");
-        assert_eq!(found.api_key.as_str(), "saved for home at home.example.com");
+        assert_eq!(found.api_key.as_str(), "saved for home");
     }
 
     #[tokio::test]
@@ -156,7 +151,7 @@ mod tests {
         let found = choose(&config, Some(&name("test")), no_variables, saved_key).await;
         let found = found.unwrap();
         assert_eq!(found.address.as_str(), "https://test.example.com/");
-        assert_eq!(found.api_key.as_str(), "saved for test at test.example.com");
+        assert_eq!(found.api_key.as_str(), "saved for test");
     }
 
     #[tokio::test]
@@ -171,7 +166,7 @@ mod tests {
 
         let test = choose(&config, Some(&name("test")), variables, saved_key).await;
         let key = test.unwrap().api_key;
-        assert_eq!(key.as_str(), "saved for test at test.example.com");
+        assert_eq!(key.as_str(), "saved for test");
     }
 
     #[tokio::test]
