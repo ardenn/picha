@@ -13,7 +13,7 @@ cd "$dev/immich"
 podman compose down
 # Postgres files belong to a sub-UID; inside the user namespace they are ours to delete.
 podman unshare rm -rf data
-mkdir -p data/library data/postgres
+mkdir -p data/library data/postgres data/cache
 podman compose up -d
 
 until curl -sf "$url/api/server/ping" >/dev/null; do sleep 2; done
