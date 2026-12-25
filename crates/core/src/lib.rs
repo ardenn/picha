@@ -1,3 +1,4 @@
+pub mod config;
 pub mod hash;
 pub mod immich;
 pub mod media;
