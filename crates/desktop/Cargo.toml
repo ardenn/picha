@@ -1,5 +1,5 @@
 [package]
-name = "picha-app"
+name = "picha-desktop"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

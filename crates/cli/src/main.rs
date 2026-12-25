@@ -1,5 +1,7 @@
 //! The `picha` command.
 
+mod gui;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -14,12 +16,12 @@ use picha_core::{
 };
 use tokio::sync::mpsc::{self, Receiver};
 
-/// A desktop companion for Immich.
+/// A desktop companion for Immich. Without a command, opens the GUI.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "picha", version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -39,7 +41,11 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     match Cli::parse().command {
-        Command::Sync { folder, server } => run_sync(&folder, &server).await,
+        Some(Command::Sync { folder, server }) => run_sync(&folder, &server).await,
+        None => {
+            gui::open()?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

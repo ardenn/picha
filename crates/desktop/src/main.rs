@@ -1,4 +1,4 @@
-//! The Picha window.
+//! The Picha GUI.
 
 mod app;
 mod progress;
