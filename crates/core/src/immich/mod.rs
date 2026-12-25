@@ -101,6 +101,10 @@ impl Client {
         &self,
         checksums: &[Checksum],
     ) -> Result<HashMap<Checksum, String>, ImmichError> {
+        // Immich 4.0.1 answers an empty list with an internal error.
+        if checksums.is_empty() {
+            return Ok(HashMap::new());
+        }
         let assets = checksums
             .iter()
             .map(|checksum| CheckItem {
@@ -300,6 +304,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(existing, HashMap::from([(known, "a1".to_owned())]));
+    }
+
+    #[tokio::test]
+    async fn does_not_ask_about_an_empty_list() {
+        let existing = client("http://127.0.0.1:1")
+            .find_existing(&[])
+            .await
+            .unwrap();
+        assert!(existing.is_empty());
     }
 
     #[tokio::test]
