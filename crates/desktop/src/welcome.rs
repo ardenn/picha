@@ -12,24 +12,28 @@ use picha_core::{
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 pub struct Welcome {
+    name: String,
+    address: String,
+    /// Whether an API key was entered. The key itself stays in its field until it is needed.
+    has_key: bool,
     is_connecting: bool,
-    is_exposed: bool,
     error: String,
 }
 
 /// What was entered.
-#[derive(Debug)]
-pub struct Details {
+struct Details {
     name: String,
     address: String,
-    // Not a `String`, because Relm4 can log messages.
     api_key: ApiKey,
 }
 
 #[derive(Debug)]
 pub enum Input {
+    NameChanged(String),
     AddressChanged(String),
-    Connect(Details),
+    KeyChanged { is_empty: bool },
+    // Not a `String`, because Relm4 can log messages.
+    Connect(ApiKey),
 }
 
 #[relm4::component(pub)]
@@ -57,13 +61,14 @@ impl Component for Welcome {
                         #[watch]
                         set_sensitive: !model.is_connecting,
 
-                        #[name = "name_row"]
                         adw::EntryRow {
                             set_title: "Name",
-                            set_text: "Home",
+                            set_text: &model.name,
+                            connect_changed[sender] => move |row| {
+                                sender.input(Input::NameChanged(row.text().into()));
+                            },
                         },
 
-                        #[name = "address_row"]
                         adw::EntryRow {
                             set_title: "Immich Address",
                             set_input_purpose: gtk::InputPurpose::Url,
@@ -75,6 +80,10 @@ impl Component for Welcome {
                         #[name = "key_row"]
                         adw::PasswordEntryRow {
                             set_title: "API Key",
+                            connect_changed[sender] => move |row| {
+                                let is_empty = row.text().trim().is_empty();
+                                sender.input(Input::KeyChanged { is_empty });
+                            },
                             // Enter does the same as the button.
                             connect_entry_activated[connect_button] => move |_| {
                                 connect_button.emit_clicked();
@@ -87,7 +96,7 @@ impl Component for Welcome {
                         add_css_class: "warning",
                         set_label: "This address is not encrypted, so others on the network could read your API key.",
                         #[watch]
-                        set_visible: model.is_exposed,
+                        set_visible: model.is_exposed(),
                     },
 
                     gtk::Label {
@@ -107,13 +116,10 @@ impl Component for Welcome {
                         #[watch]
                         set_label: if model.is_connecting { "Connecting…" } else { "Connect" },
                         #[watch]
-                        set_sensitive: !model.is_connecting,
-                        connect_clicked[sender, name_row, address_row, key_row] => move |_| {
-                            sender.input(Input::Connect(Details {
-                                name: name_row.text().trim().to_owned(),
-                                address: address_row.text().trim().to_owned(),
-                                api_key: ApiKey::new(key_row.text().trim().to_owned()),
-                            }));
+                        set_sensitive: model.can_connect(),
+                        connect_clicked[sender, key_row] => move |_| {
+                            let api_key = ApiKey::new(key_row.text().trim().to_owned());
+                            sender.input(Input::Connect(api_key));
                         },
                     },
                 },
@@ -123,8 +129,10 @@ impl Component for Welcome {
 
     fn init((): (), root: Self::Root, sender: ComponentSender<Self>) -> ComponentParts<Self> {
         let model = Welcome {
+            name: "Home".to_owned(),
+            address: String::new(),
+            has_key: false,
             is_connecting: false,
-            is_exposed: false,
             error: String::new(),
         };
         let widgets = view_output!();
@@ -133,10 +141,15 @@ impl Component for Welcome {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
-            Input::AddressChanged(address) => {
-                self.is_exposed = parse_address(&address).is_ok_and(|address| is_exposed(&address));
-            }
-            Input::Connect(details) => {
+            Input::NameChanged(name) => self.name = name,
+            Input::AddressChanged(address) => self.address = address,
+            Input::KeyChanged { is_empty } => self.has_key = !is_empty,
+            Input::Connect(api_key) => {
+                let details = Details {
+                    name: self.name.trim().to_owned(),
+                    address: self.address.trim().to_owned(),
+                    api_key,
+                };
                 self.is_connecting = true;
                 self.error.clear();
                 sender.oneshot_command(add(details));
@@ -161,6 +174,21 @@ impl Component for Welcome {
     }
 }
 
+impl Welcome {
+    /// Whether every field is filled in. Mistakes in them are only reported after connecting.
+    fn can_connect(&self) -> bool {
+        !self.name.trim().is_empty()
+            && !self.address.trim().is_empty()
+            && self.has_key
+            && !self.is_connecting
+    }
+
+    /// Whether the API key would be sent unencrypted.
+    fn is_exposed(&self) -> bool {
+        parse_address(&self.address).is_ok_and(|address| is_exposed(&address))
+    }
+}
+
 /// Saves the server if Immich accepts its details.
 async fn add(details: Details) -> anyhow::Result<Connection> {
     ensure!(!details.name.is_empty(), "Enter a name for the server.");
@@ -181,4 +209,50 @@ async fn add(details: Details) -> anyhow::Result<Connection> {
     client.current_user().await?;
     add_server(&connection).await?;
     Ok(connection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filled_in() -> Welcome {
+        Welcome {
+            name: "Home".to_owned(),
+            address: "https://photos.example.com".to_owned(),
+            has_key: true,
+            is_connecting: false,
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn connects_only_when_every_field_is_filled_in() {
+        assert!(filled_in().can_connect());
+
+        let mut no_name = filled_in();
+        no_name.name = "  ".to_owned();
+        assert!(!no_name.can_connect());
+
+        let mut no_address = filled_in();
+        no_address.address.clear();
+        assert!(!no_address.can_connect());
+
+        let mut no_key = filled_in();
+        no_key.has_key = false;
+        assert!(!no_key.can_connect());
+    }
+
+    #[test]
+    fn does_not_connect_twice() {
+        let mut connecting = filled_in();
+        connecting.is_connecting = true;
+        assert!(!connecting.can_connect());
+    }
+
+    #[test]
+    fn a_mistyped_address_can_still_be_tried() {
+        let mut mistyped = filled_in();
+        mistyped.address = "not an address".to_owned();
+        assert!(mistyped.can_connect());
+    }
 }
