@@ -6,8 +6,11 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use rusqlite::Connection;
+use jiff::Timestamp;
+use rusqlite::{Connection, ToSql, types::ToSqlOutput};
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
+
+use crate::hash::Checksum;
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
@@ -16,8 +19,27 @@ const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 
 #[derive(Debug)]
 pub struct Database {
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing is stored yet"))]
     connection: Connection,
+}
+
+/// A folder to import from, which is what identifies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// What the source is called on screen. Another source can have the same name.
+    pub name: String,
+    pub folder: PathBuf,
+}
+
+impl Source {
+    /// Names a source after its folder, or its whole path if that has no name, as with `/`.
+    #[must_use]
+    pub fn from_folder(folder: PathBuf) -> Self {
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            folder,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +60,10 @@ pub enum DatabaseError {
         path: PathBuf,
         source: rusqlite_migration::Error,
     },
+    #[error("the name of the folder {} isn't valid text, so it can't be saved", .0.display())]
+    NotText(PathBuf),
+    #[error("could not read or change the database")]
+    Query(#[from] rusqlite::Error),
 }
 
 /// Where the database is kept, usually `~/.local/share/picha/state.db`.
@@ -86,6 +112,125 @@ impl Database {
             .map_err(open_error)?;
         Ok(Self { connection })
     }
+
+    /// Saves a folder to import from. Its path should be absolute. If the folder is already saved, nothing changes, not
+    /// even its name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder's path isn't valid UTF-8, or if the database can't be changed.
+    pub fn add_source(&self, source: &Source) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO sources (path, name) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            [&source_path(&source.folder)?, &source.name],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the sources, ordered by name. Some of the folders may not be there at the moment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn sources(&self) -> Result<Vec<Source>, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name, path FROM sources ORDER BY name COLLATE NOCASE, path")?;
+        let sources = statement.query_map([], |row| {
+            Ok(Source {
+                name: row.get("name")?,
+                folder: row.get::<_, String>("path")?.into(),
+            })
+        })?;
+        Ok(sources.collect::<Result<_, _>>()?)
+    }
+
+    /// Changes the name of the source with this folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder's path isn't valid UTF-8, or if the database can't be changed.
+    pub fn rename_source(&self, folder: &Path, name: &str) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "UPDATE sources SET name = ?2 WHERE path = ?1",
+            [&source_path(folder)?, name],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets a folder to import from. What was imported from it is still remembered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder's path isn't valid UTF-8, or if the database can't be changed.
+    pub fn remove_source(&self, folder: &Path) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "DELETE FROM sources WHERE path = ?1",
+            [source_path(folder)?],
+        )?;
+        Ok(())
+    }
+
+    /// Remembers that a file was imported from `source_path`, and is now at `import_path` within the import folder. If
+    /// a file with the same contents was already imported, the first one is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_import(
+        &self,
+        checksum: &Checksum,
+        source_path: &Path,
+        import_path: &Path,
+        imported_at: Timestamp,
+    ) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO imports (sha1, source_path, import_path, imported_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO NOTHING",
+            (
+                checksum,
+                // Approximate if a path isn't valid UTF-8. The checksum is what identifies the file.
+                source_path.to_string_lossy(),
+                import_path.to_string_lossy(),
+                moment(imported_at),
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Whether a file with these contents was ever imported, even if it has since been deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_imported(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
+        // Asked once for each file on a card, so the prepared query is kept.
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT 1 FROM imports WHERE sha1 = ?1")?;
+        Ok(statement.exists([checksum])?)
+    }
+}
+
+impl ToSql for Checksum {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_bytes().into())
+    }
+}
+
+/// Returns a folder's path as it is stored, so that `/photos/` and `/photos` are the same.
+fn source_path(folder: &Path) -> Result<String, DatabaseError> {
+    let folder: PathBuf = folder.components().collect();
+    folder
+        .into_os_string()
+        .into_string()
+        .map_err(|folder| DatabaseError::NotText(folder.into()))
+}
+
+/// Writes a moment as it is stored, such as `2026-12-26T10:15:30Z`. Always in whole seconds, so that times sort
+/// correctly as text.
+fn moment(time: Timestamp) -> String {
+    time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 #[cfg(test)]
@@ -93,6 +238,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::hash::hash_reader;
 
     fn database_path() -> (TempDir, PathBuf) {
         let folder = tempfile::tempdir().unwrap();
@@ -109,18 +255,11 @@ mod tests {
     fn keeps_its_contents_when_reopened() {
         let (_folder, path) = database_path();
         let database = Database::open(&path).unwrap();
-        database
-            .connection
-            .execute("INSERT INTO sources (path) VALUES ('/photos')", [])
-            .unwrap();
+        database.add_source(&source("/photos")).unwrap();
         drop(database);
 
         let database = Database::open(&path).unwrap();
-        let source: String = database
-            .connection
-            .query_row("SELECT path FROM sources", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(source, "/photos");
+        assert_eq!(database.sources().unwrap(), [source("/photos")]);
     }
 
     #[test]
@@ -130,14 +269,10 @@ mod tests {
         let command = Database::open(&path).unwrap();
         window
             .connection
-            .execute_batch("BEGIN IMMEDIATE; INSERT INTO sources (path) VALUES ('/photos');")
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO sources (path, name) VALUES ('/a', 'a');")
             .unwrap();
         // Sees the database as it was before the unfinished change.
-        let count: i64 = command
-            .connection
-            .query_row("SELECT count(*) FROM sources", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
+        assert!(command.sources().unwrap().is_empty());
     }
 
     #[test]
@@ -161,5 +296,111 @@ mod tests {
         fs::write(&path, "not a database, but long enough to look at").unwrap();
         Database::open(&path).unwrap_err();
         assert!(fs::read_to_string(&path).unwrap().starts_with("not a"));
+    }
+
+    fn source(folder: &str) -> Source {
+        Source::from_folder(folder.into())
+    }
+
+    fn new_database() -> (TempDir, Database) {
+        let (folder, path) = database_path();
+        let database = Database::open(&path).unwrap();
+        (folder, database)
+    }
+
+    #[test]
+    fn saves_each_source_once() {
+        let (_folder, database) = new_database();
+        for folder in ["/photos/phone", "/run/media/me/EOS", "/photos/phone/"] {
+            database.add_source(&source(folder)).unwrap();
+        }
+        let expected = ["/run/media/me/EOS", "/photos/phone"].map(source);
+        assert_eq!(database.sources().unwrap(), expected);
+    }
+
+    #[test]
+    fn names_a_source_after_its_folder() {
+        assert_eq!(source("/run/media/me/EOS_DIGITAL/").name, "EOS_DIGITAL");
+        assert_eq!(source("/").name, "/");
+    }
+
+    #[test]
+    fn adding_a_source_again_keeps_its_new_name() {
+        let (_folder, database) = new_database();
+        let card = source("/run/media/me/EOS_DIGITAL");
+        database.add_source(&card).unwrap();
+        database.rename_source(&card.folder, "Canon card").unwrap();
+        database.add_source(&card).unwrap();
+
+        let sources = database.sources().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "Canon card");
+    }
+
+    #[test]
+    fn removes_only_the_source_given() {
+        let (_folder, database) = new_database();
+        database.add_source(&source("/a")).unwrap();
+        database.add_source(&source("/b")).unwrap();
+        database.remove_source(Path::new("/a/")).unwrap();
+        assert_eq!(database.sources().unwrap(), [source("/b")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_source_whose_name_is_not_text() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let (_folder, database) = new_database();
+        let folder = Path::new(OsStr::from_bytes(b"/photos/\xff"));
+        let error = database
+            .add_source(&Source::from_folder(folder.to_owned()))
+            .unwrap_err();
+        assert!(matches!(error, DatabaseError::NotText(_)), "{error}");
+    }
+
+    #[test]
+    fn recognises_the_same_photo_from_another_place() {
+        let (_folder, database) = new_database();
+        let photo = hash_reader(&b"photo"[..]).unwrap();
+        let time = Timestamp::UNIX_EPOCH;
+        assert!(!database.is_imported(&photo).unwrap());
+
+        let record = |source, imported| {
+            database.record_import(&photo, Path::new(source), Path::new(imported), time)
+        };
+        record("/card/a.jpg", "2026-12-26/a.jpg").unwrap();
+        record("/phone/b.jpg", "2026-12-27/b.jpg").unwrap();
+
+        assert!(database.is_imported(&photo).unwrap());
+        let another = hash_reader(&b"another photo"[..]).unwrap();
+        assert!(!database.is_imported(&another).unwrap());
+        let sources: String = database
+            .connection
+            .query_row("SELECT group_concat(source_path) FROM imports", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(sources, "/card/a.jpg");
+    }
+
+    #[test]
+    fn stores_moments_in_whole_seconds() {
+        let time: Timestamp = "2026-12-26T13:15:30.987+03:00".parse().unwrap();
+        assert_eq!(moment(time), "2026-12-26T10:15:30Z");
+    }
+
+    #[test]
+    fn rejects_a_time_in_another_format() {
+        let (_folder, database) = new_database();
+        let insert = |time: &str| {
+            database.connection.execute(
+                "INSERT INTO imports VALUES (randomblob(20), '/a', 'a', ?1)",
+                [time],
+            )
+        };
+        insert("2026-12-26T10:15:30Z").unwrap();
+        insert("2026-12-26 10:15:30").unwrap_err();
+        insert("2026-12-26T10:15:30.5Z").unwrap_err();
     }
 }

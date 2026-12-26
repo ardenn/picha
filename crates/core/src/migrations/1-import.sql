@@ -1,6 +1,8 @@
+-- Folders to import from.
 CREATE TABLE sources (
   id    INTEGER PRIMARY KEY,
-  path  TEXT NOT NULL UNIQUE                 -- a folder to import from
+  path  TEXT NOT NULL UNIQUE,
+  name  TEXT NOT NULL                        -- shown on screen; two sources can have the same one
 ) STRICT;
 
 -- What has been imported. A row outlives its file, so that deleting the file doesn't bring it back.
