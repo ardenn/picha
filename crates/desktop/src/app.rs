@@ -1,6 +1,6 @@
 //! The main window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
 use picha_core::{
@@ -15,7 +15,11 @@ use relm4::{
 };
 use tokio::sync::mpsc;
 
-use crate::{progress::Progress, welcome::Welcome};
+use crate::{
+    progress::Progress,
+    state::{self, State},
+    welcome::Welcome,
+};
 
 pub struct App {
     /// Shown instead of the rest while there is no server set up.
@@ -77,6 +81,8 @@ pub enum Input {
 #[derive(Debug)]
 pub enum TaskMessage {
     Connected(Result<Connection, ConnectionError>),
+    /// The folder chosen in an earlier run, if it is still there.
+    FolderFound(Option<PathBuf>),
     Event(SyncEvent),
     Finished(Result<Summary, ImmichError>),
 }
@@ -205,6 +211,8 @@ impl Component for App {
         sender.oneshot_command(async move {
             TaskMessage::Connected(find_connection(id.as_ref()).await)
         });
+        // In the background, because looking at a folder on a network drive can take a while.
+        sender.spawn_oneshot_command(|| TaskMessage::FolderFound(last_folder()));
         let welcome_page = model.welcome.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -214,7 +222,10 @@ impl Component for App {
         match input {
             Input::ServerAdded(connection) => self.use_server(&connection),
             Input::ChooseFolder => choose_folder(root, sender.input_sender().clone()),
-            Input::FolderChosen(folder) => self.folder = Some(folder),
+            Input::FolderChosen(folder) => {
+                remember_folder(&folder);
+                self.folder = Some(folder);
+            }
             Input::Sync => self.start_sync(&sender),
         }
     }
@@ -234,6 +245,8 @@ impl Component for App {
                 self.server = ServerState::Failed;
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
+            // A folder chosen in the meantime is kept.
+            TaskMessage::FolderFound(folder) => self.folder = self.folder.take().or(folder),
             TaskMessage::Event(event) => self.progress.apply(event),
             TaskMessage::Finished(result) => {
                 self.is_syncing = false;
@@ -301,6 +314,33 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, events), forward);
     output.emit(TaskMessage::Finished(result));
+}
+
+/// Returns the folder chosen in an earlier run. The window works without it, so a failure is only logged.
+fn last_folder() -> Option<PathBuf> {
+    match state::default_path().and_then(|path| State::load(&path)) {
+        Ok(state) => state.available_folder(),
+        Err(error) => {
+            eprintln!(
+                "Starting without a folder: {:#}",
+                anyhow::Error::from(error)
+            );
+            None
+        }
+    }
+}
+
+/// Saves the folder for the next run. A failure is only logged, as the folder can still be used in this one.
+fn remember_folder(folder: &Path) {
+    let state = State {
+        folder: Some(folder.to_owned()),
+    };
+    if let Err(error) = state::default_path().and_then(|path| state.save(&path)) {
+        eprintln!(
+            "The folder won't be remembered: {:#}",
+            anyhow::Error::from(error)
+        );
+    }
 }
 
 /// Shows the system's folder chooser. Nothing is sent if it is cancelled.

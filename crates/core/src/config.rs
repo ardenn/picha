@@ -8,7 +8,7 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
 use crate::ServerId;
@@ -71,18 +71,7 @@ impl Config {
     ///
     /// Returns an error if the file can't be read or isn't valid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                let path = path.to_owned();
-                return Err(ConfigError::Read { path, source });
-            }
-        };
-        toml::from_str(&text).map_err(|source| ConfigError::Invalid {
-            path: path.to_owned(),
-            source,
-        })
+        load_toml(path)
     }
 
     /// Returns the server with this ID.
@@ -119,14 +108,43 @@ impl Config {
     ///
     /// Returns an error if the file can't be written. Any existing file is then left as it was.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        toml::to_string_pretty(self)
-            .map_err(io::Error::other)
-            .and_then(|text| replace_file(path, &text))
-            .map_err(|source| ConfigError::Save {
-                path: path.to_owned(),
-                source,
-            })
+        save_toml(path, self)
     }
+}
+
+/// Reads a TOML file, or returns the default value if there is no such file.
+///
+/// # Errors
+///
+/// Returns an error if the file can't be read or isn't valid.
+pub fn load_toml<T: DeserializeOwned + Default>(path: &Path) -> Result<T, ConfigError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(T::default()),
+        Err(source) => {
+            let path = path.to_owned();
+            return Err(ConfigError::Read { path, source });
+        }
+    };
+    toml::from_str(&text).map_err(|source| ConfigError::Invalid {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Writes a TOML file, creating its folder if needed.
+///
+/// # Errors
+///
+/// Returns an error if the file can't be written. Any existing file is then left as it was.
+pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
+    toml::to_string_pretty(value)
+        .map_err(io::Error::other)
+        .and_then(|text| replace_file(path, &text))
+        .map_err(|source| ConfigError::Save {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 /// Writes a complete new file, then swaps it into place, so that a crash can't leave a half-written one.

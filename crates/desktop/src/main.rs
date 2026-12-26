@@ -2,6 +2,7 @@
 
 mod app;
 mod progress;
+mod state;
 mod welcome;
 
 use adw::{
