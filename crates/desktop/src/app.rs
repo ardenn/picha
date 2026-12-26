@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use adw::{gio, prelude::*};
+use adw::{gio, glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     ServerId,
@@ -34,6 +34,10 @@ pub struct App {
     /// The server in use. `None` until one is found, which means looking for the default.
     server_id: Option<ServerId>,
     server: ServerState,
+    /// The servers to switch between.
+    server_menu: gio::Menu,
+    /// Switches to a server from `server_menu`. Its state is the ID of the one in use, which the menu marks.
+    server_action: gio::SimpleAction,
     /// The number of the newest lookup. Answers to older ones are ignored, as they may arrive late.
     latest_lookup: usize,
     /// The folders to import from.
@@ -109,6 +113,7 @@ impl Server {
 #[derive(Debug)]
 pub enum Input {
     ServerAdded(Connection),
+    SwitchServer(ServerId),
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
     ChooseSource,
@@ -213,6 +218,17 @@ impl Component for App {
                                     set_title: model.server.name(),
                                     #[watch]
                                     set_subtitle: model.server.address(),
+
+                                    // A button that opens a menu.
+                                    add_suffix = &gtk::MenuButton {
+                                        set_label: "Switch",
+                                        set_valign: gtk::Align::Center,
+                                        set_menu_model: Some(&model.server_menu),
+                                        #[watch]
+                                        set_visible: model.server_menu.n_items() > 1,
+                                        #[watch]
+                                        set_sensitive: model.job.is_none(),
+                                    },
                                 },
                             },
 
@@ -312,6 +328,8 @@ impl Component for App {
             welcome_form,
             server_id: id,
             server: ServerState::LookingUp,
+            server_menu: gio::Menu::new(),
+            server_action: add_server_action(&root, &sender),
             latest_lookup: 0,
             sources: FactoryVecDeque::builder()
                 .launch(adw::PreferencesGroup::default())
@@ -335,7 +353,18 @@ impl Component for App {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
-            Input::ServerAdded(connection) => self.use_server(&connection),
+            Input::ServerAdded(connection) => {
+                self.use_server(&connection);
+                self.update_server_menu();
+            }
+            Input::SwitchServer(id) => {
+                if self.server_id.as_ref() != Some(&id) {
+                    self.server_id = Some(id);
+                    // What it says is about the other server.
+                    self.progress = Progress::default();
+                    self.look_up_server(&sender);
+                }
+            }
             Input::Focused | Input::PreferencesChanged(preferences::Output::Sources) => {
                 load_sources(&sender);
             }
@@ -362,6 +391,7 @@ impl Component for App {
                     self.server_id = None;
                     self.look_up_server(&sender);
                 }
+                self.update_server_menu();
             }
             Input::Import(source) => self.start_import(source, &sender),
             Input::Sync => self.start_sync(&sender),
@@ -377,7 +407,10 @@ impl Component for App {
         match message {
             TaskMessage::ServerLookup { number, .. } if number != self.latest_lookup => {}
             TaskMessage::ServerLookup { result, .. } => match result {
-                Ok(connection) => self.use_server(&connection),
+                Ok(connection) => {
+                    self.use_server(&connection);
+                    self.update_server_menu();
+                }
                 Err(ConnectionError::NotSetUp) => self.server = ServerState::NotSetUp,
                 Err(error) => {
                     self.server = ServerState::Failed;
@@ -424,6 +457,7 @@ impl App {
         self.server = ServerState::LookingUp;
         self.latest_lookup += 1;
         let number = self.latest_lookup;
+        self.update_server_menu();
         let id = self.server_id.clone();
         // In the background, because the keyring may stop to ask for its password.
         sender.oneshot_command(async move {
@@ -441,6 +475,27 @@ impl App {
                 ServerState::Failed
             }
         };
+    }
+
+    fn update_server_menu(&self) {
+        // A problem with the settings is reported when the server is looked up.
+        let Ok(config) = config::default_path().and_then(|path| Config::load(&path)) else {
+            return;
+        };
+        self.server_menu.remove_all();
+        for (id, server) in config.servers {
+            // In a menu, a single `_` would underline the letter after it.
+            let label = server.name.replace('_', "__");
+            let item = gio::MenuItem::new(Some(&label), None);
+            item.set_action_and_target_value(
+                Some("win.server"),
+                Some(&id.to_string().to_variant()),
+            );
+            self.server_menu.append_item(&item);
+        }
+        let in_use = self.server_id.as_ref().map(ToString::to_string);
+        self.server_action
+            .set_state(&in_use.unwrap_or_default().to_variant());
     }
 
     fn needs_setup(&self) -> bool {
@@ -518,8 +573,9 @@ impl App {
     /// Records what is running, and tells the rows, which disable their buttons in the meantime.
     fn set_job(&mut self, job: Option<Job>) {
         self.sources.broadcast(JobChanged(job.clone()));
-        // Otherwise the import folder could be changed during an import.
+        // Otherwise the import folder or server could be changed while it is in use.
         self.preferences_action.set_enabled(job.is_none());
+        self.server_action.set_enabled(job.is_none());
         self.job = job;
     }
 
@@ -601,6 +657,24 @@ fn add_preferences_action(
     action.connect_activate(move |_, _| sender.input(Input::OpenPreferences));
     window.add_action(&action);
     relm4::main_application().set_accels_for_action("win.preferences", &["<Ctrl>comma"]);
+    action
+}
+
+/// Lets the menu of servers switch to one. Each item sends the ID of its server.
+fn add_server_action(
+    window: &adw::ApplicationWindow,
+    sender: &ComponentSender<App>,
+) -> gio::SimpleAction {
+    let none = "".to_variant();
+    let action = gio::SimpleAction::new_stateful("server", Some(glib::VariantTy::STRING), &none);
+    let sender = sender.clone();
+    action.connect_activate(move |_, id| {
+        let id = id.and_then(glib::Variant::str);
+        if let Some(id) = id.and_then(|id| id.parse().ok()) {
+            sender.input(Input::SwitchServer(id));
+        }
+    });
+    window.add_action(&action);
     action
 }
 
