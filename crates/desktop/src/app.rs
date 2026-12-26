@@ -20,12 +20,31 @@ use crate::{progress::Progress, welcome::Welcome};
 pub struct App {
     /// Shown instead of the rest while there is no server set up.
     welcome: Controller<Welcome>,
-    is_set_up: bool,
-    /// `None` until the server and its key are found, or if they can't be.
-    server: Option<Server>,
+    server: ServerState,
     folder: Option<PathBuf>,
     is_syncing: bool,
     progress: Progress,
+}
+
+/// How far the window has got with finding its server.
+enum ServerState {
+    /// Still looking for the server and its key.
+    Connecting,
+    /// No server has been added yet.
+    NotSetUp,
+    Ready(Server),
+    /// There is a server, but it can't be used. The reason is in the status text.
+    Failed,
+}
+
+impl ServerState {
+    fn label(&self) -> &str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Ready(server) => &server.label,
+            Self::NotSetUp | Self::Failed => "Not connected",
+        }
+    }
 }
 
 /// The server in use.
@@ -84,13 +103,13 @@ impl Component for App {
                     #[local_ref]
                     welcome_page -> adw::StatusPage {
                         #[watch]
-                        set_visible: !model.is_set_up,
+                        set_visible: model.needs_setup(),
                         set_vexpand: true,
                     },
 
                     adw::Clamp {
                         #[watch]
-                        set_visible: model.is_set_up,
+                        set_visible: !model.needs_setup(),
                         set_margin_all: 24,
 
                         gtk::Box {
@@ -102,7 +121,7 @@ impl Component for App {
                                     set_title: "Server",
                                     set_use_markup: false,
                                     #[watch]
-                                    set_subtitle: model.server_label(),
+                                    set_subtitle: model.server.label(),
                                 },
 
                                 adw::ActionRow {
@@ -177,8 +196,7 @@ impl Component for App {
             .forward(sender.input_sender(), Input::ServerAdded);
         let model = App {
             welcome,
-            is_set_up: true,
-            server: None,
+            server: ServerState::Connecting,
             folder: None,
             is_syncing: false,
             progress: Progress::default(),
@@ -209,8 +227,11 @@ impl Component for App {
     ) {
         match message {
             TaskMessage::Connected(Ok(connection)) => self.use_server(&connection),
-            TaskMessage::Connected(Err(ConnectionError::NotSetUp)) => self.is_set_up = false,
+            TaskMessage::Connected(Err(ConnectionError::NotSetUp)) => {
+                self.server = ServerState::NotSetUp;
+            }
             TaskMessage::Connected(Err(error)) => {
+                self.server = ServerState::Failed;
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
             TaskMessage::Event(event) => self.progress.apply(event),
@@ -230,18 +251,17 @@ impl Component for App {
 
 impl App {
     fn use_server(&mut self, connection: &Connection) {
-        self.is_set_up = true;
-        match Server::new(connection) {
-            Ok(server) => self.server = Some(server),
-            Err(error) => self.progress.status = format!("{:#}", anyhow::Error::from(error)),
-        }
+        self.server = match Server::new(connection) {
+            Ok(server) => ServerState::Ready(server),
+            Err(error) => {
+                self.progress.status = format!("{:#}", anyhow::Error::from(error));
+                ServerState::Failed
+            }
+        };
     }
 
-    fn server_label(&self) -> &str {
-        match &self.server {
-            Some(server) => &server.label,
-            None => "Not connected",
-        }
+    fn needs_setup(&self) -> bool {
+        matches!(self.server, ServerState::NotSetUp)
     }
 
     fn folder_name(&self) -> String {
@@ -252,12 +272,12 @@ impl App {
     }
 
     fn can_sync(&self) -> bool {
-        self.server.is_some() && self.folder.is_some() && !self.is_syncing
+        matches!(self.server, ServerState::Ready(_)) && self.folder.is_some() && !self.is_syncing
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
     fn start_sync(&mut self, sender: &ComponentSender<Self>) {
-        let (Some(server), Some(folder)) = (&self.server, self.folder.clone()) else {
+        let (ServerState::Ready(server), Some(folder)) = (&self.server, self.folder.clone()) else {
             return;
         };
         let client = server.client.clone();
