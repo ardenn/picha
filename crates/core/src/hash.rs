@@ -3,7 +3,7 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, ErrorKind, Read},
+    io::{self, ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -35,14 +35,23 @@ pub fn hash_file(path: &Path) -> io::Result<Checksum> {
     hash_reader(File::open(path)?)
 }
 
-fn hash_reader(mut reader: impl Read) -> io::Result<Checksum> {
+fn hash_reader(reader: impl Read) -> io::Result<Checksum> {
+    copy_and_hash(reader, io::sink())
+}
+
+/// Copies everything from `reader` to `writer`, and returns the checksum of what was read.
+pub(crate) fn copy_and_hash(mut reader: impl Read, mut writer: impl Write) -> io::Result<Checksum> {
     let mut hasher = Sha1::new();
     let mut buffer = vec![0; BUFFER_SIZE];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(Checksum(hasher.finalize().into())),
             // A read may fill only part of the buffer; the rest is left over from earlier reads.
-            Ok(count) => hasher.update(&buffer[..count]),
+            Ok(count) => {
+                let chunk = &buffer[..count];
+                hasher.update(chunk);
+                writer.write_all(chunk)?;
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -71,6 +80,15 @@ mod tests {
         let data: Vec<u8> = (0..=250).cycle().take(BUFFER_SIZE * 2 + 123).collect();
         let expected = Checksum(Sha1::digest(&data).into());
         assert_eq!(hash_reader(data.as_slice()).unwrap(), expected);
+    }
+
+    #[test]
+    fn copies_what_it_hashes() {
+        let data = vec![7; BUFFER_SIZE + 123];
+        let mut copy = Vec::new();
+        let checksum = copy_and_hash(data.as_slice(), &mut copy).unwrap();
+        assert_eq!(copy, data);
+        assert_eq!(checksum, hash_reader(data.as_slice()).unwrap());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod connection;
+pub mod copy;
 pub mod hash;
 pub mod immich;
 pub mod import;
