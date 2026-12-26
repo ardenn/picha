@@ -1,4 +1,4 @@
-//! Copying new files into the import folder.
+//! Working out where imported files go.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -17,7 +17,7 @@ const CAMERA_ROOT: &str = "DCIM";
 
 /// A file to copy, and where to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedCopy {
+pub(super) struct PlannedCopy {
     pub from: PathBuf,
     pub to: PathBuf,
 }
@@ -45,7 +45,7 @@ pub enum PlanError {
 ///
 /// Returns an error if one folder is inside the other, if a file isn't in `source`, or if the import folder can't be
 /// read.
-pub fn plan(
+pub(super) fn plan(
     source: &Path,
     import_folder: &Path,
     date: Date,
@@ -82,7 +82,7 @@ pub fn plan(
 
 /// Splits `IMG_1.JPG` into `IMG_1` and `.JPG`. A sidecar can be named after the whole file, so `IMG_1.JPG.xmp` becomes
 /// `IMG_1` and `.JPG.xmp`.
-fn split_extension(file: &Path) -> (PathBuf, OsString) {
+pub(super) fn split_extension(file: &Path) -> (PathBuf, OsString) {
     let stem = file.with_extension("");
     let Some(extension) = file.extension() else {
         return (stem, OsString::new());
@@ -147,7 +147,7 @@ fn is_on_disk(path: &Path) -> Result<bool, PlanError> {
 }
 
 /// Otherwise, an import could pick up its own copies.
-fn check_overlap(source: &Path, import_folder: &Path) -> Result<(), PlanError> {
+pub(super) fn check_overlap(source: &Path, import_folder: &Path) -> Result<(), PlanError> {
     let real_source = real_path(source)?;
     let real_import_folder = real_path(import_folder)?;
     if real_source.starts_with(&real_import_folder) || real_import_folder.starts_with(&real_source)

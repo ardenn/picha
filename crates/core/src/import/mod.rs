@@ -1,0 +1,417 @@
+//! Bringing everything new in a folder into the import folder.
+
+mod plan;
+
+use std::{
+    collections::HashSet,
+    io,
+    path::{self, Path, PathBuf},
+};
+
+use jiff::ZonedDateTime;
+
+use crate::{
+    copy::{CopyError, import_file},
+    database::{Database, DatabaseError},
+    hash::hash_file,
+    media::MediaKind,
+    scan::{MediaFile, ScanError, scan},
+};
+
+pub use plan::PlanError;
+use plan::{check_overlap, plan, split_extension};
+
+/// Something that happened during an import, for showing progress.
+#[derive(Debug)]
+pub enum ImportEvent {
+    /// The scan finished, having found this many files. Each one ends up imported, skipped or failed.
+    Found {
+        files: usize,
+    },
+    /// A file is about to be read to work out its checksum.
+    Hashing {
+        path: PathBuf,
+    },
+    Importing {
+        path: PathBuf,
+    },
+    Imported {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Skipped {
+        path: PathBuf,
+        reason: SkipReason,
+    },
+    /// One file failed. The import carries on with the rest.
+    Failed {
+        error: FileError,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Now or before, even if the imported file has since been deleted.
+    AlreadyImported,
+    /// Another file in the same import has the same contents.
+    Duplicate,
+    /// A sidecar whose photo or video isn't being imported.
+    SidecarAlone,
+}
+
+/// Why one file could not be imported.
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error(transparent)]
+    Scan(#[from] ScanError),
+    #[error("could not read {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Copy(#[from] CopyError),
+}
+
+/// Why the whole import stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+}
+
+/// How many files ended each way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub imported: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// Imports the files in `source` that were never imported before, one at a time. `now` decides the folder they go in.
+///
+/// This reads every file in `source`, so it can take minutes and must not run on a thread that has to stay responsive.
+///
+/// # Errors
+///
+/// Returns an error if one folder is inside the other, if the import folder can't be read, or if the database fails.
+/// Problems with single files are sent as events.
+pub fn import(
+    database: &Database,
+    source: &Path,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    on_event: impl FnMut(ImportEvent),
+) -> Result<Summary, ImportError> {
+    // Recorded with each file, so it has to make sense from any folder.
+    let source = path::absolute(source).map_err(|error| PlanError::Read {
+        path: source.to_owned(),
+        source: error,
+    })?;
+    // Checked again by `plan`, but only after every file has been read.
+    check_overlap(&source, import_folder)?;
+    let mut progress = Progress {
+        on_event,
+        summary: Summary::default(),
+    };
+
+    let files = find_files(&source, &mut progress);
+    let new = keep_new(database, files, &mut progress)?;
+    for copy in plan(&source, import_folder, now.date(), new)? {
+        let path = copy.from.clone();
+        progress.report(ImportEvent::Importing { path });
+        let event = match import_file(&copy.from, &copy.to) {
+            Ok(checksum) => {
+                if MediaKind::from_path(&copy.from) != Some(MediaKind::Sidecar) {
+                    let import_path = copy.to.strip_prefix(import_folder).unwrap_or(&copy.to);
+                    database.record_import(&checksum, &copy.from, import_path, now.timestamp())?;
+                }
+                ImportEvent::Imported {
+                    from: copy.from,
+                    to: copy.to,
+                }
+            }
+            Err(error) => ImportEvent::Failed {
+                error: error.into(),
+            },
+        };
+        progress.report(event);
+    }
+    Ok(progress.summary)
+}
+
+/// Sends events and keeps count of the outcomes.
+struct Progress<F> {
+    on_event: F,
+    summary: Summary,
+}
+
+impl<F: FnMut(ImportEvent)> Progress<F> {
+    fn report(&mut self, event: ImportEvent) {
+        match event {
+            ImportEvent::Imported { .. } => self.summary.imported += 1,
+            ImportEvent::Skipped { .. } => self.summary.skipped += 1,
+            ImportEvent::Failed { .. } => self.summary.failed += 1,
+            ImportEvent::Found { .. }
+            | ImportEvent::Hashing { .. }
+            | ImportEvent::Importing { .. } => {}
+        }
+        (self.on_event)(event);
+    }
+}
+
+fn find_files(source: &Path, progress: &mut Progress<impl FnMut(ImportEvent)>) -> Vec<MediaFile> {
+    let mut files = Vec::new();
+    for result in scan(source) {
+        match result {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                let error = error.into();
+                progress.report(ImportEvent::Failed { error });
+            }
+        }
+    }
+    progress.report(ImportEvent::Found { files: files.len() });
+    files
+}
+
+/// Leaves out the files that were imported before, and all but the first of any that are the same.
+///
+/// A sidecar is kept if it belongs to a file that is kept. Its own contents don't matter, because the sidecars of two
+/// photos can be identical.
+fn keep_new(
+    database: &Database,
+    files: Vec<MediaFile>,
+    progress: &mut Progress<impl FnMut(ImportEvent)>,
+) -> Result<Vec<PathBuf>, DatabaseError> {
+    let (sidecars, media): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|file| file.kind == MediaKind::Sidecar);
+
+    let mut new = Vec::new();
+    let mut checksums = HashSet::new();
+    let mut stems = HashSet::new();
+    for MediaFile { path, .. } in media {
+        progress.report(ImportEvent::Hashing { path: path.clone() });
+        let checksum = match hash_file(&path) {
+            Ok(checksum) => checksum,
+            Err(source) => {
+                let error = FileError::Read { path, source };
+                progress.report(ImportEvent::Failed { error });
+                continue;
+            }
+        };
+        if database.is_imported(&checksum)? {
+            let reason = SkipReason::AlreadyImported;
+            progress.report(ImportEvent::Skipped { path, reason });
+        } else if !checksums.insert(checksum) {
+            let reason = SkipReason::Duplicate;
+            progress.report(ImportEvent::Skipped { path, reason });
+        } else {
+            stems.insert(split_extension(&path).0);
+            new.push(path);
+        }
+    }
+
+    for MediaFile { path, .. } in sidecars {
+        if stems.contains(&split_extension(&path).0) {
+            new.push(path);
+        } else {
+            let reason = SkipReason::SidecarAlone;
+            progress.report(ImportEvent::Skipped { path, reason });
+        }
+    }
+    Ok(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A temporary folder with a `card` to import from, a `photos` folder to import into, and a database.
+    struct Setup {
+        root: TempDir,
+        database: Database,
+    }
+
+    impl Setup {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let database = Database::open(&root.path().join("state.db")).unwrap();
+            let setup = Self { root, database };
+            fs::create_dir(setup.card()).unwrap();
+            for (name, contents) in files {
+                setup.add(name, contents);
+            }
+            setup
+        }
+
+        fn card(&self) -> PathBuf {
+            self.root.path().join("card")
+        }
+
+        fn photos(&self) -> PathBuf {
+            self.root.path().join("photos")
+        }
+
+        fn add(&self, name: &str, contents: &str) {
+            let path = self.card().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        /// Imports the card on this day, and returns the summary with a line for each event.
+        fn import(&self, day: &str) -> (Summary, Vec<String>) {
+            let now: ZonedDateTime = format!("{day}T23:30[Africa/Nairobi]").parse().unwrap();
+            let mut events = Vec::new();
+            let summary = import(
+                &self.database,
+                &self.card(),
+                &self.photos(),
+                &now,
+                |event| {
+                    events.push(self.describe(&event));
+                },
+            )
+            .unwrap();
+            (summary, events)
+        }
+
+        fn describe(&self, event: &ImportEvent) -> String {
+            let name = |path: &Path| {
+                let path = path.strip_prefix(self.root.path()).unwrap();
+                path.to_str().unwrap().to_owned()
+            };
+            match event {
+                ImportEvent::Found { files } => format!("found {files}"),
+                ImportEvent::Hashing { path } => format!("hashing {}", name(path)),
+                ImportEvent::Importing { path } => format!("importing {}", name(path)),
+                ImportEvent::Imported { to, .. } => format!("imported {}", name(to)),
+                ImportEvent::Skipped { path, reason } => {
+                    format!("skipped {}: {reason:?}", name(path))
+                }
+                ImportEvent::Failed { error } => {
+                    format!("failed: {error}").replace(self.root.path().to_str().unwrap(), "")
+                }
+            }
+        }
+    }
+
+    fn summary(imported: usize, skipped: usize, failed: usize) -> Summary {
+        Summary {
+            imported,
+            skipped,
+            failed,
+        }
+    }
+
+    #[test]
+    fn imports_what_is_new_and_says_so() {
+        let setup = Setup::new(&[("DCIM/100CANON/IMG_1.JPG", "one")]);
+        let (result, events) = setup.import("2026-12-26");
+        assert_eq!(result, summary(1, 0, 0));
+        assert_eq!(
+            events,
+            [
+                "found 1",
+                "hashing card/DCIM/100CANON/IMG_1.JPG",
+                "importing card/DCIM/100CANON/IMG_1.JPG",
+                "imported photos/2026-12-26/100CANON/IMG_1.JPG",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_import_brings_only_what_was_added() {
+        let setup = Setup::new(&[("a.jpg", "one")]);
+        setup.import("2026-12-26");
+        setup.add("b.jpg", "two");
+
+        let (result, _) = setup.import("2026-12-27");
+
+        assert_eq!(result, summary(1, 1, 0));
+        assert!(!setup.photos().join("2026-12-27/a.jpg").exists());
+        assert!(setup.photos().join("2026-12-27/b.jpg").exists());
+    }
+
+    #[test]
+    fn a_deleted_photo_does_not_come_back() {
+        let setup = Setup::new(&[("a.jpg", "one")]);
+        setup.import("2026-12-26");
+        fs::remove_dir_all(setup.photos()).unwrap();
+        assert_eq!(setup.import("2026-12-26").0, summary(0, 1, 0));
+        assert!(!setup.photos().exists());
+    }
+
+    #[test]
+    fn the_same_photo_twice_is_imported_once() {
+        let setup = Setup::new(&[("a.jpg", "same"), ("b.jpg", "same")]);
+        let (result, events) = setup.import("2026-12-26");
+        assert_eq!(result, summary(1, 1, 0));
+        assert!(events.contains(&"skipped card/b.jpg: Duplicate".to_owned()));
+    }
+
+    #[test]
+    fn a_reused_name_gets_a_number() {
+        let setup = Setup::new(&[("IMG_1.JPG", "one")]);
+        setup.import("2026-12-26");
+        fs::remove_file(setup.card().join("IMG_1.JPG")).unwrap();
+        setup.add("IMG_1.JPG", "two");
+
+        assert_eq!(setup.import("2026-12-26").0, summary(1, 0, 0));
+
+        let day = setup.photos().join("2026-12-26");
+        assert_eq!(fs::read_to_string(day.join("IMG_1.JPG")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(day.join("IMG_1-2.JPG")).unwrap(), "two");
+    }
+
+    #[test]
+    fn sidecars_go_with_their_photos() {
+        let setup = Setup::new(&[
+            ("a.jpg", "one"),
+            ("a.xmp", "same edits"),
+            ("b.jpg", "two"),
+            ("b.jpg.xmp", "same edits"),
+            ("alone.xmp", "edits"),
+        ]);
+        assert_eq!(setup.import("2026-12-26").0, summary(4, 1, 0));
+        assert!(setup.photos().join("2026-12-26/b.jpg.xmp").exists());
+        // Nothing is new, so the sidecars stay behind too.
+        assert_eq!(setup.import("2026-12-27").0, summary(0, 5, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn carries_on_after_a_file_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let setup = Setup::new(&[("a.jpg", "one"), ("b.jpg", "two")]);
+        let unreadable = fs::Permissions::from_mode(0o000);
+        fs::set_permissions(setup.card().join("a.jpg"), unreadable).unwrap();
+        let (result, events) = setup.import("2026-12-26");
+        assert_eq!(result, summary(1, 0, 1));
+        assert!(events.contains(&"failed: could not read /card/a.jpg".to_owned()));
+    }
+
+    #[test]
+    fn refuses_to_import_into_the_source() {
+        let setup = Setup::new(&[("a.jpg", "one")]);
+        let inside = setup.card().join("photos");
+        let mut events = 0;
+        let result = import(
+            &setup.database,
+            &setup.card(),
+            &inside,
+            &ZonedDateTime::now(),
+            |_| events += 1,
+        );
+        assert!(matches!(
+            result,
+            Err(ImportError::Plan(PlanError::Overlap { .. }))
+        ));
+        assert_eq!(events, 0, "no file should have been read");
+    }
+}
