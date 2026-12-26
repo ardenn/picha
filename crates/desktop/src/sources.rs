@@ -3,9 +3,11 @@
 use adw::prelude::*;
 use picha_core::database::{self, Database, DatabaseError, Source};
 use relm4::{
-    FactorySender, adw, gtk,
+    FactorySender, RelmWidgetExt, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent},
 };
+
+use crate::app::Job;
 
 /// A source, as shown in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,13 +15,20 @@ pub struct SourceRow {
     pub source: Source,
     /// Whether its folder is there at the moment. A card's isn't when the card is taken out.
     pub is_available: bool,
+    /// What the window is doing, which may be an import from another source.
+    pub job: Option<Job>,
 }
+
+/// Tells a row that the window has started or finished a job.
+#[derive(Debug, Clone)]
+pub struct JobChanged(pub Option<Job>);
 
 #[relm4::factory(pub)]
 impl FactoryComponent for SourceRow {
     type Init = Self;
-    type Input = ();
-    type Output = ();
+    type Input = JobChanged;
+    /// The source to import from, sent when its button is clicked.
+    type Output = Source;
     type CommandOutput = ();
     type ParentWidget = adw::PreferencesGroup;
 
@@ -34,15 +43,43 @@ impl FactoryComponent for SourceRow {
             add_prefix = &gtk::Image {
                 set_icon_name: Some("folder-symbolic"),
             },
+
+            add_suffix = &gtk::Spinner {
+                set_margin_horizontal: 12,
+                set_spinning: true,
+                #[watch]
+                set_visible: self.is_importing(),
+            },
+
+            add_suffix = &gtk::Button {
+                set_label: "Import",
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_visible: !self.is_importing(),
+                #[watch]
+                set_sensitive: self.job.is_none(),
+                connect_clicked[sender, source = self.source.clone()] => move |_| {
+                    // Only fails if the window has been closed.
+                    let _ = sender.output(source.clone());
+                },
+            },
         }
     }
 
     fn init_model(row: Self, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
         row
     }
+
+    fn update(&mut self, JobChanged(job): JobChanged, _sender: FactorySender<Self>) {
+        self.job = job;
+    }
 }
 
 impl SourceRow {
+    fn is_importing(&self) -> bool {
+        self.job == Some(Job::Import(self.source.folder.clone()))
+    }
+
     fn subtitle(&self) -> String {
         if self.is_available {
             self.source.folder.display().to_string()
@@ -64,7 +101,7 @@ pub fn add(source: &Source) -> Result<Vec<SourceRow>, DatabaseError> {
     rows(&database)
 }
 
-fn open_database() -> Result<Database, DatabaseError> {
+pub fn open_database() -> Result<Database, DatabaseError> {
     Database::open(&database::default_path()?)
 }
 
@@ -75,6 +112,7 @@ fn rows(database: &Database) -> Result<Vec<SourceRow>, DatabaseError> {
         .map(|source| SourceRow {
             is_available: source.folder.is_dir(),
             source,
+            job: None,
         })
         .collect())
 }

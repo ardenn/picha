@@ -1,15 +1,17 @@
 //! The main window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
+use jiff::ZonedDateTime;
 use picha_core::{
     ServerId,
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
     database::{DatabaseError, Source},
     immich::{Client, ImmichError},
-    sync::{Summary, SyncEvent, sync},
+    import::{self, ImportError, ImportEvent, import},
+    sync::{self, SyncEvent, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -20,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     add_source::AddSource,
     progress::Progress,
-    sources::{self, SourceRow},
+    sources::{self, JobChanged, SourceRow},
     welcome::Welcome,
 };
 
@@ -34,8 +36,17 @@ pub struct App {
     add_source: Option<Controller<AddSource>>,
     /// The folder to sync. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
-    is_syncing: bool,
+    /// What is running in the background, if anything. There is only ever one job at a time.
+    job: Option<Job>,
+    /// About the job that is running, or the last one.
     progress: Progress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// Importing from the source with this folder.
+    Import(PathBuf),
+    Sync,
 }
 
 /// How far the window has got with finding its server.
@@ -93,6 +104,7 @@ pub enum Input {
     ChooseSource,
     SourceChosen(PathBuf),
     SourceNamed(Source),
+    Import(Source),
     Sync,
 }
 
@@ -103,8 +115,14 @@ pub enum TaskMessage {
     Sources(Result<Vec<SourceRow>, DatabaseError>),
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
-    Event(SyncEvent),
-    Finished(Result<Summary, ImmichError>),
+    SyncEvent(SyncEvent),
+    SyncFinished(Result<sync::Summary, ImmichError>),
+    ImportEvent(ImportEvent),
+    ImportFinished {
+        /// The name of the source.
+        name: String,
+        result: Result<import::Summary, ImportError>,
+    },
 }
 
 #[relm4::component(pub)]
@@ -201,7 +219,7 @@ impl Component for App {
 
                             gtk::ProgressBar {
                                 #[watch]
-                                set_visible: model.is_syncing,
+                                set_visible: model.job.is_some(),
                                 #[watch]
                                 set_fraction: model.progress.fraction(),
                             },
@@ -255,10 +273,10 @@ impl Component for App {
             server: ServerState::Connecting,
             sources: FactoryVecDeque::builder()
                 .launch(adw::PreferencesGroup::default())
-                .detach(),
+                .forward(sender.input_sender(), Input::Import),
             add_source: None,
             import_folder,
-            is_syncing: false,
+            job: None,
             progress,
         };
         // In the background, because the keyring may stop to ask for its password.
@@ -281,6 +299,7 @@ impl Component for App {
             Input::SourceNamed(source) => {
                 sender.spawn_oneshot_command(move || TaskMessage::Sources(sources::add(&source)));
             }
+            Input::Import(source) => self.start_import(source, &sender),
             Input::Sync => self.start_sync(&sender),
         }
     }
@@ -305,12 +324,23 @@ impl Component for App {
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
             TaskMessage::NothingToSync => {
-                self.is_syncing = false;
+                self.set_job(None);
                 self.progress.status = "Nothing has been imported yet".into();
             }
-            TaskMessage::Event(event) => self.progress.apply(event),
-            TaskMessage::Finished(result) => {
-                self.is_syncing = false;
+            TaskMessage::ImportEvent(event) => self.progress.apply_import(event),
+            TaskMessage::ImportFinished { name, result } => {
+                self.set_job(None);
+                self.progress.status = match result {
+                    Ok(summary) => format!(
+                        "{name}: {} imported, {} skipped, {} failed",
+                        summary.imported, summary.skipped, summary.failed
+                    ),
+                    Err(error) => format!("{:#}", anyhow::Error::from(error)),
+                };
+            }
+            TaskMessage::SyncEvent(event) => self.progress.apply_sync(event),
+            TaskMessage::SyncFinished(result) => {
+                self.set_job(None);
                 self.progress.status = match result {
                     Ok(summary) => format!(
                         "{} uploaded, {} skipped, {} failed",
@@ -344,7 +374,10 @@ impl App {
             .then_some("Add a camera card, or any other folder with photos")
     }
 
-    fn show_sources(&mut self, rows: Vec<SourceRow>) {
+    fn show_sources(&mut self, mut rows: Vec<SourceRow>) {
+        for row in &mut rows {
+            row.job.clone_from(&self.job);
+        }
         // Replacing the rows would lose the keyboard focus, so it is only done after a change.
         if self.sources.iter().eq(&rows) {
             return;
@@ -384,7 +417,36 @@ impl App {
     fn can_sync(&self) -> bool {
         matches!(self.server, ServerState::Ready(_))
             && self.import_folder.is_some()
-            && !self.is_syncing
+            && self.job.is_none()
+    }
+
+    /// Records what is running, and tells the rows, which disable their buttons in the meantime.
+    fn set_job(&mut self, job: Option<Job>) {
+        self.sources.broadcast(JobChanged(job.clone()));
+        self.job = job;
+    }
+
+    fn start_job(&mut self, job: Job) {
+        self.set_job(Some(job));
+        self.progress = Progress::default();
+    }
+
+    /// Runs an import in the background, which reports back through `update_cmd`.
+    fn start_import(&mut self, source: Source, sender: &ComponentSender<Self>) {
+        // A second click can arrive before the buttons are disabled.
+        if self.job.is_some() {
+            return;
+        }
+        let Some(import_folder) = self.import_folder.clone() else {
+            return;
+        };
+        self.start_job(Job::Import(source.folder.clone()));
+
+        sender.spawn_command(move |output| {
+            let result = run_import(&source.folder, &import_folder, &output);
+            let name = source.name;
+            output.emit(TaskMessage::ImportFinished { name, result });
+        });
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
@@ -394,8 +456,7 @@ impl App {
             return;
         };
         let client = server.client.clone();
-        self.is_syncing = true;
-        self.progress = Progress::default();
+        self.start_job(Job::Sync);
 
         sender.command(|output, shutdown| {
             shutdown
@@ -403,6 +464,18 @@ impl App {
                 .drop_on_shutdown()
         });
     }
+}
+
+fn run_import(
+    source: &Path,
+    import_folder: &Path,
+    output: &Sender<TaskMessage>,
+) -> Result<import::Summary, ImportError> {
+    let database = sources::open_database()?;
+    let now = ZonedDateTime::now();
+    import(&database, source, import_folder, &now, |event| {
+        output.emit(TaskMessage::ImportEvent(event));
+    })
 }
 
 async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) {
@@ -414,11 +487,11 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
     let (events, mut receiver) = mpsc::channel(100);
     let forward = async {
         while let Some(event) = receiver.recv().await {
-            output.emit(TaskMessage::Event(event));
+            output.emit(TaskMessage::SyncEvent(event));
         }
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, events), forward);
-    output.emit(TaskMessage::Finished(result));
+    output.emit(TaskMessage::SyncFinished(result));
 }
 
 fn load_sources(sender: &ComponentSender<App>) {
