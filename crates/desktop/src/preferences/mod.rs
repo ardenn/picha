@@ -1,0 +1,487 @@
+//! The preferences dialog. Each change is saved as soon as it is made.
+
+mod server_entry;
+
+use std::path::{Path, PathBuf};
+
+use adw::prelude::*;
+use picha_core::{
+    ServerId,
+    config::{self, Config, ConfigError, ServerConfig},
+    connection::Connection,
+    database::{DatabaseError, Source},
+    servers::{ServerError, remove_server, rename_server, set_default_server},
+};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, FactorySender,
+    RelmWidgetExt, adw, gtk,
+    prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
+};
+
+use self::server_entry::{Others, ServerEntry};
+use crate::{folder_chooser::choose_folder, server_form::ServerForm, sources::open_database};
+
+pub struct Preferences {
+    import_folder: Option<PathBuf>,
+    sources: FactoryVecDeque<SourceEntry>,
+    servers: FactoryVecDeque<ServerEntry>,
+    default_server: Option<ServerId>,
+    /// The form that was opened last. It stops working if this is dropped.
+    server_form: Option<Controller<ServerForm>>,
+}
+
+/// What the dialog shows when it opens.
+pub struct Settings {
+    /// `None` if the settings can't be read.
+    pub import_folder: Option<PathBuf>,
+    pub sources: Vec<Source>,
+}
+
+#[derive(Debug)]
+pub enum Input {
+    ChooseFolder,
+    FolderChosen(PathBuf),
+    Rename(Source),
+    AskToRemove(Source),
+    Remove(Source),
+    AddServer,
+    ServerAdded(Connection),
+    Server(server_entry::Output),
+    RemoveServer(ServerId),
+}
+
+/// The server was removed, or couldn't be.
+#[derive(Debug)]
+pub struct ServerRemoved {
+    id: ServerId,
+    result: Result<(), ServerError>,
+}
+
+/// What was changed and saved.
+#[derive(Debug)]
+pub enum Output {
+    ImportFolder(PathBuf),
+    Sources,
+    /// A server was added or renamed, or made the default.
+    Servers,
+    ServerRemoved(ServerId),
+}
+
+#[relm4::component(pub)]
+impl Component for Preferences {
+    type Init = Settings;
+    type Input = Input;
+    type Output = Output;
+    type CommandOutput = ServerRemoved;
+
+    view! {
+        // A dialog made of `PreferencesPage`s, which can also slide in subpages and show toasts.
+        adw::PreferencesDialog {
+            set_title: "Preferences",
+
+            // A scrolling page of `PreferencesGroup`s.
+            add = &adw::PreferencesPage {
+                // A titled list of rows, drawn as one rounded box.
+                #[local_ref]
+                servers_group -> adw::PreferencesGroup {
+                    set_title: "Servers",
+                    set_description: Some("Picha opens with the default server."),
+
+                    #[wrap(Some)]
+                    set_header_suffix = &gtk::Button {
+                        set_valign: gtk::Align::Center,
+                        add_css_class: "flat",
+                        connect_clicked => Input::AddServer,
+
+                        // An icon and a label side by side, for use inside a button.
+                        adw::ButtonContent {
+                            set_icon_name: "list-add-symbolic",
+                            set_label: "Add…",
+                        },
+                    },
+                },
+
+                adw::PreferencesGroup {
+                    set_title: "Import Folder",
+                    set_description: Some(
+                        "Sync uploads everything in this folder. If you change it, files that are already imported \
+                         stay in the old one."
+                    ),
+
+                    // A list row with a title and subtitle, and room for widgets at either end.
+                    adw::ActionRow {
+                        // Otherwise an `&` in the folder's name would be read as markup.
+                        set_use_markup: false,
+                        #[watch]
+                        set_title: &model.folder_name(),
+
+                        add_suffix = &gtk::Button {
+                            set_label: "Choose…",
+                            set_valign: gtk::Align::Center,
+                            connect_clicked => Input::ChooseFolder,
+                        },
+                    },
+                },
+
+                #[local_ref]
+                sources_group -> adw::PreferencesGroup {
+                    set_title: "Import From",
+                    #[watch]
+                    set_visible: !model.sources.is_empty(),
+                },
+            },
+        }
+    }
+
+    fn init(
+        settings: Settings,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let mut sources: FactoryVecDeque<SourceEntry> = FactoryVecDeque::builder()
+            .launch(adw::PreferencesGroup::default())
+            .forward(sender.input_sender(), |output| match output {
+                EntryOutput::Rename(source) => Input::Rename(source),
+                EntryOutput::Remove(source) => Input::AskToRemove(source),
+            });
+        sources.extend(settings.sources);
+        let servers = FactoryVecDeque::builder()
+            .launch(adw::PreferencesGroup::default())
+            .forward(sender.input_sender(), Input::Server);
+        let mut model = Preferences {
+            import_folder: settings.import_folder,
+            sources,
+            servers,
+            default_server: None,
+            server_form: None,
+        };
+        match config::default_path().and_then(|path| Config::load(&path)) {
+            Ok(config) => model.show_servers(config),
+            Err(error) => show_error(&root, error),
+        }
+        let servers_group = model.servers.widget();
+        let sources_group = model.sources.widget();
+        let widgets: PreferencesWidgets = view_output!();
+        ComponentParts { model, widgets }
+    }
+
+    fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
+        match input {
+            Input::ChooseFolder => {
+                let window = root.root().and_downcast::<gtk::Window>();
+                choose_folder("Choose the Import Folder", window.as_ref(), move |folder| {
+                    sender.input(Input::FolderChosen(folder));
+                });
+            }
+            Input::FolderChosen(folder) => {
+                let saved =
+                    config::default_path().and_then(|path| save_import_folder(&path, &folder));
+                match saved {
+                    Ok(()) => {
+                        self.import_folder = Some(folder.clone());
+                        // Only fails if the window has been closed.
+                        let _ = sender.output(Output::ImportFolder(folder));
+                    }
+                    Err(error) => show_error(root, error),
+                }
+            }
+            Input::Rename(source) => match rename(&source) {
+                Ok(()) => {
+                    let _ = sender.output(Output::Sources);
+                }
+                Err(error) => show_error(root, error),
+            },
+            Input::AskToRemove(source) => {
+                let detail = "Its files stay where they are, and so does everything you have imported from it.";
+                let name = source.name.clone();
+                ask_to_remove(root, &name, detail, move || {
+                    sender.input(Input::Remove(source.clone()));
+                });
+            }
+            Input::Remove(source) => match remove(&source) {
+                Ok(()) => {
+                    self.remove_entry(&source.folder);
+                    let _ = sender.output(Output::Sources);
+                }
+                Err(error) => show_error(root, error),
+            },
+            Input::AddServer => {
+                let form = ServerForm::builder()
+                    .launch(String::new())
+                    .forward(sender.input_sender(), Input::ServerAdded);
+                root.push_subpage(&server_page(form.widget()));
+                self.server_form = Some(form);
+            }
+            Input::ServerAdded(connection) => {
+                root.pop_subpage();
+                self.add_server(connection);
+                let _ = sender.output(Output::Servers);
+            }
+            Input::Server(output) => self.change_server(output, &sender, root),
+            Input::RemoveServer(id) => sender.oneshot_command(async move {
+                let result = remove_server(&id).await;
+                ServerRemoved { id, result }
+            }),
+        }
+    }
+
+    fn update_cmd(
+        &mut self,
+        ServerRemoved { id, result }: ServerRemoved,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        match result {
+            Ok(()) => {
+                self.remove_server_entry(&id);
+                let _ = sender.output(Output::ServerRemoved(id));
+            }
+            Err(error) => show_error(root, error),
+        }
+    }
+}
+
+impl Preferences {
+    fn folder_name(&self) -> String {
+        match &self.import_folder {
+            Some(folder) => folder.display().to_string(),
+            None => "Not available".to_owned(),
+        }
+    }
+
+    fn remove_entry(&mut self, folder: &Path) {
+        let index = self
+            .sources
+            .iter()
+            .position(|entry| entry.source.folder == folder);
+        if let Some(index) = index {
+            self.sources.guard().remove(index);
+        }
+    }
+}
+
+/// The servers.
+impl Preferences {
+    fn show_servers(&mut self, config: Config) {
+        self.default_server = config.default;
+        for (id, server) in config.servers {
+            self.push_server(id, server);
+        }
+        self.update_server_entries();
+    }
+
+    fn add_server(&mut self, connection: Connection) {
+        // The first server becomes the default.
+        if self.servers.is_empty() {
+            self.default_server = Some(connection.id.clone());
+        }
+        let server = ServerConfig {
+            name: connection.name,
+            url: connection.address.to_string(),
+        };
+        self.push_server(connection.id, server);
+        self.update_server_entries();
+    }
+
+    fn change_server(
+        &mut self,
+        change: server_entry::Output,
+        sender: &ComponentSender<Self>,
+        root: &adw::PreferencesDialog,
+    ) {
+        let result = match change {
+            server_entry::Output::Rename { id, name } => rename_server(&id, &name),
+            server_entry::Output::MakeDefault(id) => {
+                let result = set_default_server(&id);
+                if result.is_ok() {
+                    self.default_server = Some(id);
+                    self.update_server_entries();
+                }
+                result
+            }
+            server_entry::Output::Remove { id, name } => {
+                let detail =
+                    "Its API key is deleted from your keyring. Your photos stay on the server.";
+                let sender = sender.clone();
+                ask_to_remove(root, &name, detail, move || {
+                    sender.input(Input::RemoveServer(id.clone()));
+                });
+                return;
+            }
+        };
+        match result {
+            Ok(()) => {
+                let _ = sender.output(Output::Servers);
+            }
+            Err(error) => show_error(root, error),
+        }
+    }
+
+    fn push_server(&mut self, id: ServerId, server: ServerConfig) {
+        let entry = ServerEntry {
+            id,
+            server,
+            others: self.others(),
+        };
+        self.servers.guard().push_back(entry);
+    }
+
+    fn remove_server_entry(&mut self, id: &ServerId) {
+        let index = self.servers.iter().position(|entry| entry.id == *id);
+        if let Some(index) = index {
+            self.servers.guard().remove(index);
+        }
+        if self.default_server.as_ref() == Some(id) {
+            self.default_server = None;
+        }
+        self.update_server_entries();
+    }
+
+    /// Tells every row which server is the default, and how many there are.
+    fn update_server_entries(&self) {
+        self.servers.broadcast(self.others());
+    }
+
+    fn others(&self) -> Others {
+        Others {
+            default: self.default_server.clone(),
+            count: self.servers.len(),
+        }
+    }
+}
+
+/// A source whose name can be edited.
+#[derive(Debug)]
+struct SourceEntry {
+    source: Source,
+}
+
+#[derive(Debug)]
+enum EntryOutput {
+    /// The source, with its new name.
+    Rename(Source),
+    Remove(Source),
+}
+
+#[relm4::factory]
+impl FactoryComponent for SourceEntry {
+    type Init = Source;
+    type Input = ();
+    type Output = EntryOutput;
+    type CommandOutput = ();
+    type ParentWidget = adw::PreferencesGroup;
+
+    view! {
+        // A list row that is a text field, with its title as the label.
+        adw::EntryRow {
+            set_use_markup: false,
+            set_title: &self.source.folder.display().to_string(),
+            set_text: &self.source.name,
+            // Shows a tick after an edit. The name is only saved when that or Enter is pressed.
+            set_show_apply_button: true,
+            connect_apply[sender, source = self.source.clone()] => move |row| {
+                let name = row.text().trim().to_owned();
+                if name.is_empty() {
+                    row.set_text(&source.name);
+                    return;
+                }
+                let folder = source.folder.clone();
+                // Only fails if the dialog has been closed.
+                let _ = sender.output(EntryOutput::Rename(Source { name, folder }));
+            },
+
+            add_suffix = &gtk::Button {
+                set_icon_name: "user-trash-symbolic",
+                set_tooltip_text: Some("Remove"),
+                set_valign: gtk::Align::Center,
+                add_css_class: "flat",
+                connect_clicked[sender, source = self.source.clone()] => move |_| {
+                    let _ = sender.output(EntryOutput::Remove(source.clone()));
+                },
+            },
+        }
+    }
+
+    fn init_model(source: Source, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { source }
+    }
+}
+
+/// The page that slides in to add a server.
+fn server_page(form: &gtk::Box) -> adw::NavigationPage {
+    form.set_margin_all(24);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(form));
+    // A page with a title, and a back button once it is shown.
+    adw::NavigationPage::new(&view, "Add Server")
+}
+
+fn ask_to_remove(
+    dialog: &adw::PreferencesDialog,
+    name: &str,
+    detail: &str,
+    on_remove: impl Fn() + 'static,
+) {
+    // A short question with a button for each answer.
+    let question = adw::AlertDialog::new(Some(&format!("Remove “{name}”?")), Some(detail));
+    question.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
+    question.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    question.connect_response(Some("remove"), move |_, _| on_remove());
+    question.present(Some(dialog));
+}
+
+fn show_error(dialog: &adw::PreferencesDialog, error: impl Into<anyhow::Error>) {
+    // A small message that appears at the bottom, and goes away by itself.
+    let toast = adw::Toast::builder()
+        .title(format!("{:#}", error.into()))
+        .use_markup(false)
+        .build();
+    dialog.add_toast(toast);
+}
+
+/// Reads the settings again first, so that nothing changed since is lost.
+fn save_import_folder(config_path: &Path, folder: &Path) -> Result<(), ConfigError> {
+    let mut config = Config::load(config_path)?;
+    config.import.folder = Some(folder.to_owned());
+    config.save(config_path)
+}
+
+fn rename(source: &Source) -> Result<(), DatabaseError> {
+    open_database()?.rename_source(&source.folder, &source.name)
+}
+
+fn remove(source: &Source) -> Result<(), DatabaseError> {
+    open_database()?.remove_source(&source.folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn saving_the_import_folder_keeps_the_other_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let text = "default = \"home\"\n[servers.home]\nname = \"Home\"\nurl = \"http://home\"\n";
+        fs::write(&path, text).unwrap();
+        let mut expected = Config::load(&path).unwrap();
+        expected.import.folder = Some("/photos".into());
+
+        save_import_folder(&path, Path::new("/photos")).unwrap();
+
+        assert_eq!(Config::load(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "not valid").unwrap();
+
+        assert!(save_import_folder(&path, Path::new("/photos")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not valid");
+    }
+}

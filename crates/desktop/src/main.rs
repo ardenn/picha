@@ -5,8 +5,8 @@ mod app;
 mod folder_chooser;
 mod preferences;
 mod progress;
+mod server_form;
 mod sources;
-mod welcome;
 
 use adw::{
     gio::{self, ApplicationFlags},

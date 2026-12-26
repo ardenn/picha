@@ -33,6 +33,7 @@ impl FactoryComponent for SourceRow {
     type ParentWidget = adw::PreferencesGroup;
 
     view! {
+        // A list row with a title and subtitle, and room for widgets at either end.
         adw::ActionRow {
             // Otherwise an `&` in a name would be read as markup.
             set_use_markup: false,

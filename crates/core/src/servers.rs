@@ -47,6 +47,15 @@ pub async fn edit_server(connection: &Connection) -> Result<(), ServerError> {
     edit_in(&config::default_path()?, connection, save_key).await
 }
 
+/// Changes what a server is called on screen.
+///
+/// # Errors
+///
+/// Returns an error if there is no such server, or the settings can't be saved.
+pub fn rename_server(id: &ServerId, name: &str) -> Result<(), ServerError> {
+    rename_in(&config::default_path()?, id, name)
+}
+
 /// Makes this server the default.
 ///
 /// # Errors
@@ -125,6 +134,15 @@ async fn edit_in(
         id: new.id.clone(),
         source,
     })?;
+    config.save(config_path)?;
+    Ok(())
+}
+
+fn rename_in(config_path: &Path, id: &ServerId, name: &str) -> Result<(), ServerError> {
+    let mut config = Config::load(config_path)?;
+    let mut server = config.server(id)?.clone();
+    name.clone_into(&mut server.name);
+    config.servers.insert(id.clone(), server);
     config.save(config_path)?;
     Ok(())
 }
@@ -257,6 +275,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renaming_keeps_the_address_and_id() {
+        let (_folder, path) = two_servers().await;
+        rename_in(&path, &id("test"), "Holiday").unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.servers[&id("test")].name, "Holiday");
+        assert_eq!(config.servers[&id("test")].url, "https://test.example.com/");
+        assert_eq!(config.servers[&id("home")].name, "HOME");
+    }
+
+    #[tokio::test]
     async fn changes_the_default() {
         let (_folder, path) = two_servers().await;
         set_default_in(&path, &id("test")).unwrap();
@@ -296,6 +325,8 @@ mod tests {
         let (_folder, path) = two_servers().await;
         let edited = edit_in(&path, &connection("tset"), saved).await;
         assert!(matches!(edited, Err(ServerError::Unknown(_))));
+        let renamed = rename_in(&path, &id("tset"), "Test");
+        assert!(matches!(renamed, Err(ServerError::Unknown(_))));
         let chosen = set_default_in(&path, &id("tset"));
         assert!(matches!(chosen, Err(ServerError::Unknown(_))));
         let removed = remove_from(&path, &id("tset"), async |_| Ok(())).await;

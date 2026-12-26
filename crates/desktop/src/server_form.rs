@@ -1,4 +1,4 @@
-//! The screen for setting up the first server.
+//! The form for adding a server.
 
 use adw::prelude::*;
 use anyhow::ensure;
@@ -11,7 +11,7 @@ use picha_core::{
 };
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
-pub struct Welcome {
+pub struct ServerForm {
     name: String,
     address: String,
     /// Whether an API key was entered. The key itself stays in its field until it is needed.
@@ -37,99 +37,94 @@ pub enum Input {
 }
 
 #[relm4::component(pub)]
-impl Component for Welcome {
-    type Init = ();
+impl Component for ServerForm {
+    /// The name to suggest.
+    type Init = String;
     type Input = Input;
     /// The server that was added.
     type Output = Connection;
     type CommandOutput = anyhow::Result<Connection>;
 
     view! {
-        adw::StatusPage {
-            set_title: "Welcome to Picha",
-            set_description: Some("Connect to your Immich server to get started."),
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 18,
 
-            adw::Clamp {
-                set_maximum_size: 420,
+            // A titled list of rows, drawn as one rounded box.
+            adw::PreferencesGroup {
+                set_description: Some("Create an API key in Immich, under Account Settings > API Keys."),
+                #[watch]
+                set_sensitive: !model.is_connecting,
 
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 18,
-
-                    adw::PreferencesGroup {
-                        set_description: Some("Create an API key in Immich, under Account Settings > API Keys."),
-                        #[watch]
-                        set_sensitive: !model.is_connecting,
-
-                        adw::EntryRow {
-                            set_title: "Name",
-                            set_text: &model.name,
-                            connect_changed[sender] => move |row| {
-                                sender.input(Input::NameChanged(row.text().into()));
-                            },
-                        },
-
-                        adw::EntryRow {
-                            set_title: "Immich Address",
-                            set_input_purpose: gtk::InputPurpose::Url,
-                            connect_changed[sender] => move |row| {
-                                sender.input(Input::AddressChanged(row.text().into()));
-                            },
-                        },
-
-                        #[name = "key_row"]
-                        adw::PasswordEntryRow {
-                            set_title: "API Key",
-                            connect_changed[sender] => move |row| {
-                                let is_empty = row.text().trim().is_empty();
-                                sender.input(Input::KeyChanged { is_empty });
-                            },
-                            // Enter does the same as the button.
-                            connect_entry_activated[connect_button] => move |_| {
-                                connect_button.emit_clicked();
-                            },
-                        },
+                // A list row that is a text field, with its title as the label.
+                adw::EntryRow {
+                    set_title: "Name",
+                    set_text: &model.name,
+                    connect_changed[sender] => move |row| {
+                        sender.input(Input::NameChanged(row.text().into()));
                     },
+                },
 
-                    gtk::Label {
-                        set_wrap: true,
-                        add_css_class: "warning",
-                        set_label: "This address is not encrypted, so others on the network could read your API key.",
-                        #[watch]
-                        set_visible: model.is_exposed(),
+                adw::EntryRow {
+                    set_title: "Immich Address",
+                    set_input_purpose: gtk::InputPurpose::Url,
+                    connect_changed[sender] => move |row| {
+                        sender.input(Input::AddressChanged(row.text().into()));
                     },
+                },
 
-                    gtk::Label {
-                        set_wrap: true,
-                        add_css_class: "error",
-                        #[watch]
-                        set_label: &model.error,
-                        #[watch]
-                        set_visible: !model.error.is_empty(),
+                // An `EntryRow` that hides what is typed.
+                #[name = "key_row"]
+                adw::PasswordEntryRow {
+                    set_title: "API Key",
+                    connect_changed[sender] => move |row| {
+                        let is_empty = row.text().trim().is_empty();
+                        sender.input(Input::KeyChanged { is_empty });
                     },
+                    // Enter does the same as the button.
+                    connect_entry_activated[connect_button] => move |_| {
+                        connect_button.emit_clicked();
+                    },
+                },
+            },
 
-                    #[name = "connect_button"]
-                    gtk::Button {
-                        set_halign: gtk::Align::Center,
-                        add_css_class: "suggested-action",
-                        add_css_class: "pill",
-                        #[watch]
-                        set_label: if model.is_connecting { "Connecting…" } else { "Connect" },
-                        #[watch]
-                        set_sensitive: model.can_connect(),
-                        connect_clicked[sender, key_row] => move |_| {
-                            let api_key = ApiKey::new(key_row.text().trim().to_owned());
-                            sender.input(Input::Connect(api_key));
-                        },
-                    },
+            gtk::Label {
+                set_wrap: true,
+                add_css_class: "warning",
+                set_label: "This address is not encrypted, so others on the network could read your API key.",
+                #[watch]
+                set_visible: model.is_exposed(),
+            },
+
+            gtk::Label {
+                set_wrap: true,
+                add_css_class: "error",
+                #[watch]
+                set_label: &model.error,
+                #[watch]
+                set_visible: !model.error.is_empty(),
+            },
+
+            #[name = "connect_button"]
+            gtk::Button {
+                set_halign: gtk::Align::Center,
+                add_css_class: "suggested-action",
+                add_css_class: "pill",
+                #[watch]
+                set_label: if model.is_connecting { "Connecting…" } else { "Connect" },
+                #[watch]
+                set_sensitive: model.can_connect(),
+                connect_clicked[sender, key_row] => move |_| {
+                    let api_key = ApiKey::new(key_row.text().trim().to_owned());
+                    sender.input(Input::Connect(api_key));
                 },
             },
         }
     }
 
-    fn init((): (), root: Self::Root, sender: ComponentSender<Self>) -> ComponentParts<Self> {
-        let model = Welcome {
-            name: "Home".to_owned(),
+    fn init(name: String, root: Self::Root, sender: ComponentSender<Self>) -> ComponentParts<Self> {
+        let model = ServerForm {
+            name,
             address: String::new(),
             has_key: false,
             is_connecting: false,
@@ -157,6 +152,21 @@ impl Component for Welcome {
         }
     }
 
+    fn update_cmd_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        result: anyhow::Result<Connection>,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        if result.is_ok() {
+            // The form can be shown again later, and shouldn't still hold the key.
+            widgets.key_row.set_text("");
+        }
+        self.update_cmd(result, sender.clone(), root);
+        self.update_view(widgets, sender);
+    }
+
     fn update_cmd(
         &mut self,
         result: anyhow::Result<Connection>,
@@ -174,7 +184,7 @@ impl Component for Welcome {
     }
 }
 
-impl Welcome {
+impl ServerForm {
     /// Whether every field is filled in. Mistakes in them are only reported after connecting.
     fn can_connect(&self) -> bool {
         !self.name.trim().is_empty()
@@ -215,8 +225,8 @@ async fn add(details: Details) -> anyhow::Result<Connection> {
 mod tests {
     use super::*;
 
-    fn filled_in() -> Welcome {
-        Welcome {
+    fn filled_in() -> ServerForm {
+        ServerForm {
             name: "Home".to_owned(),
             address: "https://photos.example.com".to_owned(),
             has_key: true,

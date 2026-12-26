@@ -24,14 +24,18 @@ use crate::{
     folder_chooser::choose_folder,
     preferences::{self, Preferences, Settings},
     progress::Progress,
+    server_form::ServerForm,
     sources::{self, JobChanged, SourceRow},
-    welcome::Welcome,
 };
 
 pub struct App {
-    /// Shown instead of the rest while there is no server set up.
-    welcome: Controller<Welcome>,
+    /// On the welcome screen, which is shown instead of the rest while there is no server set up.
+    welcome_form: Controller<ServerForm>,
+    /// The server in use. `None` until one is found, which means looking for the default.
+    server_id: Option<ServerId>,
     server: ServerState,
+    /// The number of the newest lookup. Answers to older ones are ignored, as they may arrive late.
+    latest_lookup: usize,
     /// The folders to import from.
     sources: FactoryVecDeque<SourceRow>,
     /// The dialog that was opened last. It stops working if this is dropped.
@@ -58,7 +62,7 @@ pub enum Job {
 /// How far the window has got with finding its server.
 enum ServerState {
     /// Still looking for the server and its key.
-    Connecting,
+    LookingUp,
     /// No server has been added yet.
     NotSetUp,
     Ready(Server),
@@ -69,7 +73,7 @@ enum ServerState {
 impl ServerState {
     fn name(&self) -> &str {
         match self {
-            Self::Connecting => "Connecting…",
+            Self::LookingUp => "Connecting…",
             Self::Ready(server) => &server.name,
             Self::NotSetUp | Self::Failed => "Not connected",
         }
@@ -78,7 +82,7 @@ impl ServerState {
     fn address(&self) -> &str {
         match self {
             Self::Ready(server) => &server.address,
-            Self::Connecting | Self::NotSetUp | Self::Failed => "",
+            Self::LookingUp | Self::NotSetUp | Self::Failed => "",
         }
     }
 }
@@ -119,7 +123,11 @@ pub enum Input {
 /// What the work in the background sends back.
 #[derive(Debug)]
 pub enum TaskMessage {
-    Connected(Result<Connection, ConnectionError>),
+    /// The server to use, and its key. Immich hasn't been contacted yet.
+    ServerLookup {
+        number: usize,
+        result: Result<Connection, ConnectionError>,
+    },
     Sources(Result<Vec<SourceRow>, DatabaseError>),
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
@@ -151,8 +159,11 @@ impl Component for App {
                 }
             },
 
+            // Keeps bars fixed at the top or bottom, with the content between them.
             adw::ToolbarView {
+                // The title bar, with room for buttons at either end.
                 add_top_bar = &adw::HeaderBar {
+                    // A button that opens a menu.
                     pack_end = &gtk::MenuButton {
                         set_icon_name: "open-menu-symbolic",
                         set_tooltip_text: Some("Main Menu"),
@@ -164,11 +175,21 @@ impl Component for App {
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
 
-                    #[local_ref]
-                    welcome_page -> adw::StatusPage {
+                    // A centred title and description that fill the window, with a widget below.
+                    adw::StatusPage {
+                        set_title: "Welcome to Picha",
+                        set_description: Some("Connect to your Immich server to get started."),
+                        set_vexpand: true,
                         #[watch]
                         set_visible: model.needs_setup(),
-                        set_vexpand: true,
+
+                        // Limits how wide its content gets, and centres it when there is more room.
+                        adw::Clamp {
+                            set_maximum_size: 420,
+
+                            #[local_ref]
+                            welcome_form -> gtk::Box {},
+                        },
                     },
 
                     adw::Clamp {
@@ -180,9 +201,11 @@ impl Component for App {
                             set_orientation: gtk::Orientation::Vertical,
                             set_spacing: 18,
 
+                            // A titled list of rows, drawn as one rounded box.
                             adw::PreferencesGroup {
                                 set_title: "Server",
 
+                                // A list row with a title and subtitle, and room for widgets at either end.
                                 adw::ActionRow {
                                     // Otherwise an `&` in a name would be read as markup.
                                     set_use_markup: false,
@@ -205,6 +228,7 @@ impl Component for App {
                                     add_css_class: "flat",
                                     connect_clicked => Input::ChooseSource,
 
+                                    // An icon and a label side by side, for use inside a button.
                                     adw::ButtonContent {
                                         set_icon_name: "list-add-symbolic",
                                         set_label: "Add…",
@@ -245,6 +269,7 @@ impl Component for App {
                                 set_label: &model.progress.status,
                             },
 
+                            // Adds scroll bars when its content is too big. It isn't a window of its own.
                             gtk::ScrolledWindow {
                                 set_vexpand: true,
                                 #[watch]
@@ -272,8 +297,8 @@ impl Component for App {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let welcome = Welcome::builder()
-            .launch(())
+        let welcome_form = ServerForm::builder()
+            .launch("Home".to_owned())
             .forward(sender.input_sender(), Input::ServerAdded);
         let mut progress = Progress::default();
         let import_folder = match import_folder() {
@@ -283,9 +308,11 @@ impl Component for App {
                 None
             }
         };
-        let model = App {
-            welcome,
-            server: ServerState::Connecting,
+        let mut model = App {
+            welcome_form,
+            server_id: id,
+            server: ServerState::LookingUp,
+            latest_lookup: 0,
             sources: FactoryVecDeque::builder()
                 .launch(adw::PreferencesGroup::default())
                 .forward(sender.input_sender(), Input::Import),
@@ -296,14 +323,11 @@ impl Component for App {
             job: None,
             progress,
         };
-        // In the background, because the keyring may stop to ask for its password.
-        sender.oneshot_command(async move {
-            TaskMessage::Connected(find_connection(id.as_ref()).await)
-        });
+        model.look_up_server(&sender);
         load_sources(&sender);
         let menu = gio::Menu::new();
         menu.append(Some("Preferences"), Some("win.preferences"));
-        let welcome_page = model.welcome.widget();
+        let welcome_form = model.welcome_form.widget();
         let sources_group = model.sources.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -332,6 +356,13 @@ impl Component for App {
             Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
                 self.import_folder = Some(folder);
             }
+            Input::PreferencesChanged(preferences::Output::Servers) => self.look_up_server(&sender),
+            Input::PreferencesChanged(preferences::Output::ServerRemoved(id)) => {
+                if self.server_id.as_ref() == Some(&id) {
+                    self.server_id = None;
+                    self.look_up_server(&sender);
+                }
+            }
             Input::Import(source) => self.start_import(source, &sender),
             Input::Sync => self.start_sync(&sender),
         }
@@ -344,14 +375,15 @@ impl Component for App {
         _root: &Self::Root,
     ) {
         match message {
-            TaskMessage::Connected(Ok(connection)) => self.use_server(&connection),
-            TaskMessage::Connected(Err(ConnectionError::NotSetUp)) => {
-                self.server = ServerState::NotSetUp;
-            }
-            TaskMessage::Connected(Err(error)) => {
-                self.server = ServerState::Failed;
-                self.progress.status = format!("{:#}", anyhow::Error::from(error));
-            }
+            TaskMessage::ServerLookup { number, .. } if number != self.latest_lookup => {}
+            TaskMessage::ServerLookup { result, .. } => match result {
+                Ok(connection) => self.use_server(&connection),
+                Err(ConnectionError::NotSetUp) => self.server = ServerState::NotSetUp,
+                Err(error) => {
+                    self.server = ServerState::Failed;
+                    self.progress.status = format!("{:#}", anyhow::Error::from(error));
+                }
+            },
             TaskMessage::Sources(Ok(rows)) => self.show_sources(rows),
             TaskMessage::Sources(Err(error)) => {
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
@@ -387,7 +419,21 @@ impl Component for App {
 }
 
 impl App {
+    /// Looks up the server to use, and its key.
+    fn look_up_server(&mut self, sender: &ComponentSender<Self>) {
+        self.server = ServerState::LookingUp;
+        self.latest_lookup += 1;
+        let number = self.latest_lookup;
+        let id = self.server_id.clone();
+        // In the background, because the keyring may stop to ask for its password.
+        sender.oneshot_command(async move {
+            let result = find_connection(id.as_ref()).await;
+            TaskMessage::ServerLookup { number, result }
+        });
+    }
+
     fn use_server(&mut self, connection: &Connection) {
+        self.server_id = Some(connection.id.clone());
         self.server = match Server::new(connection) {
             Ok(server) => ServerState::Ready(server),
             Err(error) => {

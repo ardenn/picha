@@ -24,12 +24,15 @@ impl Component for AddSource {
     type CommandOutput = ();
 
     view! {
+        // A dialog drawn inside the window that opened it.
         adw::Dialog {
             set_title: "Add Source",
             set_content_width: 440,
 
+            // Keeps bars fixed at the top or bottom, with the content between them.
             #[wrap(Some)]
             set_child = &adw::ToolbarView {
+                // The title bar, with room for buttons at either end.
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
@@ -50,9 +53,11 @@ impl Component for AddSource {
                     },
                 },
 
+                // A titled list of rows, drawn as one rounded box.
                 adw::PreferencesGroup {
                     set_margin_all: 24,
 
+                    // A list row with a title and subtitle, and room for widgets at either end.
                     adw::ActionRow {
                         // Otherwise an `&` in the folder's name would be read as markup.
                         set_use_markup: false,
@@ -60,6 +65,7 @@ impl Component for AddSource {
                         set_subtitle: &model.source.folder.display().to_string(),
                     },
 
+                    // A list row that is a text field, with its title as the label.
                     adw::EntryRow {
                         set_title: "Name",
                         set_text: &model.source.name,
