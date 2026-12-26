@@ -35,7 +35,7 @@ pub fn hash_file(path: &Path) -> io::Result<Checksum> {
     hash_reader(File::open(path)?)
 }
 
-fn hash_reader(reader: impl Read) -> io::Result<Checksum> {
+pub(crate) fn hash_reader(reader: impl Read) -> io::Result<Checksum> {
     copy_and_hash(reader, io::sink())
 }
 
