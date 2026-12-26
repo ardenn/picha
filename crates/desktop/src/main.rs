@@ -2,6 +2,8 @@
 
 mod add_source;
 mod app;
+mod folder_chooser;
+mod preferences;
 mod progress;
 mod sources;
 mod welcome;

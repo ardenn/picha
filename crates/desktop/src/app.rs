@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use adw::prelude::*;
+use adw::{gio, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     ServerId,
@@ -21,6 +21,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     add_source::AddSource,
+    folder_chooser::choose_folder,
+    preferences::{self, Preferences, Settings},
     progress::Progress,
     sources::{self, JobChanged, SourceRow},
     welcome::Welcome,
@@ -34,6 +36,10 @@ pub struct App {
     sources: FactoryVecDeque<SourceRow>,
     /// The dialog that was opened last. It stops working if this is dropped.
     add_source: Option<Controller<AddSource>>,
+    /// As with `add_source`.
+    preferences: Option<Controller<Preferences>>,
+    /// The menu item that opens the preferences.
+    preferences_action: gio::SimpleAction,
     /// The folder to sync. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
     /// What is running in the background, if anything. There is only ever one job at a time.
@@ -105,6 +111,8 @@ pub enum Input {
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source),
+    OpenPreferences,
+    PreferencesChanged(preferences::Output),
     Sync,
 }
 
@@ -144,7 +152,14 @@ impl Component for App {
             },
 
             adw::ToolbarView {
-                add_top_bar = &adw::HeaderBar {},
+                add_top_bar = &adw::HeaderBar {
+                    pack_end = &gtk::MenuButton {
+                        set_icon_name: "open-menu-symbolic",
+                        set_tooltip_text: Some("Main Menu"),
+                        set_primary: true,
+                        set_menu_model: Some(&menu),
+                    },
+                },
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
@@ -275,6 +290,8 @@ impl Component for App {
                 .launch(adw::PreferencesGroup::default())
                 .forward(sender.input_sender(), Input::Import),
             add_source: None,
+            preferences: None,
+            preferences_action: add_preferences_action(&root, &sender),
             import_folder,
             job: None,
             progress,
@@ -284,6 +301,8 @@ impl Component for App {
             TaskMessage::Connected(find_connection(id.as_ref()).await)
         });
         load_sources(&sender);
+        let menu = gio::Menu::new();
+        menu.append(Some("Preferences"), Some("win.preferences"));
         let welcome_page = model.welcome.widget();
         let sources_group = model.sources.widget();
         let widgets = view_output!();
@@ -293,11 +312,25 @@ impl Component for App {
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
             Input::ServerAdded(connection) => self.use_server(&connection),
-            Input::Focused => load_sources(&sender),
-            Input::ChooseSource => choose_folder(root, sender.input_sender().clone()),
+            Input::Focused | Input::PreferencesChanged(preferences::Output::Sources) => {
+                load_sources(&sender);
+            }
+            Input::ChooseSource => {
+                choose_folder(
+                    "Choose a Folder to Import From",
+                    Some(root.upcast_ref()),
+                    move |folder| {
+                        sender.input(Input::SourceChosen(folder));
+                    },
+                );
+            }
             Input::SourceChosen(folder) => self.name_source(folder, &sender, root),
             Input::SourceNamed(source) => {
                 sender.spawn_oneshot_command(move || TaskMessage::Sources(sources::add(&source)));
+            }
+            Input::OpenPreferences => self.open_preferences(&sender, root),
+            Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
+                self.import_folder = Some(folder);
             }
             Input::Import(source) => self.start_import(source, &sender),
             Input::Sync => self.start_sync(&sender),
@@ -407,6 +440,22 @@ impl App {
         self.add_source = Some(dialog);
     }
 
+    fn open_preferences(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        window: &adw::ApplicationWindow,
+    ) {
+        let settings = Settings {
+            import_folder: self.import_folder.clone(),
+            sources: self.sources.iter().map(|row| row.source.clone()).collect(),
+        };
+        let dialog = Preferences::builder()
+            .launch(settings)
+            .forward(sender.input_sender(), Input::PreferencesChanged);
+        dialog.widget().present(Some(window));
+        self.preferences = Some(dialog);
+    }
+
     fn folder_name(&self) -> String {
         match &self.import_folder {
             Some(folder) => folder.display().to_string(),
@@ -423,6 +472,8 @@ impl App {
     /// Records what is running, and tells the rows, which disable their buttons in the meantime.
     fn set_job(&mut self, job: Option<Job>) {
         self.sources.broadcast(JobChanged(job.clone()));
+        // Otherwise the import folder could be changed during an import.
+        self.preferences_action.set_enabled(job.is_none());
         self.job = job;
     }
 
@@ -494,22 +545,21 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
     output.emit(TaskMessage::SyncFinished(result));
 }
 
-fn load_sources(sender: &ComponentSender<App>) {
-    sender.spawn_oneshot_command(|| TaskMessage::Sources(sources::load()));
+/// Lets the menu and Ctrl+, open the preferences.
+fn add_preferences_action(
+    window: &adw::ApplicationWindow,
+    sender: &ComponentSender<App>,
+) -> gio::SimpleAction {
+    let action = gio::SimpleAction::new("preferences", None);
+    let sender = sender.clone();
+    action.connect_activate(move |_, _| sender.input(Input::OpenPreferences));
+    window.add_action(&action);
+    relm4::main_application().set_accels_for_action("win.preferences", &["<Ctrl>comma"]);
+    action
 }
 
-/// Shows the system's folder chooser. Nothing is sent if it is cancelled.
-fn choose_folder(window: &adw::ApplicationWindow, sender: Sender<Input>) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Choose a Folder to Import From")
-        .build();
-    dialog.select_folder(Some(window), gtk::gio::Cancellable::NONE, move |result| {
-        if let Ok(folder) = result
-            && let Some(path) = folder.path()
-        {
-            sender.emit(Input::SourceChosen(path));
-        }
-    });
+fn load_sources(sender: &ComponentSender<App>) {
+    sender.spawn_oneshot_command(|| TaskMessage::Sources(sources::load()));
 }
 
 /// Reads which folder files are imported into, which is the one to sync.
