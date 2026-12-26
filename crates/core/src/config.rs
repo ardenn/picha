@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use directories::ProjectDirs;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use directories::{ProjectDirs, UserDirs};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::ServerId;
@@ -21,6 +21,21 @@ pub struct Config {
     /// The server to use unless another is asked for. The first server added becomes the default.
     pub default: Option<ServerId>,
     pub servers: BTreeMap<ServerId, ServerConfig>,
+    #[serde(skip_serializing_if = "ImportConfig::is_default")]
+    pub import: ImportConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportConfig {
+    /// As written in the file, so it may start with `~`. [`Config::import_folder`] returns the real one.
+    pub folder: Option<PathBuf>,
+}
+
+impl ImportConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +49,7 @@ pub struct ServerConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("there is no home folder to keep the settings in")]
+    #[error("you have no home folder, which is where Picha keeps its settings and photos")]
     NoHomeFolder,
     #[error("could not read {}", path.display())]
     Read { path: PathBuf, source: io::Error },
@@ -45,6 +60,8 @@ pub enum ConfigError {
     },
     #[error("could not save {}", path.display())]
     Save { path: PathBuf, source: io::Error },
+    #[error("the import folder `{}` must be a full path, or start with `~/`", .0.display())]
+    ImportFolder(PathBuf),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,7 +88,18 @@ impl Config {
     ///
     /// Returns an error if the file can't be read or isn't valid.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        load_toml(path)
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                let path = path.to_owned();
+                return Err(ConfigError::Read { path, source });
+            }
+        };
+        toml::from_str(&text).map_err(|source| ConfigError::Invalid {
+            path: path.to_owned(),
+            source,
+        })
     }
 
     /// Returns the server with this ID.
@@ -87,6 +115,28 @@ impl Config {
                 known: ids.join(", "),
             }
         })
+    }
+
+    /// Returns the folder that files are imported into, which may not exist yet. Unless it is set, this is `Picha` in
+    /// the user's pictures folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user has no home folder, or if the folder is set to a relative path.
+    pub fn import_folder(&self) -> Result<PathBuf, ConfigError> {
+        let folders = UserDirs::new().ok_or(ConfigError::NoHomeFolder)?;
+        let home = folders.home_dir();
+        let Some(folder) = &self.import.folder else {
+            let pictures = folders
+                .picture_dir()
+                .map_or_else(|| home.join("Pictures"), Path::to_owned);
+            return Ok(pictures.join("Picha"));
+        };
+        let folder = expand_home(folder, home);
+        if folder.is_relative() {
+            return Err(ConfigError::ImportFolder(folder));
+        }
+        Ok(folder)
     }
 
     /// Makes an ID from a new server's name, adding a number if it is taken.
@@ -108,43 +158,22 @@ impl Config {
     ///
     /// Returns an error if the file can't be written. Any existing file is then left as it was.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        save_toml(path, self)
+        toml::to_string_pretty(self)
+            .map_err(io::Error::other)
+            .and_then(|text| replace_file(path, &text))
+            .map_err(|source| ConfigError::Save {
+                path: path.to_owned(),
+                source,
+            })
     }
 }
 
-/// Reads a TOML file, or returns the default value if there is no such file.
-///
-/// # Errors
-///
-/// Returns an error if the file can't be read or isn't valid.
-pub fn load_toml<T: DeserializeOwned + Default>(path: &Path) -> Result<T, ConfigError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(T::default()),
-        Err(source) => {
-            let path = path.to_owned();
-            return Err(ConfigError::Read { path, source });
-        }
-    };
-    toml::from_str(&text).map_err(|source| ConfigError::Invalid {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-/// Writes a TOML file, creating its folder if needed.
-///
-/// # Errors
-///
-/// Returns an error if the file can't be written. Any existing file is then left as it was.
-pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
-    toml::to_string_pretty(value)
-        .map_err(io::Error::other)
-        .and_then(|text| replace_file(path, &text))
-        .map_err(|source| ConfigError::Save {
-            path: path.to_owned(),
-            source,
-        })
+/// Replaces a leading `~`, which only a shell understands, with the home folder.
+fn expand_home(folder: &Path, home: &Path) -> PathBuf {
+    match folder.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => folder.to_owned(),
+    }
 }
 
 /// Writes a complete new file, then swaps it into place, so that a crash can't leave a half-written one.
@@ -184,6 +213,7 @@ mod tests {
         Config {
             default: Some(home.clone()),
             servers: BTreeMap::from([(home, server)]),
+            import: ImportConfig::default(),
         }
     }
 
@@ -229,6 +259,45 @@ mod tests {
         let (_folder, path) = config_file("");
         Config::default().save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn keeps_the_import_folder_as_written() {
+        let (_folder, path) = config_file("[import]\nfolder = '~/Photos'\n");
+        Config::load(&path).unwrap().save(&path).unwrap();
+        let folder = Config::load(&path).unwrap().import.folder;
+        assert_eq!(folder, Some("~/Photos".into()));
+    }
+
+    #[test]
+    fn finds_the_import_folder() {
+        let import_folder = |folder: Option<&str>| {
+            let folder = folder.map(PathBuf::from);
+            let config = Config {
+                import: ImportConfig { folder },
+                ..Config::default()
+            };
+            config.import_folder()
+        };
+        assert!(import_folder(None).unwrap().ends_with("Picha"));
+        assert_eq!(
+            import_folder(Some("/photos")).unwrap(),
+            Path::new("/photos")
+        );
+        let in_home = import_folder(Some("~/Photos")).unwrap();
+        assert!(in_home.is_absolute() && in_home.ends_with("Photos"));
+        for unclear in ["Photos", "~someone/Photos"] {
+            let error = import_folder(Some(unclear)).unwrap_err();
+            assert!(matches!(error, ConfigError::ImportFolder(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn expands_only_a_leading_tilde() {
+        let home = Path::new("/home/me");
+        let expand = |folder| expand_home(Path::new(folder), home);
+        assert_eq!(expand("~/Photos"), Path::new("/home/me/Photos"));
+        assert_eq!(expand("/a/~/b"), Path::new("/a/~/b"));
     }
 
     #[test]

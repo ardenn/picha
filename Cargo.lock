@@ -1826,11 +1826,8 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
- "directories",
  "picha-core",
  "relm4",
- "serde",
- "tempfile",
  "tokio",
 ]
 

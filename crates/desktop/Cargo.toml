@@ -7,14 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-directories.workspace = true
 picha-core.workspace = true
 relm4.workspace = true
-serde.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

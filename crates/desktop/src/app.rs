@@ -1,10 +1,11 @@
 //! The main window.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use adw::prelude::*;
 use picha_core::{
     ServerId,
+    config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
     immich::{Client, ImmichError},
     sync::{Summary, SyncEvent, sync},
@@ -15,17 +16,14 @@ use relm4::{
 };
 use tokio::sync::mpsc;
 
-use crate::{
-    progress::Progress,
-    state::{self, State},
-    welcome::Welcome,
-};
+use crate::{progress::Progress, welcome::Welcome};
 
 pub struct App {
     /// Shown instead of the rest while there is no server set up.
     welcome: Controller<Welcome>,
     server: ServerState,
-    folder: Option<PathBuf>,
+    /// The folder to sync. `None` if the settings can't be read.
+    import_folder: Option<PathBuf>,
     is_syncing: bool,
     progress: Progress,
 }
@@ -42,11 +40,18 @@ enum ServerState {
 }
 
 impl ServerState {
-    fn label(&self) -> &str {
+    fn name(&self) -> &str {
         match self {
             Self::Connecting => "Connecting…",
-            Self::Ready(server) => &server.label,
+            Self::Ready(server) => &server.name,
             Self::NotSetUp | Self::Failed => "Not connected",
+        }
+    }
+
+    fn address(&self) -> &str {
+        match self {
+            Self::Ready(server) => &server.address,
+            Self::Connecting | Self::NotSetUp | Self::Failed => "",
         }
     }
 }
@@ -54,15 +59,16 @@ impl ServerState {
 /// The server in use.
 #[derive(Debug)]
 pub struct Server {
-    /// Its name and address.
-    label: String,
+    name: String,
+    address: String,
     client: Client,
 }
 
 impl Server {
     fn new(connection: &Connection) -> Result<Self, ImmichError> {
         Ok(Self {
-            label: format!("{} ({})", connection.name, connection.address),
+            name: connection.name.clone(),
+            address: connection.address.to_string(),
             client: Client::new(&connection.address, connection.api_key.as_str())?,
         })
     }
@@ -72,8 +78,6 @@ impl Server {
 #[derive(Debug)]
 pub enum Input {
     ServerAdded(Connection),
-    ChooseFolder,
-    FolderChosen(PathBuf),
     Sync,
 }
 
@@ -81,8 +85,8 @@ pub enum Input {
 #[derive(Debug)]
 pub enum TaskMessage {
     Connected(Result<Connection, ConnectionError>),
-    /// The folder chosen in an earlier run, if it is still there.
-    FolderFound(Option<PathBuf>),
+    /// There was no import folder to sync, because nothing has been imported yet.
+    NothingToSync,
     Event(SyncEvent),
     Finished(Result<Summary, ImmichError>),
 }
@@ -98,7 +102,7 @@ impl Component for App {
     view! {
         adw::ApplicationWindow {
             set_title: Some("Picha"),
-            set_default_size: (520, 620),
+            set_default_size: (620, 640),
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {},
@@ -123,38 +127,36 @@ impl Component for App {
                             set_spacing: 18,
 
                             adw::PreferencesGroup {
-                                adw::ActionRow {
-                                    set_title: "Server",
-                                    set_use_markup: false,
-                                    #[watch]
-                                    set_subtitle: model.server.label(),
-                                },
+                                set_title: "Server",
 
                                 adw::ActionRow {
-                                    set_title: "Folder",
-                                    // Otherwise an `&` in a folder's name would be read as markup.
+                                    // Otherwise an `&` in a name would be read as markup.
                                     set_use_markup: false,
                                     #[watch]
-                                    set_subtitle: &model.folder_name(),
-
-                                    add_suffix = &gtk::Button {
-                                        set_label: "Choose…",
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_sensitive: !model.is_syncing,
-                                        connect_clicked => Input::ChooseFolder,
-                                    },
+                                    set_title: model.server.name(),
+                                    #[watch]
+                                    set_subtitle: model.server.address(),
                                 },
                             },
 
-                            gtk::Button {
-                                set_label: "Sync",
-                                set_halign: gtk::Align::Center,
-                                add_css_class: "suggested-action",
-                                add_css_class: "pill",
-                                #[watch]
-                                set_sensitive: model.can_sync(),
-                                connect_clicked => Input::Sync,
+                            adw::PreferencesGroup {
+                                set_title: "Import Folder",
+
+                                adw::ActionRow {
+                                    set_use_markup: false,
+                                    #[watch]
+                                    set_title: &model.folder_name(),
+                                    set_subtitle: "Everything here is uploaded to Immich",
+
+                                    add_suffix = &gtk::Button {
+                                        set_label: "Sync",
+                                        set_valign: gtk::Align::Center,
+                                        add_css_class: "suggested-action",
+                                        #[watch]
+                                        set_sensitive: model.can_sync(),
+                                        connect_clicked => Input::Sync,
+                                    },
+                                },
                             },
 
                             gtk::ProgressBar {
@@ -200,32 +202,33 @@ impl Component for App {
         let welcome = Welcome::builder()
             .launch(())
             .forward(sender.input_sender(), Input::ServerAdded);
+        let mut progress = Progress::default();
+        let import_folder = match import_folder() {
+            Ok(folder) => Some(folder),
+            Err(error) => {
+                progress.status = format!("{:#}", anyhow::Error::from(error));
+                None
+            }
+        };
         let model = App {
             welcome,
             server: ServerState::Connecting,
-            folder: None,
+            import_folder,
             is_syncing: false,
-            progress: Progress::default(),
+            progress,
         };
         // In the background, because the keyring may stop to ask for its password.
         sender.oneshot_command(async move {
             TaskMessage::Connected(find_connection(id.as_ref()).await)
         });
-        // In the background, because looking at a folder on a network drive can take a while.
-        sender.spawn_oneshot_command(|| TaskMessage::FolderFound(last_folder()));
         let welcome_page = model.welcome.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
+    fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
             Input::ServerAdded(connection) => self.use_server(&connection),
-            Input::ChooseFolder => choose_folder(root, sender.input_sender().clone()),
-            Input::FolderChosen(folder) => {
-                remember_folder(&folder);
-                self.folder = Some(folder);
-            }
             Input::Sync => self.start_sync(&sender),
         }
     }
@@ -245,8 +248,10 @@ impl Component for App {
                 self.server = ServerState::Failed;
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
-            // A folder chosen in the meantime is kept.
-            TaskMessage::FolderFound(folder) => self.folder = self.folder.take().or(folder),
+            TaskMessage::NothingToSync => {
+                self.is_syncing = false;
+                self.progress.status = "Nothing has been imported yet".into();
+            }
             TaskMessage::Event(event) => self.progress.apply(event),
             TaskMessage::Finished(result) => {
                 self.is_syncing = false;
@@ -278,19 +283,22 @@ impl App {
     }
 
     fn folder_name(&self) -> String {
-        match &self.folder {
+        match &self.import_folder {
             Some(folder) => folder.display().to_string(),
-            None => "None chosen".to_owned(),
+            None => "Not available".to_owned(),
         }
     }
 
     fn can_sync(&self) -> bool {
-        matches!(self.server, ServerState::Ready(_)) && self.folder.is_some() && !self.is_syncing
+        matches!(self.server, ServerState::Ready(_))
+            && self.import_folder.is_some()
+            && !self.is_syncing
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
     fn start_sync(&mut self, sender: &ComponentSender<Self>) {
-        let (ServerState::Ready(server), Some(folder)) = (&self.server, self.folder.clone()) else {
+        let (ServerState::Ready(server), Some(folder)) = (&self.server, self.import_folder.clone())
+        else {
             return;
         };
         let client = server.client.clone();
@@ -306,6 +314,11 @@ impl App {
 }
 
 async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) {
+    // Any other problem with the folder is reported by the sync.
+    if matches!(folder.try_exists(), Ok(false)) {
+        output.emit(TaskMessage::NothingToSync);
+        return;
+    }
     let (events, mut receiver) = mpsc::channel(100);
     let forward = async {
         while let Some(event) = receiver.recv().await {
@@ -316,43 +329,7 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
     output.emit(TaskMessage::Finished(result));
 }
 
-/// Returns the folder chosen in an earlier run. The window works without it, so a failure is only logged.
-fn last_folder() -> Option<PathBuf> {
-    match state::default_path().and_then(|path| State::load(&path)) {
-        Ok(state) => state.available_folder(),
-        Err(error) => {
-            eprintln!(
-                "Starting without a folder: {:#}",
-                anyhow::Error::from(error)
-            );
-            None
-        }
-    }
-}
-
-/// Saves the folder for the next run. A failure is only logged, as the folder can still be used in this one.
-fn remember_folder(folder: &Path) {
-    let state = State {
-        folder: Some(folder.to_owned()),
-    };
-    if let Err(error) = state::default_path().and_then(|path| state.save(&path)) {
-        eprintln!(
-            "The folder won't be remembered: {:#}",
-            anyhow::Error::from(error)
-        );
-    }
-}
-
-/// Shows the system's folder chooser. Nothing is sent if it is cancelled.
-fn choose_folder(window: &adw::ApplicationWindow, sender: Sender<Input>) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Choose a Folder to Sync")
-        .build();
-    dialog.select_folder(Some(window), gtk::gio::Cancellable::NONE, move |result| {
-        if let Ok(folder) = result
-            && let Some(path) = folder.path()
-        {
-            sender.emit(Input::FolderChosen(path));
-        }
-    });
+/// Reads which folder files are imported into, which is the one to sync.
+fn import_folder() -> Result<PathBuf, ConfigError> {
+    Config::load(&config::default_path()?)?.import_folder()
 }

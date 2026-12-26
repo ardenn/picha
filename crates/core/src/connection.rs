@@ -109,6 +109,7 @@ mod tests {
         Config {
             default: Some(id("home")),
             servers: [server("home"), server("test")].into(),
+            ..Config::default()
         }
     }
 
