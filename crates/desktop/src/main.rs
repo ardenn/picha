@@ -1,7 +1,9 @@
 //! The Picha GUI.
 
+mod add_source;
 mod app;
 mod progress;
+mod sources;
 mod welcome;
 
 use adw::{

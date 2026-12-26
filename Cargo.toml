@@ -14,7 +14,7 @@ directories = "6.0.0"
 oo7 = "0.7.3"
 picha-core = { path = "crates/core" }
 jiff = "1.1.1"
-relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_45"] }
+relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_46"] }
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
 rpassword = "8.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

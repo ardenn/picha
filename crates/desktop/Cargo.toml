@@ -11,5 +11,8 @@ picha-core.workspace = true
 relm4.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -7,21 +7,31 @@ use picha_core::{
     ServerId,
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
+    database::{DatabaseError, Source},
     immich::{Client, ImmichError},
     sync::{Summary, SyncEvent, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-    Sender, adw, gtk,
+    Sender, adw, gtk, prelude::FactoryVecDeque,
 };
 use tokio::sync::mpsc;
 
-use crate::{progress::Progress, welcome::Welcome};
+use crate::{
+    add_source::AddSource,
+    progress::Progress,
+    sources::{self, SourceRow},
+    welcome::Welcome,
+};
 
 pub struct App {
     /// Shown instead of the rest while there is no server set up.
     welcome: Controller<Welcome>,
     server: ServerState,
+    /// The folders to import from.
+    sources: FactoryVecDeque<SourceRow>,
+    /// The dialog that was opened last. It stops working if this is dropped.
+    add_source: Option<Controller<AddSource>>,
     /// The folder to sync. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
     is_syncing: bool,
@@ -74,10 +84,15 @@ impl Server {
     }
 }
 
-/// What the person using the window can do, here or on the welcome screen.
+/// What happens in the window, on the welcome screen or in a dialog.
 #[derive(Debug)]
 pub enum Input {
     ServerAdded(Connection),
+    /// The window came to the front, and a card may have been put in or taken out since.
+    Focused,
+    ChooseSource,
+    SourceChosen(PathBuf),
+    SourceNamed(Source),
     Sync,
 }
 
@@ -85,6 +100,7 @@ pub enum Input {
 #[derive(Debug)]
 pub enum TaskMessage {
     Connected(Result<Connection, ConnectionError>),
+    Sources(Result<Vec<SourceRow>, DatabaseError>),
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
     Event(SyncEvent),
@@ -103,6 +119,11 @@ impl Component for App {
         adw::ApplicationWindow {
             set_title: Some("Picha"),
             set_default_size: (620, 640),
+            connect_is_active_notify[sender] => move |window| {
+                if window.is_active() {
+                    sender.input(Input::Focused);
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {},
@@ -136,6 +157,25 @@ impl Component for App {
                                     set_title: model.server.name(),
                                     #[watch]
                                     set_subtitle: model.server.address(),
+                                },
+                            },
+
+                            #[local_ref]
+                            sources_group -> adw::PreferencesGroup {
+                                set_title: "Import From",
+                                #[watch]
+                                set_description: model.sources_hint(),
+
+                                #[wrap(Some)]
+                                set_header_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    add_css_class: "flat",
+                                    connect_clicked => Input::ChooseSource,
+
+                                    adw::ButtonContent {
+                                        set_icon_name: "list-add-symbolic",
+                                        set_label: "Add…",
+                                    },
                                 },
                             },
 
@@ -213,6 +253,10 @@ impl Component for App {
         let model = App {
             welcome,
             server: ServerState::Connecting,
+            sources: FactoryVecDeque::builder()
+                .launch(adw::PreferencesGroup::default())
+                .detach(),
+            add_source: None,
             import_folder,
             is_syncing: false,
             progress,
@@ -221,14 +265,22 @@ impl Component for App {
         sender.oneshot_command(async move {
             TaskMessage::Connected(find_connection(id.as_ref()).await)
         });
+        load_sources(&sender);
         let welcome_page = model.welcome.widget();
+        let sources_group = model.sources.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
             Input::ServerAdded(connection) => self.use_server(&connection),
+            Input::Focused => load_sources(&sender),
+            Input::ChooseSource => choose_folder(root, sender.input_sender().clone()),
+            Input::SourceChosen(folder) => self.name_source(folder, &sender, root),
+            Input::SourceNamed(source) => {
+                sender.spawn_oneshot_command(move || TaskMessage::Sources(sources::add(&source)));
+            }
             Input::Sync => self.start_sync(&sender),
         }
     }
@@ -246,6 +298,10 @@ impl Component for App {
             }
             TaskMessage::Connected(Err(error)) => {
                 self.server = ServerState::Failed;
+                self.progress.status = format!("{:#}", anyhow::Error::from(error));
+            }
+            TaskMessage::Sources(Ok(rows)) => self.show_sources(rows),
+            TaskMessage::Sources(Err(error)) => {
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
             TaskMessage::NothingToSync => {
@@ -280,6 +336,42 @@ impl App {
 
     fn needs_setup(&self) -> bool {
         matches!(self.server, ServerState::NotSetUp)
+    }
+
+    fn sources_hint(&self) -> Option<&'static str> {
+        self.sources
+            .is_empty()
+            .then_some("Add a camera card, or any other folder with photos")
+    }
+
+    fn show_sources(&mut self, rows: Vec<SourceRow>) {
+        // Replacing the rows would lose the keyboard focus, so it is only done after a change.
+        if self.sources.iter().eq(&rows) {
+            return;
+        }
+        let mut sources = self.sources.guard();
+        sources.clear();
+        for row in rows {
+            sources.push_back(row);
+        }
+    }
+
+    /// Asks what to call a folder, unless it is already in the list.
+    fn name_source(
+        &mut self,
+        folder: PathBuf,
+        sender: &ComponentSender<Self>,
+        window: &adw::ApplicationWindow,
+    ) {
+        if let Some(row) = self.sources.iter().find(|row| row.source.folder == folder) {
+            self.progress.status = format!("That folder is already added, as {}", row.source.name);
+            return;
+        }
+        let dialog = AddSource::builder()
+            .launch(Source::from_folder(folder))
+            .forward(sender.input_sender(), Input::SourceNamed);
+        dialog.widget().present(Some(window));
+        self.add_source = Some(dialog);
     }
 
     fn folder_name(&self) -> String {
@@ -327,6 +419,24 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, events), forward);
     output.emit(TaskMessage::Finished(result));
+}
+
+fn load_sources(sender: &ComponentSender<App>) {
+    sender.spawn_oneshot_command(|| TaskMessage::Sources(sources::load()));
+}
+
+/// Shows the system's folder chooser. Nothing is sent if it is cancelled.
+fn choose_folder(window: &adw::ApplicationWindow, sender: Sender<Input>) {
+    let dialog = gtk::FileDialog::builder()
+        .title("Choose a Folder to Import From")
+        .build();
+    dialog.select_folder(Some(window), gtk::gio::Cancellable::NONE, move |result| {
+        if let Ok(folder) = result
+            && let Some(path) = folder.path()
+        {
+            sender.emit(Input::SourceChosen(path));
+        }
+    });
 }
 
 /// Reads which folder files are imported into, which is the one to sync.

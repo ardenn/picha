@@ -1828,6 +1828,7 @@ dependencies = [
  "clap",
  "picha-core",
  "relm4",
+ "tempfile",
  "tokio",
 ]
 
