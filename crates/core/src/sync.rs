@@ -7,12 +7,15 @@ use std::{
     time::Duration,
 };
 
+use jiff::Timestamp;
 use tokio::{fs, sync::mpsc::Sender, task, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    ServerId,
+    database::{Database, DatabaseError},
     hash::{Checksum, hash_file},
-    immich::{Client, ImmichError, UploadStatus},
+    immich::{Client, ImmichError, Upload, UploadStatus},
     media::MediaKind,
     scan::{MediaFile, ScanError, scan},
 };
@@ -103,6 +106,8 @@ pub enum SyncError {
     Folder { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Server(#[from] ImmichError),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
     #[error("lost the server (uploaded {uploaded} so far)")]
     Lost {
         uploaded: usize,
@@ -120,7 +125,18 @@ pub struct Summary {
     pub is_cancelled: bool,
 }
 
+/// Where a sync remembers what it finds out.
+#[derive(Debug)]
+pub struct Records {
+    pub database: Database,
+    /// The server that is synced with.
+    pub server: ServerId,
+}
+
 /// Uploads the files in `folder` that Immich doesn't have yet, one at a time.
+///
+/// What the server has is saved in `records`, along with the checksum of each file, so that a file that still looks the
+/// same isn't read again by the next sync.
 ///
 /// Cancelling stops it straight away, even during an upload. That file is left for the next sync, which skips it if the
 /// server got all of it after all.
@@ -132,19 +148,22 @@ pub struct Summary {
 ///
 /// # Errors
 ///
-/// Returns an error if `folder` isn't there, or if the server can't be asked which files it has or is lost later on.
+/// Returns an error if `folder` isn't there, if the server can't be asked which files it has or is lost later on, or if
+/// the database fails.
 /// Problems with single files are sent as events.
 pub async fn sync(
     client: &Client,
+    records: Records,
     folder: &Path,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
-    sync_with_retry_delays(client, folder, cancel, events, &RETRY_DELAYS).await
+    sync_with_retry_delays(client, records, folder, cancel, events, &RETRY_DELAYS).await
 }
 
 async fn sync_with_retry_delays(
     client: &Client,
+    records: Records,
     folder: &Path,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
@@ -156,19 +175,22 @@ async fn sync_with_retry_delays(
         return Err(SyncError::Folder { path, source });
     }
     let mut progress = Progress {
+        records,
         events,
         cancel,
         summary: Summary::default(),
     };
 
     let files = find_files(folder, &mut progress).await;
-    let hashed = hash_files(files, &mut progress).await;
+    let hashed = hash_files(folder, files, &mut progress).await?;
     if progress.should_stop() {
         return Ok(progress.summary);
     }
 
     let checksums: Vec<Checksum> = hashed.iter().map(|(_, checksum)| *checksum).collect();
     let existing = client.find_existing(&checksums).await?;
+    let Records { database, server } = &progress.records;
+    database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
     for (file, checksum) in hashed {
         if progress.should_stop() {
@@ -192,6 +214,7 @@ async fn sync_with_retry_delays(
 
 /// Sends events and keeps count of the outcomes.
 struct Progress<'a> {
+    records: Records,
     events: Sender<SyncEvent>,
     cancel: &'a CancellationToken,
     summary: Summary,
@@ -246,12 +269,13 @@ async fn find_files(folder: &Path, progress: &mut Progress<'_>) -> Vec<MediaFile
     files
 }
 
-/// Pairs each file with its checksum, leaving out any that can't be read.
+/// Pairs each file in `folder` with its checksum, leaving out any that can't be read.
 /// If this is cancelled, the rest are left out.
 async fn hash_files(
+    folder: &Path,
     files: Vec<MediaFile>,
     progress: &mut Progress<'_>,
-) -> Vec<(MediaFile, Checksum)> {
+) -> Result<Vec<(MediaFile, Checksum)>, DatabaseError> {
     let mut hashed = Vec::new();
     for file in files {
         if progress.should_stop() {
@@ -261,27 +285,35 @@ async fn hash_files(
         progress
             .report(SyncEvent::Hashing { path: path.clone() })
             .await;
+        if let Some(checksum) = progress.records.database.saved_checksum(folder, &file)? {
+            hashed.push((file, checksum));
+            continue;
+        }
         let (path, result) = run_blocking(move || {
             let result = hash_file(&path);
             (path, result)
         })
         .await;
         match result {
-            Ok(checksum) => hashed.push((file, checksum)),
+            Ok(checksum) => {
+                let database = &progress.records.database;
+                database.save_checksum(folder, &file, &checksum)?;
+                hashed.push((file, checksum));
+            }
             Err(source) => {
                 let error = FileError::Read { path, source };
                 progress.report(SyncEvent::Failed { error }).await;
             }
         }
     }
-    hashed
+    Ok(hashed)
 }
 
 /// Uploads a file if Immich doesn't have it yet, and returns the event that says how it went.
 ///
 /// # Errors
 ///
-/// Returns an error only if the server is lost, so that there is no point in going on to the next file.
+/// Returns an error only if there is no point in going on to the next file: if the server is lost, or the database fails.
 async fn sync_file(
     client: &Client,
     file: &MediaFile,
@@ -300,9 +332,15 @@ async fn sync_file(
     }
 
     match upload_with_retries(client, file, checksum, retry_delays, progress).await {
-        Ok(UploadStatus::Created) => Ok(SyncEvent::Uploaded { path }),
-        // Happens when the folder holds two copies of the same new file.
-        Ok(UploadStatus::Duplicate) => Ok(already_in_immich),
+        Ok(upload) => {
+            let Records { database, server } = &progress.records;
+            database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
+            Ok(match upload.status {
+                UploadStatus::Created => SyncEvent::Uploaded { path },
+                // Happens when the folder holds two copies of the same new file.
+                UploadStatus::Duplicate => already_in_immich,
+            })
+        }
         Err(error) => {
             if error.is_temporary() {
                 // Any request will do, to tell a problem with this file from one that every other file would have too.
@@ -326,7 +364,7 @@ async fn upload_with_retries(
     checksum: Checksum,
     retry_delays: &[Duration],
     progress: &mut Progress<'_>,
-) -> Result<UploadStatus, FileError> {
+) -> Result<Upload, FileError> {
     let mut retry_delays = retry_delays.iter();
     loop {
         let path = file.path.clone();
@@ -354,7 +392,7 @@ async fn upload(
     client: &Client,
     file: &MediaFile,
     checksum: Checksum,
-) -> Result<UploadStatus, FileError> {
+) -> Result<Upload, FileError> {
     let path = &file.path;
     let read_error = |source| FileError::Read {
         path: path.clone(),
@@ -366,13 +404,11 @@ async fn upload(
         return Err(FileError::Changed { path: path.clone() });
     }
 
-    match client.upload(file, checksum).await {
-        Ok(upload) => Ok(upload.status),
-        Err(source) => Err(FileError::Upload {
-            path: path.clone(),
-            source,
-        }),
-    }
+    let upload = client.upload(file, checksum).await;
+    upload.map_err(|source| FileError::Upload {
+        path: path.clone(),
+        source,
+    })
 }
 
 /// Runs slow disk or CPU work on a thread set aside for it, so that it doesn't hold up async tasks.
@@ -402,6 +438,18 @@ mod tests {
             std::fs::write(folder.path().join(name), contents).unwrap();
         }
         folder
+    }
+
+    /// Records that are only kept in memory.
+    fn new_records() -> Records {
+        records_at(Path::new(":memory:"))
+    }
+
+    fn records_at(database: &Path) -> Records {
+        Records {
+            database: Database::open(database).unwrap(),
+            server: "home".parse().unwrap(),
+        }
     }
 
     fn client(server: &str) -> Client {
@@ -449,6 +497,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(100);
         let result = sync_with_retry_delays(
             &client(&server.uri()),
+            new_records(),
             folder.path(),
             &CancellationToken::new(),
             sender,
@@ -507,6 +556,36 @@ mod tests {
             is_cancelled: false,
         };
         assert_eq!(summary, expected);
+    }
+
+    #[tokio::test]
+    async fn remembers_what_the_server_has() {
+        let folder = folder_with(&[("new.jpg", "new"), ("old.jpg", "old"), ("bad.jpg", "bad")]);
+        let server = server_with(&[folder.path().join("old.jpg")]).await;
+        answer_upload(&server, "new.jpg", uploaded_as("created")).await;
+        answer_upload(&server, "bad.jpg", ResponseTemplate::new(400)).await;
+
+        let state_folder = tempfile::tempdir().unwrap();
+        let state = state_folder.path().join("state.db");
+        let (sender, _receiver) = mpsc::channel(100);
+        sync(
+            &client(&server.uri()),
+            records_at(&state),
+            folder.path(),
+            &CancellationToken::new(),
+            sender,
+        )
+        .await
+        .unwrap();
+
+        let Records { database, server } = records_at(&state);
+        let mut uploaded: Vec<_> = scan(folder.path())
+            .map(Result::unwrap)
+            .filter(|file| database.is_uploaded(&server, folder.path(), file).unwrap())
+            .map(|file| file.path.file_name().unwrap().to_owned())
+            .collect();
+        uploaded.sort();
+        assert_eq!(uploaded, ["new.jpg", "old.jpg"]);
     }
 
     #[tokio::test]
@@ -612,7 +691,14 @@ mod tests {
         let client = client(&server.uri());
         let delays = [Duration::from_hours(1)];
         let (result, ()) = tokio::join!(
-            sync_with_retry_delays(&client, folder.path(), &cancel, sender, &delays),
+            sync_with_retry_delays(
+                &client,
+                new_records(),
+                folder.path(),
+                &cancel,
+                sender,
+                &delays
+            ),
             cancel_on_retry
         );
         let expected = Summary {
@@ -653,6 +739,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(100);
         let result = sync(
             &client("http://127.0.0.1:1"),
+            new_records(),
             folder.path(),
             &CancellationToken::new(),
             sender,
@@ -683,7 +770,7 @@ mod tests {
         };
         let client = client(&server.uri());
         let (result, ()) = tokio::join!(
-            sync(&client, folder.path(), &cancel, sender),
+            sync(&client, new_records(), folder.path(), &cancel, sender),
             cancel_on_upload
         );
         let expected = Summary {
@@ -702,6 +789,7 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(100);
         let result = sync(
             &client("http://127.0.0.1:1"),
+            new_records(),
             folder.path(),
             &cancel,
             sender,

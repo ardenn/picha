@@ -1,8 +1,10 @@
 //! What Picha knows about this computer's files, kept in a small database.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use directories::ProjectDirs;
@@ -13,15 +15,18 @@ use rusqlite::{
 };
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
-use crate::{hash::Checksum, scan::MediaFile};
+use crate::{ServerId, hash::Checksum, scan::MediaFile};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
 const STEPS: &[M] = &[
     M::up(include_str!("migrations/1-import.sql")),
     M::up(include_str!("migrations/2-source-checksums.sql")),
+    M::up(include_str!("migrations/3-uploads.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
+/// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
+static OPENING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]
 pub struct Database {
@@ -90,6 +95,8 @@ impl Database {
     ///
     /// Returns an error if the file can't be created or isn't a database, or if a newer version of Picha made it.
     pub fn open(path: &Path) -> Result<Self, DatabaseError> {
+        // There is nothing in the lock that a panic could have left half done.
+        let _guard = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = path.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(folder).map_err(|source| DatabaseError::CreateFolder {
             path: folder.to_owned(),
@@ -261,6 +268,76 @@ impl Database {
         statement.execute((look.path, look.size, look.modified_ns, checksum))?;
         Ok(())
     }
+
+    /// Remembers that `server` has a file with these contents, which it calls `asset_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_upload(
+        &self,
+        server: &ServerId,
+        checksum: &Checksum,
+        asset_id: &str,
+        recorded_at: Timestamp,
+    ) -> Result<(), DatabaseError> {
+        let mut statement = self.connection.prepare_cached(
+            "INSERT INTO uploads (server, sha1, asset_id, recorded_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET asset_id = excluded.asset_id, recorded_at = excluded.recorded_at",
+        )?;
+        statement.execute((server.to_string(), checksum, asset_id, moment(recorded_at)))?;
+        Ok(())
+    }
+
+    /// Remembers what `server` answered when asked about `checksums`: `existing` has the ones it has, with what it calls
+    /// them. The rest are forgotten, as they may have been deleted there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed. Nothing is changed then.
+    pub fn record_existing(
+        &self,
+        server: &ServerId,
+        checksums: &[Checksum],
+        existing: &HashMap<Checksum, String>,
+        recorded_at: Timestamp,
+    ) -> Result<(), DatabaseError> {
+        // Much quicker than saving each change by itself. Undone if it is dropped before the commit.
+        let transaction = self.connection.unchecked_transaction()?;
+        for checksum in checksums {
+            if let Some(asset_id) = existing.get(checksum) {
+                self.record_upload(server, checksum, asset_id, recorded_at)?;
+            } else {
+                let mut statement = self
+                    .connection
+                    .prepare_cached("DELETE FROM uploads WHERE server = ?1 AND sha1 = ?2")?;
+                statement.execute((server.to_string(), checksum))?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Whether `server` had this file in `folder` at the last sync. Also `false` if the file has changed since it was last
+    /// read, or was never read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_uploaded(
+        &self,
+        server: &ServerId,
+        folder: &Path,
+        file: &MediaFile,
+    ) -> Result<bool, DatabaseError> {
+        let Some(checksum) = self.saved_checksum(folder, file)? else {
+            return Ok(false);
+        };
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT 1 FROM uploads WHERE server = ?1 AND sha1 = ?2")?;
+        Ok(statement.exists((server.to_string(), checksum))?)
+    }
 }
 
 /// How a file is recognised without reading it.
@@ -313,7 +390,10 @@ fn moment(time: Timestamp) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::{
+        thread,
+        time::{Duration, SystemTime},
+    };
 
     use tempfile::TempDir;
 
@@ -376,6 +456,18 @@ mod tests {
     }
 
     #[test]
+    fn can_be_created_by_many_threads_at_once() {
+        for _ in 0..20 {
+            let (_folder, path) = database_path();
+            thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| Database::open(&path).unwrap());
+                }
+            });
+        }
+    }
+
+    #[test]
     fn refuses_a_database_from_a_newer_version() {
         let (_folder, path) = database_path();
         let database = Database::open(&path).unwrap();
@@ -406,6 +498,33 @@ mod tests {
         let (folder, path) = database_path();
         let database = Database::open(&path).unwrap();
         (folder, database)
+    }
+
+    #[test]
+    fn remembers_what_each_server_has() {
+        let (_folder, database) = new_database();
+        let [home, work] = ["home", "work"].map(|id| id.parse::<ServerId>().unwrap());
+        let folder = Path::new("/photos");
+        let [a, b] = ["/photos/a.jpg", "/photos/b.jpg"].map(photo);
+        let [sum_a, sum_b] = ["a", "b"].map(|text| hash_reader(text.as_bytes()).unwrap());
+        database.save_checksum(folder, &a, &sum_a).unwrap();
+        database.save_checksum(folder, &b, &sum_b).unwrap();
+        let now = Timestamp::UNIX_EPOCH;
+        database.record_upload(&home, &sum_a, "1", now).unwrap();
+
+        let is_uploaded =
+            |database: &Database, server, file| database.is_uploaded(server, folder, file).unwrap();
+        assert!(is_uploaded(&database, &home, &a));
+        assert!(!is_uploaded(&database, &work, &a));
+        assert!(!is_uploaded(&database, &home, &b));
+
+        // `a` was deleted from the server, and `b` arrived some other way.
+        let existing = HashMap::from([(sum_b, "2".to_owned())]);
+        database
+            .record_existing(&home, &[sum_a, sum_b], &existing, now)
+            .unwrap();
+        assert!(!is_uploaded(&database, &home, &a));
+        assert!(is_uploaded(&database, &home, &b));
     }
 
     #[test]

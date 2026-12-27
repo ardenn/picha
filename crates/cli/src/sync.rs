@@ -6,8 +6,9 @@ use picha_core::{
     CancellationToken, ServerId,
     config::{self, Config},
     connection::find_connection,
+    database::{self, Database},
     immich::Client,
-    sync::{SkipReason, Summary, SyncEvent, sync},
+    sync::{Records, SkipReason, Summary, SyncEvent, sync},
 };
 use tokio::sync::mpsc::{self, Receiver};
 
@@ -35,12 +36,16 @@ pub async fn run(
     };
     let connection = find_connection(server).await?;
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
+    let records = Records {
+        database: Database::open(&database::default_path()?)?,
+        server: connection.id,
+    };
 
     // Ctrl+C stops the whole program instead.
     let never_cancelled = CancellationToken::new();
     let (sender, receiver) = mpsc::channel(100);
     let (result, ()) = tokio::join!(
-        sync(&client, &folder, &never_cancelled, sender),
+        sync(&client, records, &folder, &never_cancelled, sender),
         show_events(&mut output, receiver)
     );
 

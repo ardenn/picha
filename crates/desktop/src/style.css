@@ -1,0 +1,13 @@
+/* A short label on top of a photo. */
+.badge {
+  border-radius: 10px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: bold;
+}
+
+/* The same in the dark style, as it has to be readable on any photo. */
+.badge.in-immich {
+  background-color: #e4eedd;
+  color: #355c31;
+}

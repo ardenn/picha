@@ -11,7 +11,7 @@ use picha_core::{
     database::{DatabaseError, Source},
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
-    sync::{self, SyncError, SyncEvent, sync},
+    sync::{self, Records, SyncError, SyncEvent, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -476,6 +476,8 @@ impl Component for App {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        // Not in `main`, as GTK has to be running.
+        relm4::set_global_css(include_str!("style.css"));
         let welcome_form = ServerForm::builder().launch("Home".to_owned()).forward(
             sender.input_sender(),
             |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
@@ -648,11 +650,21 @@ impl Component for App {
                 self.source_page.emit(source_page::Input::Ended(result));
             }
             CommandOutput::SyncEvent(event) => {
+                if let SyncEvent::Uploaded { path }
+                | SyncEvent::Skipped {
+                    path,
+                    reason: sync::SkipReason::AlreadyInImmich,
+                } = &event
+                {
+                    self.library.emit(library::Input::InImmich(path.clone()));
+                }
                 self.uploads_page
                     .emit(uploads_page::Input::SyncEvent(event));
             }
             CommandOutput::SyncEnded(result) => {
                 self.set_job(None);
+                // Files can also have been deleted from Immich.
+                self.load_library();
                 self.uploads_page.emit(uploads_page::Input::Ended(result));
             }
         }
@@ -681,12 +693,17 @@ impl App {
             Ok(server) => ServerState::Ready(server),
             Err(error) => ServerState::failed(error),
         };
+        // The badges are about the server.
+        self.load_library();
     }
 
     /// Shows what is in the import folder now.
     fn load_library(&self) {
         if let Some(folder) = &self.import_folder {
-            self.library.emit(library::Input::Load(folder.clone()));
+            self.library.emit(library::Input::Load {
+                folder: folder.clone(),
+                server: self.server_id.clone(),
+            });
         }
     }
 
@@ -907,8 +924,11 @@ impl App {
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
     fn start_sync(&mut self, sender: &ComponentSender<Self>) {
-        let (ServerState::Ready(server), Some(folder)) = (&self.server, self.import_folder.clone())
-        else {
+        let (ServerState::Ready(server), Some(id), Some(folder)) = (
+            &self.server,
+            self.server_id.clone(),
+            self.import_folder.clone(),
+        ) else {
             return;
         };
         let client = server.client.clone();
@@ -918,7 +938,7 @@ impl App {
         let cancel = self.cancel.clone();
         sender.command(|output, shutdown| {
             shutdown
-                .register(run_sync(client, folder, cancel, output))
+                .register(run_sync(client, id, folder, cancel, output))
                 .drop_on_shutdown()
         });
     }
@@ -939,6 +959,7 @@ fn run_import(
 
 async fn run_sync(
     client: Client,
+    server: ServerId,
     folder: PathBuf,
     cancel: CancellationToken,
     output: Sender<CommandOutput>,
@@ -948,13 +969,20 @@ async fn run_sync(
         output.emit(CommandOutput::NothingToSync);
         return;
     }
+    let records = match sources::open_database() {
+        Ok(database) => Records { database, server },
+        Err(error) => {
+            output.emit(CommandOutput::SyncEnded(Err(error.into())));
+            return;
+        }
+    };
     let (events, mut receiver) = mpsc::channel(100);
     let forward = async {
         while let Some(event) = receiver.recv().await {
             output.emit(CommandOutput::SyncEvent(event));
         }
     };
-    let (result, ()) = tokio::join!(sync(&client, &folder, &cancel, events), forward);
+    let (result, ()) = tokio::join!(sync(&client, records, &folder, &cancel, events), forward);
     output.emit(CommandOutput::SyncEnded(result));
 }
 

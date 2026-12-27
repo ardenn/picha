@@ -1,18 +1,21 @@
 //! The grid of photos in the import folder.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 use adw::{glib, prelude::*};
-use picha_core::{library, media::MediaKind, scan::MediaFile};
+use picha_core::{ServerId, library, media::MediaKind, scan::MediaFile};
 use relm4::{
-    Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk,
+    Component, ComponentParts, ComponentSender, RelmWidgetExt, adw,
+    binding::BoolBinding,
+    gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
 
-use crate::thumbnails::Thumbnails;
+use crate::{sources::open_database, thumbnails::Thumbnails};
 
 /// The width and height of the space for each photo, in pixels before any scaling of the screen.
 const TILE_SIZE: i32 = 140;
@@ -20,16 +23,25 @@ const TILE_SIZE: i32 = 140;
 pub struct Library {
     /// The folder that is shown, or is being read. `None` until the first one is given.
     folder: Option<PathBuf>,
+    /// The server that the badges are about.
+    server: Option<ServerId>,
     /// `None` until a folder has been read.
     files: Option<Vec<MediaFile>>,
     grid: TypedGridView<Tile, gtk::NoSelection>,
+    /// Whether each file is in Immich. Changing one also changes its tile.
+    badges: HashMap<PathBuf, BoolBinding>,
     thumbnails: Thumbnails,
 }
 
 #[derive(Debug)]
 pub enum Input {
-    /// Show what is in this folder now.
-    Load(PathBuf),
+    /// Show what is in this folder now, and which of it this server has.
+    Load {
+        folder: PathBuf,
+        server: Option<ServerId>,
+    },
+    /// The server turns out to have this file.
+    InImmich(PathBuf),
 }
 
 #[derive(Debug)]
@@ -37,8 +49,16 @@ pub enum CommandOutput {
     /// What was found in a folder.
     Loaded {
         folder: PathBuf,
-        files: Vec<MediaFile>,
+        server: Option<ServerId>,
+        files: Vec<ListedFile>,
     },
+}
+
+/// A file in the folder, and whether the server has it.
+#[derive(Debug)]
+pub struct ListedFile {
+    file: MediaFile,
+    is_in_immich: bool,
 }
 
 #[relm4::component(pub)]
@@ -97,8 +117,10 @@ impl Component for Library {
     ) -> ComponentParts<Self> {
         let model = Library {
             folder: None,
+            server: None,
             files: None,
             grid: TypedGridView::new(),
+            badges: HashMap::new(),
             thumbnails: Thumbnails::new(),
         };
         let grid = &model.grid.view;
@@ -117,12 +139,22 @@ impl Component for Library {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
-            Input::Load(folder) => {
+            Input::Load { folder, server } => {
                 self.folder = Some(folder.clone());
+                self.server.clone_from(&server);
                 sender.spawn_oneshot_command(move || {
-                    let files = library::list(&folder);
-                    CommandOutput::Loaded { folder, files }
+                    let files = list(&folder, server.as_ref());
+                    CommandOutput::Loaded {
+                        folder,
+                        server,
+                        files,
+                    }
                 });
+            }
+            Input::InImmich(path) => {
+                if let Some(badge) = self.badges.get(&path) {
+                    badge.set_value(true);
+                }
             }
         }
     }
@@ -134,8 +166,12 @@ impl Component for Library {
         _root: &Self::Root,
     ) {
         match output {
-            // It can be about a folder that has been replaced since.
-            CommandOutput::Loaded { folder, files } if self.folder.as_ref() == Some(&folder) => {
+            // It can be about a folder or server that has been replaced since.
+            CommandOutput::Loaded {
+                folder,
+                server,
+                files,
+            } if self.folder.as_ref() == Some(&folder) && self.server == server => {
                 self.show(&folder, files);
             }
             CommandOutput::Loaded { .. } => {}
@@ -144,7 +180,17 @@ impl Component for Library {
 }
 
 impl Library {
-    fn show(&mut self, folder: &Path, files: Vec<MediaFile>) {
+    fn show(&mut self, folder: &Path, listed: Vec<ListedFile>) {
+        let mut files = Vec::with_capacity(listed.len());
+        let mut badges = HashMap::with_capacity(listed.len());
+        for ListedFile { file, is_in_immich } in listed {
+            // The tiles on screen follow the badges they already have, so those are kept.
+            let badge = self.badges.remove(&file.path).unwrap_or_default();
+            badge.set_value(is_in_immich);
+            badges.insert(file.path.clone(), badge);
+            files.push(file);
+        }
+        self.badges = badges;
         // Replacing the tiles would scroll back to the top, so it is only done after a change.
         if self.files.as_ref() == Some(&files) {
             return;
@@ -154,6 +200,7 @@ impl Library {
         self.grid.extend_from_iter(files.iter().map(|file| Tile {
             file: file.clone(),
             folder: Rc::clone(&folder),
+            is_in_immich: self.badges[&file.path].clone(),
             thumbnails: self.thumbnails.clone(),
         }));
         self.files = Some(files);
@@ -173,6 +220,25 @@ impl Library {
     }
 }
 
+/// Lists what is in `folder`, and looks up which of it is in Immich.
+fn list(folder: &Path, server: Option<&ServerId>) -> Vec<ListedFile> {
+    // The window reports a problem with the database when it reads the sources. Until then there are just no badges.
+    let database = open_database().ok();
+    let is_in_immich = |file: &MediaFile| {
+        let (Some(database), Some(server)) = (&database, server) else {
+            return false;
+        };
+        database.is_uploaded(server, folder, file).unwrap_or(false)
+    };
+    library::list(folder)
+        .into_iter()
+        .map(|file| ListedFile {
+            is_in_immich: is_in_immich(&file),
+            file,
+        })
+        .collect()
+}
+
 /// Returns the position of the item that is this far down the grid, where 0 is the top and 1 is the bottom.
 #[expect(
     clippy::cast_possible_truncation,
@@ -188,6 +254,7 @@ struct Tile {
     file: MediaFile,
     /// The import folder.
     folder: Rc<Path>,
+    is_in_immich: BoolBinding,
     thumbnails: Thumbnails,
 }
 
@@ -198,6 +265,10 @@ struct TileWidgets {
     /// Shown until there is a thumbnail.
     icon: gtk::Image,
     picture: gtk::Picture,
+    /// Says that the file is in Immich.
+    badge: gtk::Label,
+    /// Makes `badge` follow the tile.
+    badge_binding: Option<glib::Binding>,
     name: gtk::Label,
     /// Waits for the thumbnail.
     waiting: Option<glib::JoinHandle<()>>,
@@ -234,6 +305,17 @@ impl RelmGridItem for Tile {
                         // Shows the whole photo, and doesn't enlarge a small one.
                         set_content_fit: gtk::ContentFit::ScaleDown,
                     },
+
+                    #[name = "badge"]
+                    add_overlay = &gtk::Label {
+                        set_label: "In Immich",
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Start,
+                        set_margin_all: 6,
+                        // Both are in `style.css`.
+                        add_css_class: "badge",
+                        add_css_class: "in-immich",
+                    },
                 },
 
                 #[name = "name"]
@@ -250,6 +332,8 @@ impl RelmGridItem for Tile {
             item: item.clone(),
             icon,
             picture,
+            badge,
+            badge_binding: None,
             name,
             waiting: None,
         };
@@ -265,6 +349,12 @@ impl RelmGridItem for Tile {
         widgets.icon.set_icon_name(Some(icon));
         let name = self.file.path.file_name().unwrap_or_default();
         widgets.name.set_label(&name.to_string_lossy());
+
+        // Copies the value now, and again each time it changes.
+        let binding = self
+            .is_in_immich
+            .bind_property("value", &widgets.badge, "visible");
+        widgets.badge_binding = Some(binding.sync_create().build());
 
         if self.file.kind != MediaKind::Photo {
             return;
@@ -287,6 +377,9 @@ impl RelmGridItem for Tile {
         if let Some(waiting) = widgets.waiting.take() {
             // Drops the receiver, which withdraws the request.
             waiting.abort();
+        }
+        if let Some(binding) = widgets.badge_binding.take() {
+            binding.unbind();
         }
         widgets.picture.set_paintable(gtk::gdk::Paintable::NONE);
     }
