@@ -11,6 +11,7 @@ pub mod scan;
 mod server_id;
 pub mod servers;
 pub mod sync;
+pub mod thumbnail;
 
 pub use server_id::{ServerId, ServerIdError};
 

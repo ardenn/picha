@@ -13,6 +13,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 directories = "6.0.0"
 oo7 = "0.7.3"
 picha-core = { path = "crates/core" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 jiff = "1.1.1"
 relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_46"] }
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
@@ -36,6 +37,10 @@ pedantic = { level = "warn", priority = -1 }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Without this, hashing in debug builds is about 20 times slower.
+# Without these, hashing and decoding photos in debug builds is many times slower.
 [profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
 opt-level = 3
