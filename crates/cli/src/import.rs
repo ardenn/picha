@@ -4,6 +4,7 @@ use std::path::Path;
 
 use jiff::ZonedDateTime;
 use picha_core::{
+    CancellationToken,
     config::{self, Config},
     database::{self, Database},
     import::{ImportEvent, Summary, import},
@@ -14,9 +15,18 @@ pub fn run(source: &Path) -> anyhow::Result<Summary> {
     let import_folder = Config::load(&config::default_path()?)?.import_folder()?;
     let database = Database::open(&database::default_path()?)?;
     let now = ZonedDateTime::now();
+    // Ctrl+C stops the whole program instead.
+    let never_cancelled = CancellationToken::new();
 
     println!("Importing into {}", import_folder.display());
-    let summary = import(&database, source, &import_folder, &now, print_event)?;
+    let summary = import(
+        &database,
+        source,
+        &import_folder,
+        &now,
+        &never_cancelled,
+        print_event,
+    )?;
     println!(
         "{} imported, {} skipped, {} failed",
         summary.imported, summary.skipped, summary.failed

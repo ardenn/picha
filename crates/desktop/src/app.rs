@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use adw::{gio, glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
-    ServerId,
+    CancellationToken, ServerId,
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
     database::{DatabaseError, Source},
@@ -52,6 +52,8 @@ pub struct App {
     import_folder: Option<PathBuf>,
     /// What is running in the background, if anything. There is only ever one job at a time.
     job: Option<Job>,
+    /// Tells the job that is running to stop. Each job gets a new one.
+    cancel: CancellationToken,
     /// About the job that is running, or the last one.
     progress: Progress,
 }
@@ -120,6 +122,7 @@ pub enum Input {
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source),
+    Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
     Sync,
@@ -272,11 +275,26 @@ impl Component for App {
                                 },
                             },
 
-                            gtk::ProgressBar {
+                            gtk::Box {
+                                set_spacing: 12,
                                 #[watch]
                                 set_visible: model.job.is_some(),
-                                #[watch]
-                                set_fraction: model.progress.fraction(),
+
+                                gtk::ProgressBar {
+                                    set_hexpand: true,
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_fraction: model.progress.fraction(),
+                                },
+
+                                gtk::Button {
+                                    // It can take a while, as the file in progress is finished first.
+                                    #[watch]
+                                    set_label: if model.cancel.is_cancelled() { "Stopping…" } else { "Cancel" },
+                                    #[watch]
+                                    set_sensitive: !model.cancel.is_cancelled(),
+                                    connect_clicked => Input::Cancel,
+                                },
                             },
 
                             gtk::Label {
@@ -339,6 +357,7 @@ impl Component for App {
             preferences_action: add_preferences_action(&root, &sender),
             import_folder,
             job: None,
+            cancel: CancellationToken::new(),
             progress,
         };
         model.look_up_server(&sender);
@@ -381,6 +400,7 @@ impl Component for App {
             Input::SourceNamed(source) => {
                 sender.spawn_oneshot_command(move || TaskMessage::Sources(sources::add(&source)));
             }
+            Input::Cancel => self.cancel.cancel(),
             Input::OpenPreferences => self.open_preferences(&sender, root),
             Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
                 self.import_folder = Some(folder);
@@ -430,8 +450,11 @@ impl Component for App {
                 self.set_job(None);
                 self.progress.status = match result {
                     Ok(summary) => format!(
-                        "{name}: {} imported, {} skipped, {} failed",
-                        summary.imported, summary.skipped, summary.failed
+                        "{}{name}: {} imported, {} skipped, {} failed",
+                        cancelled_prefix(summary.is_cancelled),
+                        summary.imported,
+                        summary.skipped,
+                        summary.failed
                     ),
                     Err(error) => format!("{:#}", anyhow::Error::from(error)),
                 };
@@ -441,8 +464,11 @@ impl Component for App {
                 self.set_job(None);
                 self.progress.status = match result {
                     Ok(summary) => format!(
-                        "{} uploaded, {} skipped, {} failed",
-                        summary.uploaded, summary.skipped, summary.failed
+                        "{}{} uploaded, {} skipped, {} failed",
+                        cancelled_prefix(summary.is_cancelled),
+                        summary.uploaded,
+                        summary.skipped,
+                        summary.failed
                     ),
                     Err(error) => format!("{:#}", anyhow::Error::from(error)),
                 };
@@ -582,6 +608,7 @@ impl App {
     fn start_job(&mut self, job: Job) {
         self.set_job(Some(job));
         self.progress = Progress::default();
+        self.cancel = CancellationToken::new();
     }
 
     /// Runs an import in the background, which reports back through `update_cmd`.
@@ -595,8 +622,9 @@ impl App {
         };
         self.start_job(Job::Import(source.folder.clone()));
 
+        let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
-            let result = run_import(&source.folder, &import_folder, &output);
+            let result = run_import(&source.folder, &import_folder, &cancel, &output);
             let name = source.name;
             output.emit(TaskMessage::ImportFinished { name, result });
         });
@@ -611,27 +639,38 @@ impl App {
         let client = server.client.clone();
         self.start_job(Job::Sync);
 
+        let cancel = self.cancel.clone();
         sender.command(|output, shutdown| {
             shutdown
-                .register(run_sync(client, folder, output))
+                .register(run_sync(client, folder, cancel, output))
                 .drop_on_shutdown()
         });
     }
 }
 
+fn cancelled_prefix(is_cancelled: bool) -> &'static str {
+    if is_cancelled { "Cancelled. " } else { "" }
+}
+
 fn run_import(
     source: &Path,
     import_folder: &Path,
+    cancel: &CancellationToken,
     output: &Sender<TaskMessage>,
 ) -> Result<import::Summary, ImportError> {
     let database = sources::open_database()?;
     let now = ZonedDateTime::now();
-    import(&database, source, import_folder, &now, |event| {
+    import(&database, source, import_folder, &now, cancel, |event| {
         output.emit(TaskMessage::ImportEvent(event));
     })
 }
 
-async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) {
+async fn run_sync(
+    client: Client,
+    folder: PathBuf,
+    cancel: CancellationToken,
+    output: Sender<TaskMessage>,
+) {
     // Any other problem with the folder is reported by the sync.
     if matches!(folder.try_exists(), Ok(false)) {
         output.emit(TaskMessage::NothingToSync);
@@ -643,7 +682,7 @@ async fn run_sync(client: Client, folder: PathBuf, output: Sender<TaskMessage>) 
             output.emit(TaskMessage::SyncEvent(event));
         }
     };
-    let (result, ()) = tokio::join!(sync(&client, &folder, events), forward);
+    let (result, ()) = tokio::join!(sync(&client, &folder, &cancel, events), forward);
     output.emit(TaskMessage::SyncFinished(result));
 }
 

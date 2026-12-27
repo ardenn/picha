@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use picha_core::{
-    ServerId,
+    CancellationToken, ServerId,
     config::{self, Config},
     connection::find_connection,
     immich::Client,
@@ -28,8 +28,13 @@ pub async fn run(folder: Option<PathBuf>, server: Option<&ServerId>) -> anyhow::
     let connection = find_connection(server).await?;
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
 
+    // Ctrl+C stops the whole program instead.
+    let never_cancelled = CancellationToken::new();
     let (sender, receiver) = mpsc::channel(100);
-    let (result, ()) = tokio::join!(sync(&client, &folder, sender), print_events(receiver));
+    let (result, ()) = tokio::join!(
+        sync(&client, &folder, &never_cancelled, sender),
+        print_events(receiver)
+    );
 
     let summary = result?;
     println!(

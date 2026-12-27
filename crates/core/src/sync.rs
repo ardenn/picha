@@ -6,6 +6,7 @@ use std::{
 };
 
 use tokio::{fs, sync::mpsc::Sender, task};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     hash::{Checksum, hash_file},
@@ -76,9 +77,13 @@ pub struct Summary {
     pub uploaded: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Whether it was cancelled before every file was dealt with.
+    pub is_cancelled: bool,
 }
 
 /// Uploads the files in `folder` that Immich doesn't have yet, one at a time.
+///
+/// Cancelling stops it before the next file.
 ///
 /// Takes ownership of `events` so that the channel closes when the sync ends, which tells the receiver to stop waiting.
 ///
@@ -89,6 +94,7 @@ pub struct Summary {
 pub async fn sync(
     client: &Client,
     folder: &Path,
+    cancel: &CancellationToken,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
     // The scan would report this as one file that failed.
@@ -98,16 +104,23 @@ pub async fn sync(
     }
     let mut progress = Progress {
         events,
+        cancel,
         summary: Summary::default(),
     };
 
     let files = find_files(folder, &mut progress).await;
     let hashed = hash_files(files, &mut progress).await;
+    if progress.should_stop() {
+        return Ok(progress.summary);
+    }
 
     let checksums: Vec<Checksum> = hashed.iter().map(|(_, checksum)| *checksum).collect();
     let existing = client.find_existing(&checksums).await?;
 
     for (file, checksum) in hashed {
+        if progress.should_stop() {
+            break;
+        }
         let path = file.path.clone();
         if existing.contains_key(&checksum) {
             let reason = SkipReason::AlreadyInImmich;
@@ -132,12 +145,13 @@ pub async fn sync(
 }
 
 /// Sends events and keeps count of the outcomes.
-struct Progress {
+struct Progress<'a> {
     events: Sender<SyncEvent>,
+    cancel: &'a CancellationToken,
     summary: Summary,
 }
 
-impl Progress {
+impl Progress<'_> {
     async fn report(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::Uploaded { .. } => self.summary.uploaded += 1,
@@ -148,10 +162,16 @@ impl Progress {
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
         let _ = self.events.send(event).await;
     }
+
+    /// Whether to stop now. This is also what marks the summary as cancelled.
+    fn should_stop(&mut self) -> bool {
+        self.summary.is_cancelled = self.cancel.is_cancelled();
+        self.summary.is_cancelled
+    }
 }
 
 /// Scans `folder` for files that can be uploaded.
-async fn find_files(folder: &Path, progress: &mut Progress) -> Vec<MediaFile> {
+async fn find_files(folder: &Path, progress: &mut Progress<'_>) -> Vec<MediaFile> {
     let folder = folder.to_owned();
     let results: Vec<_> = run_blocking(move || scan(&folder).collect()).await;
 
@@ -178,9 +198,16 @@ async fn find_files(folder: &Path, progress: &mut Progress) -> Vec<MediaFile> {
 }
 
 /// Pairs each file with its checksum, leaving out any that can't be read.
-async fn hash_files(files: Vec<MediaFile>, progress: &mut Progress) -> Vec<(MediaFile, Checksum)> {
+/// If this is cancelled, the rest are left out.
+async fn hash_files(
+    files: Vec<MediaFile>,
+    progress: &mut Progress<'_>,
+) -> Vec<(MediaFile, Checksum)> {
     let mut hashed = Vec::new();
     for file in files {
+        if progress.should_stop() {
+            break;
+        }
         let path = file.path.clone();
         progress
             .report(SyncEvent::Hashing { path: path.clone() })
@@ -291,9 +318,14 @@ mod tests {
     /// Runs a sync and describes each event in a few words.
     async fn run(server: &MockServer, folder: &TempDir) -> (Summary, Vec<String>) {
         let (sender, mut receiver) = mpsc::channel(100);
-        let summary = sync(&client(&server.uri()), folder.path(), sender)
-            .await
-            .unwrap();
+        let summary = sync(
+            &client(&server.uri()),
+            folder.path(),
+            &CancellationToken::new(),
+            sender,
+        )
+        .await
+        .unwrap();
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
             events.push(describe(&event));
@@ -340,6 +372,7 @@ mod tests {
             uploaded: 1,
             skipped: 2,
             failed: 0,
+            is_cancelled: false,
         };
         assert_eq!(summary, expected);
     }
@@ -394,10 +427,60 @@ mod tests {
     async fn stops_if_the_server_is_unreachable() {
         let folder = folder_with(&[("a.jpg", "a")]);
         let (sender, _receiver) = mpsc::channel(100);
-        let result = sync(&client("http://127.0.0.1:1"), folder.path(), sender).await;
+        let result = sync(
+            &client("http://127.0.0.1:1"),
+            folder.path(),
+            &CancellationToken::new(),
+            sender,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(SyncError::Server(ImmichError::Network(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_leaves_the_rest_for_the_next_sync() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "jpg", uploaded_as("created")).await;
+
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let cancel_on_upload = async {
+            while let Some(event) = receiver.recv().await {
+                if matches!(event, SyncEvent::Uploading { .. }) {
+                    cancel.cancel();
+                }
+            }
+        };
+        let client = client(&server.uri());
+        let (result, ()) = tokio::join!(
+            sync(&client, folder.path(), &cancel, sender),
+            cancel_on_upload
+        );
+        let expected = Summary {
+            uploaded: 1,
+            is_cancelled: true,
+            ..Summary::default()
+        };
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_the_check_does_not_contact_the_server() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (sender, _receiver) = mpsc::channel(100);
+        let result = sync(
+            &client("http://127.0.0.1:1"),
+            folder.path(),
+            &cancel,
+            sender,
+        )
+        .await;
+        assert!(result.unwrap().is_cancelled);
     }
 }

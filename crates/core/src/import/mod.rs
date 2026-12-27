@@ -9,6 +9,7 @@ use std::{
 };
 
 use jiff::ZonedDateTime;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     copy::{CopyError, import_file},
@@ -87,9 +88,14 @@ pub struct Summary {
     pub imported: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Whether it was cancelled before every file was dealt with.
+    pub is_cancelled: bool,
 }
 
 /// Imports the files in `source` that were never imported before, one at a time. `now` decides the folder they go in.
+///
+/// Cancelling stops it before the next photo or video. Files that belong together, such as a photo and its sidecar, are
+/// either all imported or all left for the next import.
 ///
 /// This reads every file in `source`, so it can take minutes and must not run on a thread that has to stay responsive.
 ///
@@ -102,6 +108,7 @@ pub fn import(
     source: &Path,
     import_folder: &Path,
     now: &ZonedDateTime,
+    cancel: &CancellationToken,
     on_event: impl FnMut(ImportEvent),
 ) -> Result<Summary, ImportError> {
     // Recorded with each file, so it has to make sense from any folder.
@@ -120,12 +127,21 @@ pub fn import(
     check_overlap(&source, import_folder)?;
     let mut progress = Progress {
         on_event,
+        cancel,
         summary: Summary::default(),
     };
 
     let files = find_files(&source, &mut progress);
     let new = keep_new(database, files, &mut progress)?;
+    let mut current_set = None;
     for copy in plan(&source, import_folder, now.date(), new)? {
+        let set = Some(split_extension(&copy.from).0);
+        if set != current_set {
+            if progress.should_stop() {
+                break;
+            }
+            current_set = set;
+        }
         let path = copy.from.clone();
         progress.report(ImportEvent::Importing { path });
         let event = match import_file(&copy.from, &copy.to) {
@@ -149,12 +165,13 @@ pub fn import(
 }
 
 /// Sends events and keeps count of the outcomes.
-struct Progress<F> {
+struct Progress<'a, F> {
     on_event: F,
+    cancel: &'a CancellationToken,
     summary: Summary,
 }
 
-impl<F: FnMut(ImportEvent)> Progress<F> {
+impl<F: FnMut(ImportEvent)> Progress<'_, F> {
     fn report(&mut self, event: ImportEvent) {
         match event {
             ImportEvent::Imported { .. } => self.summary.imported += 1,
@@ -166,9 +183,18 @@ impl<F: FnMut(ImportEvent)> Progress<F> {
         }
         (self.on_event)(event);
     }
+
+    /// Whether to stop now. This is also what marks the summary as cancelled.
+    fn should_stop(&mut self) -> bool {
+        self.summary.is_cancelled = self.cancel.is_cancelled();
+        self.summary.is_cancelled
+    }
 }
 
-fn find_files(source: &Path, progress: &mut Progress<impl FnMut(ImportEvent)>) -> Vec<MediaFile> {
+fn find_files(
+    source: &Path,
+    progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
+) -> Vec<MediaFile> {
     let mut files = Vec::new();
     for result in scan(source) {
         match result {
@@ -186,11 +212,11 @@ fn find_files(source: &Path, progress: &mut Progress<impl FnMut(ImportEvent)>) -
 /// Leaves out the files that were imported before, and all but the first of any that are the same.
 ///
 /// A sidecar is kept if it belongs to a file that is kept. Its own contents don't matter, because the sidecars of two
-/// photos can be identical.
+/// photos can be identical. If this is cancelled, nothing is kept.
 fn keep_new(
     database: &Database,
     files: Vec<MediaFile>,
-    progress: &mut Progress<impl FnMut(ImportEvent)>,
+    progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Result<Vec<PathBuf>, DatabaseError> {
     let (sidecars, media): (Vec<_>, Vec<_>) = files
         .into_iter()
@@ -200,6 +226,9 @@ fn keep_new(
     let mut checksums = HashSet::new();
     let mut stems = HashSet::new();
     for MediaFile { path, .. } in media {
+        if progress.should_stop() {
+            return Ok(Vec::new());
+        }
         progress.report(ImportEvent::Hashing { path: path.clone() });
         let checksum = match hash_file(&path) {
             Ok(checksum) => checksum,
@@ -281,6 +310,7 @@ mod tests {
                 &self.card(),
                 &self.photos(),
                 &now,
+                &CancellationToken::new(),
                 |event| {
                     events.push(self.describe(&event));
                 },
@@ -314,7 +344,64 @@ mod tests {
             imported,
             skipped,
             failed,
+            is_cancelled: false,
         }
+    }
+
+    #[test]
+    fn cancelling_leaves_the_rest_for_the_next_import() {
+        let setup = Setup::new(&[("a.jpg", "a"), ("a.xmp", "sidecar"), ("b.jpg", "b")]);
+        let now: ZonedDateTime = "2026-12-26T12:00[Africa/Nairobi]".parse().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_on_copy = |event| {
+            if matches!(event, ImportEvent::Importing { .. }) {
+                cancel.cancel();
+            }
+        };
+        let (card, photos) = (setup.card(), setup.photos());
+        let result = import(
+            &setup.database,
+            &card,
+            &photos,
+            &now,
+            &cancel,
+            cancel_on_copy,
+        );
+        let cancelled = Summary {
+            is_cancelled: true,
+            // The sidecar comes too, as it would be left out next time.
+            ..summary(2, 0, 0)
+        };
+        assert_eq!(result.unwrap(), cancelled);
+
+        assert_eq!(setup.import("2026-12-26").0, summary(1, 2, 0));
+    }
+
+    #[test]
+    fn cancelling_during_the_check_imports_nothing() {
+        let setup = Setup::new(&[("a.jpg", "a"), ("a.xmp", "sidecar"), ("b.jpg", "b")]);
+        let now: ZonedDateTime = "2026-12-26T12:00[Africa/Nairobi]".parse().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_on_check = |event| {
+            if matches!(event, ImportEvent::Hashing { .. }) {
+                cancel.cancel();
+            }
+        };
+        let (card, photos) = (setup.card(), setup.photos());
+        let result = import(
+            &setup.database,
+            &card,
+            &photos,
+            &now,
+            &cancel,
+            cancel_on_check,
+        );
+        let cancelled = Summary {
+            is_cancelled: true,
+            ..summary(0, 0, 0)
+        };
+        assert_eq!(result.unwrap(), cancelled);
+        assert!(!photos.exists());
     }
 
     #[test]
@@ -415,6 +502,7 @@ mod tests {
             &setup.card(),
             &inside,
             &ZonedDateTime::now(),
+            &CancellationToken::new(),
             |_| events += 1,
         );
         assert!(matches!(
