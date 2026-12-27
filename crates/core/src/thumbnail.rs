@@ -1,4 +1,4 @@
-//! Small versions of photos, saved so that each is only made once.
+//! Small versions of photos and videos, saved so that each is only made once.
 
 use std::{
     fs,
@@ -7,12 +7,13 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, codecs::jpeg::JpegEncoder};
+use image::{DynamicImage, codecs::jpeg::JpegEncoder};
 use tempfile::NamedTempFile;
 
 use crate::{
     database::{Database, DatabaseError},
     hash::{Checksum, hash_file},
+    preview::{self, Preview, PreviewError},
     scan::MediaFile,
 };
 
@@ -22,14 +23,11 @@ const MAX_SIDE: u32 = 512;
 /// Out of 100.
 const JPEG_QUALITY: u8 = 80;
 
-/// Why a photo has no thumbnail.
+/// Why a file has no thumbnail.
 #[derive(Debug, thiserror::Error)]
 pub enum ThumbnailError {
-    #[error("could not open {}", path.display())]
-    Open { path: PathBuf, source: io::Error },
-    /// The file is damaged, or of a type that isn't supported, such as HEIC.
-    #[error("could not read {} as an image", path.display())]
-    Decode { path: PathBuf, source: ImageError },
+    #[error(transparent)]
+    Preview(#[from] PreviewError),
     #[error("could not save a thumbnail in {}", folder.display())]
     Save { folder: PathBuf, source: io::Error },
     #[error(transparent)]
@@ -43,19 +41,18 @@ pub fn default_folder() -> Option<PathBuf> {
     Some(folders.cache_dir().join("thumbs"))
 }
 
-/// Returns the path of a thumbnail of `photo`, a JPEG in `folder`. It is made first if it isn't there.
+/// Returns the path of a thumbnail of `file`, a JPEG in `folder`. It is made first if it isn't there.
 ///
-/// It is named after `checksum`, which has to be that of the photo, so a photo that is moved or copied keeps its
-/// thumbnail.
+/// It is named after `checksum`, which has to be that of the file, so one that is moved or copied keeps its thumbnail.
 ///
 /// Making one takes a fraction of a second and about 100 MB of memory for a large photo, so this must not run on a
 /// thread that has to stay responsive, nor on too many at once.
 ///
 /// # Errors
 ///
-/// Returns an error if the photo can't be read, or if the thumbnail can't be saved.
+/// Returns an error if the file can't be read, or if the thumbnail can't be saved.
 pub fn thumbnail(
-    photo: &Path,
+    file: &Path,
     checksum: &Checksum,
     folder: &Path,
 ) -> Result<PathBuf, ThumbnailError> {
@@ -63,7 +60,7 @@ pub fn thumbnail(
     if saved.is_file() {
         return Ok(saved);
     }
-    let small = shrink(photo)?;
+    let small = shrink(file)?;
     save(&small, folder, &saved).map_err(|source| ThumbnailError::Save {
         folder: folder.to_owned(),
         source,
@@ -71,13 +68,13 @@ pub fn thumbnail(
     Ok(saved)
 }
 
-/// Returns the path of a thumbnail of a photo in `import_folder`, as [`thumbnail`] does.
+/// Returns the path of a thumbnail of a file in `import_folder`, as [`thumbnail`] does.
 ///
-/// The photo's checksum is saved, so that a photo that still looks the same isn't read again to find its thumbnail.
+/// The file's checksum is saved, so that one that still looks the same isn't read again to find its thumbnail.
 ///
 /// # Errors
 ///
-/// Returns an error if the photo can't be read, if the thumbnail can't be saved, or if the database can't be used.
+/// Returns an error if the file can't be read, if the thumbnail can't be saved, or if the database can't be used.
 pub fn for_file(
     database: &Database,
     import_folder: &Path,
@@ -87,7 +84,7 @@ pub fn for_file(
     let checksum = if let Some(checksum) = database.saved_checksum(import_folder, file)? {
         checksum
     } else {
-        let checksum = hash_file(&file.path).map_err(|source| ThumbnailError::Open {
+        let checksum = hash_file(&file.path).map_err(|source| PreviewError::Open {
             path: file.path.clone(),
             source,
         })?;
@@ -97,25 +94,11 @@ pub fn for_file(
     thumbnail(&file.path, &checksum, folder)
 }
 
-fn shrink(photo: &Path) -> Result<DynamicImage, ThumbnailError> {
-    let open_error = |source| ThumbnailError::Open {
-        path: photo.to_owned(),
-        source,
-    };
-    let decode_error = |source| ThumbnailError::Decode {
-        path: photo.to_owned(),
-        source,
-    };
-    let mut decoder = ImageReader::open(photo)
-        .map_err(open_error)?
-        // Goes by the contents, as files sometimes have the wrong extension.
-        .with_guessed_format()
-        .map_err(open_error)?
-        .into_decoder()
-        .map_err(decode_error)?;
-    // Cameras store photos the way the sensor was held, with a note of how to turn them.
-    let orientation = decoder.orientation().map_err(decode_error)?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+fn shrink(file: &Path) -> Result<DynamicImage, PreviewError> {
+    let Preview {
+        mut image,
+        orientation,
+    } = preview::open(file, MAX_SIDE)?;
     // Would also enlarge a smaller one.
     if image.width().max(image.height()) > MAX_SIDE {
         image = image.thumbnail(MAX_SIDE, MAX_SIDE);
@@ -263,7 +246,7 @@ mod tests {
         let photo = setup.root.path().join("a.jpg");
         fs::write(&photo, "not a photo").unwrap();
         let error = setup.thumbnail(&photo).unwrap_err();
-        assert!(matches!(error, ThumbnailError::Decode { .. }), "{error}");
+        assert!(matches!(error, ThumbnailError::Preview(_)), "{error}");
         assert!(!setup.thumbs().exists());
     }
 }

@@ -356,9 +356,6 @@ impl RelmGridItem for Tile {
             .bind_property("value", &widgets.badge, "visible");
         widgets.badge_binding = Some(binding.sync_create().build());
 
-        if self.file.kind != MediaKind::Photo {
-            return;
-        }
         let position = widgets.item.position();
         let receiver = self.thumbnails.request(&self.folder, &self.file, position);
         let icon = widgets.icon.clone();
