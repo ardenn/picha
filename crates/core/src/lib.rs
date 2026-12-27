@@ -6,6 +6,7 @@ pub mod hash;
 pub mod immich;
 pub mod import;
 pub mod keyring;
+pub mod library;
 pub mod media;
 pub mod scan;
 mod server_id;

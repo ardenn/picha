@@ -3,6 +3,7 @@
 mod add_source;
 mod app;
 mod folder_chooser;
+mod library;
 mod preferences;
 mod progress;
 mod server_form;
