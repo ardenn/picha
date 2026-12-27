@@ -1,0 +1,21 @@
+# Changes that let a second test server run beside the first. `dev/reset.sh second` uses this.
+
+name: immich-second
+
+services:
+  immich-server:
+    container_name: immich_second_server
+    volumes: !override
+      - ./data-second/library:/data:Z
+      - ./data-second/cache:/cache:Z
+      - /etc/localtime:/etc/localtime:ro
+    ports: !override
+      - '2284:2283'
+
+  redis:
+    container_name: immich_second_redis
+
+  database:
+    container_name: immich_second_postgres
+    volumes: !override
+      - ./data-second/postgres:/var/lib/postgresql/data:Z

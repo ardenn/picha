@@ -1,6 +1,7 @@
 //! The `picha` command.
 
 mod gui;
+mod import;
 mod server;
 
 use std::{
@@ -31,6 +32,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Copy the new photos and videos in a folder into the import folder, ready to sync.
+    ///
+    /// The folder can be a camera card or any other folder. Files that were imported before are skipped, even if they
+    /// have since been deleted from the import folder. Files on the same disk are linked, which takes no extra space.
+    Import {
+        /// Folder to import from, including its subfolders.
+        folder: PathBuf,
+    },
     /// Upload the photos and videos in a folder that Immich doesn't have yet.
     ///
     /// The server's API key comes from the desktop's keyring, unless an environment variable for that server is
@@ -76,6 +85,7 @@ enum ServerCommand {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Import { folder }) => Ok(exit_code(import::run(&folder)?.failed)),
         Some(Command::Sync { folder, server }) => run_sync(&folder, server.as_ref()).await,
         Some(Command::Server(command)) => {
             match command {
@@ -107,11 +117,16 @@ async fn run_sync(folder: &Path, server: Option<&ServerId>) -> anyhow::Result<Ex
         "{} uploaded, {} skipped, {} failed",
         summary.uploaded, summary.skipped, summary.failed
     );
-    Ok(if summary.failed == 0 {
+    Ok(exit_code(summary.failed))
+}
+
+/// Lets a script tell whether every file worked.
+fn exit_code(failed: usize) -> ExitCode {
+    if failed == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    })
+    }
 }
 
 /// Prints events until the sync closes the channel.

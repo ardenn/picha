@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # Recreate the test Immich server from scratch, then create an admin user and an API key and write them to
-# dev/.env.test.
+# dev/.env.test. With `second`, do the same for a second server, which has its own data and writes to
+# dev/.env.second.
 set -euo pipefail
 
 dev=$(cd "$(dirname "$0")" && pwd)
-url=http://localhost:2283
+case "${1-}" in
+  '')
+    url=http://localhost:2283 data=data env=.env.test files=(-f docker-compose.yml) ;;
+  second)
+    url=http://localhost:2284 data=data-second env=.env.second files=(-f docker-compose.yml -f second.yml) ;;
+  *)
+    echo "usage: $0 [second]" >&2
+    exit 2 ;;
+esac
 email=admin@picha.test
 password=picha-admin
 permissions='["asset.read","asset.upload","album.read","album.create","albumAsset.create","server.about","user.read"]'
 
 cd "$dev/immich"
-podman compose down
+podman compose "${files[@]}" down
 # Postgres files belong to a sub-UID; inside the user namespace they are ours to delete.
-podman unshare rm -rf data
-mkdir -p data/library data/postgres data/cache
-podman compose up -d
+podman unshare rm -rf "$data"
+mkdir -p "$data"/{library,postgres,cache}
+podman compose "${files[@]}" up -d
 
 until curl -sf "$url/api/server/ping" >/dev/null; do sleep 2; done
 
@@ -25,5 +34,5 @@ token=$(curl -sf -H 'Content-Type: application/json' "$url/api/auth/login" \
 key=$(curl -sf -H 'Content-Type: application/json' -H "Authorization: Bearer $token" "$url/api/api-keys" \
   -d "{\"name\":\"picha-tests\",\"permissions\":$permissions}" | jq -r .secret)
 
-printf 'PICHA_IMMICH_URL=%s\nPICHA_IMMICH_API_KEY=%s\n' "$url" "$key" >"$dev/.env.test"
+printf 'PICHA_IMMICH_URL=%s\nPICHA_IMMICH_API_KEY=%s\n' "$url" "$key" >"$dev/$env"
 echo "Test server ready at $url (web login: $email / $password)"

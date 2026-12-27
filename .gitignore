@@ -1,3 +1,5 @@
 /target
 dev/immich/data/
+dev/immich/data-second/
 dev/.env.test
+dev/.env.second

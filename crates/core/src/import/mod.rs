@@ -4,7 +4,7 @@ mod plan;
 
 use std::{
     collections::HashSet,
-    io,
+    fs, io,
     path::{self, Path, PathBuf},
 };
 
@@ -73,6 +73,8 @@ pub enum FileError {
 /// Why the whole import stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
+    #[error("could not open the folder {}", path.display())]
+    Source { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
@@ -93,8 +95,8 @@ pub struct Summary {
 ///
 /// # Errors
 ///
-/// Returns an error if one folder is inside the other, if the import folder can't be read, or if the database fails.
-/// Problems with single files are sent as events.
+/// Returns an error if `source` isn't there, if one folder is inside the other, if the import folder can't be read, or
+/// if the database fails. Problems with single files are sent as events.
 pub fn import(
     database: &Database,
     source: &Path,
@@ -107,6 +109,13 @@ pub fn import(
         path: source.to_owned(),
         source: error,
     })?;
+    // The scan would report this as one file that failed.
+    if let Err(error) = fs::metadata(&source) {
+        return Err(ImportError::Source {
+            path: source,
+            source: error,
+        });
+    }
     // Checked again by `plan`, but only after every file has been read.
     check_overlap(&source, import_folder)?;
     let mut progress = Progress {
