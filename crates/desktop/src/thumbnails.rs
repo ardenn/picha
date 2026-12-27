@@ -8,13 +8,10 @@ use std::{
 };
 
 use adw::gdk;
-use picha_core::{
-    database::Database,
-    scan::MediaFile,
-    thumbnail::{self, ThumbnailError},
-};
+use picha_core::{database::Database, scan::MediaFile, thumbnail};
 use relm4::adw;
 use tokio::sync::oneshot;
+use tracing::warn;
 
 use crate::sources::open_database;
 
@@ -122,7 +119,10 @@ fn work(shared: &Shared) {
     loop {
         let request = wait_for_request(shared);
         let texture = match (&database, &thumbs) {
-            (Some(database), Some(thumbs)) => load(database, &request, thumbs),
+            (Some(database), Some(thumbs)) => load(database, &request, thumbs)
+                // The path is part of the error.
+                .inspect_err(|error| warn!("no thumbnail: {error:#}"))
+                .ok(),
             _ => None,
         };
         match texture {
@@ -147,11 +147,10 @@ fn wait_for_request(shared: &Shared) -> Request {
     }
 }
 
-fn load(database: &Database, request: &Request, thumbs: &Path) -> Option<gdk::Texture> {
-    let path: Result<PathBuf, ThumbnailError> =
-        thumbnail::for_file(database, &request.folder, &request.file, thumbs);
+fn load(database: &Database, request: &Request, thumbs: &Path) -> anyhow::Result<gdk::Texture> {
+    let path = thumbnail::for_file(database, &request.folder, &request.file, thumbs)?;
     // Decodes the image here, rather than on the thread that draws the window.
-    gdk::Texture::from_filename(path.ok()?).ok()
+    Ok(gdk::Texture::from_filename(path)?)
 }
 
 #[cfg(test)]

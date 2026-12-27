@@ -14,6 +14,8 @@ mod thumbnails;
 mod toast;
 mod uploads_page;
 
+use std::io;
+
 use adw::{
     gio::{self, ApplicationFlags},
     prelude::*,
@@ -21,6 +23,7 @@ use adw::{
 use clap::Parser;
 use picha_core::ServerId;
 use relm4::{RelmApp, adw};
+use tracing::Level;
 
 use crate::app::App;
 
@@ -37,6 +40,11 @@ struct Args {
 
 fn main() {
     let args = Args::parse();
+    // Relm4 logs every message at the levels below this one.
+    tracing_subscriber::fmt()
+        .with_max_level(Level::WARN)
+        .with_writer(io::stderr)
+        .init();
     // An open window may be using another server, so giving a server always opens a new one.
     let flags = if args.server.is_some() {
         ApplicationFlags::NON_UNIQUE

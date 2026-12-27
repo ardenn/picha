@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, BufRead, Cursor, Seek},
     path::{self, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, metadata::Orientation};
@@ -124,7 +124,7 @@ fn exiftool(options: &[&str], file: &Path) -> Result<Vec<u8>, PreviewError> {
     let mut command = Command::new("exiftool");
     // Nothing after `--` is taken for an option.
     command.args(options).arg("--").arg(file);
-    run("exiftool", &mut command, file)
+    Ok(run("exiftool", &mut command, file)?.stdout)
 }
 
 /// Opens a frame from one second into a video, as the very first is often black or blurred.
@@ -154,7 +154,7 @@ fn video_frame(file: &Path, seconds: &str, side: u32) -> Result<Vec<u8>, Preview
         .arg(input)
         .args(["-frames:v", "1", "-vf", &scale])
         .args(["-f", "image2pipe", "-c:v", "png", "-"]);
-    run("ffmpeg", &mut command, file)
+    Ok(run("ffmpeg", &mut command, file)?.stdout)
 }
 
 fn open_with_glycin(file: &Path, side: u32) -> Result<Preview, PreviewError> {
@@ -165,34 +165,39 @@ fn open_with_glycin(file: &Path, side: u32) -> Result<Preview, PreviewError> {
     let url = Url::from_file_path(path::absolute(file).map_err(open_error)?)
         .map_err(|()| PreviewError::Missing(file.to_owned()))?;
     let folder = tempfile::tempdir().map_err(open_error)?;
-    let output = folder.path().join("preview.png");
+    let preview = folder.path().join("preview.png");
     let mut command = Command::new("glycin-thumbnailer");
     command
         .args(["--input", url.as_str(), "--size", &side.to_string()])
-        .args([OsStr::new("--output"), output.as_os_str()]);
-    run("glycin-thumbnailer", &mut command, file)?;
+        .args([OsStr::new("--output"), preview.as_os_str()]);
+    let output = run("glycin-thumbnailer", &mut command, file)?;
     // It reports success even if it couldn't read the file, such as when the codec isn't installed.
-    if !output.exists() {
-        return Err(PreviewError::Missing(file.to_owned()));
+    if !preview.exists() {
+        return Err(program_error("glycin-thumbnailer", file, &output));
     }
     // It is already turned the right way up.
-    open_photo(&output)
+    open_photo(&preview)
 }
 
 /// Runs a program that reads `file`, and returns what it prints.
-fn run(program: &'static str, command: &mut Command, file: &Path) -> Result<Vec<u8>, PreviewError> {
+fn run(program: &'static str, command: &mut Command, file: &Path) -> Result<Output, PreviewError> {
     let output = command
         .stdin(Stdio::null())
         .output()
         .map_err(|source| PreviewError::Run { program, source })?;
-    if !output.status.success() {
-        return Err(PreviewError::Program {
-            program,
-            path: file.to_owned(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(program_error(program, file, &output))
     }
-    Ok(output.stdout)
+}
+
+fn program_error(program: &'static str, file: &Path, output: &Output) -> PreviewError {
+    PreviewError::Program {
+        program,
+        path: file.to_owned(),
+        message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    }
 }
 
 #[cfg(test)]
