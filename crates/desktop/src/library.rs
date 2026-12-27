@@ -15,7 +15,7 @@ use relm4::{
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
 
-use crate::thumbnails::Thumbnails;
+use crate::{progress::Activity, thumbnails::Thumbnails};
 
 /// The width and height of the space for each photo, in pixels before any scaling of the screen.
 const TILE_SIZE: i32 = 140;
@@ -31,10 +31,15 @@ pub struct Library {
     /// Whether each file is in Immich. Changing one also changes its tile.
     badges: HashMap<PathBuf, BoolBinding>,
     thumbnails: Thumbnails,
+    /// Whether a sync could be started now.
+    can_sync: bool,
+    activity: Activity,
 }
 
 #[derive(Debug)]
 pub enum Input {
+    /// What the window is doing has changed.
+    Show { can_sync: bool, activity: Activity },
     /// Show what is in this folder now, and which of it this server has.
     Load {
         folder: PathBuf,
@@ -42,6 +47,14 @@ pub enum Input {
     },
     /// The server turns out to have this file.
     InImmich(PathBuf),
+}
+
+#[derive(Debug)]
+pub enum Output {
+    /// Upload what isn't in Immich yet.
+    Sync,
+    /// Stop the sync that is running.
+    Cancel,
 }
 
 #[derive(Debug)]
@@ -65,7 +78,7 @@ pub struct ListedFile {
 impl Component for Library {
     type Init = ();
     type Input = Input;
-    type Output = ();
+    type Output = Output;
     type CommandOutput = CommandOutput;
 
     view! {
@@ -76,8 +89,42 @@ impl Component for Library {
                 set_title_widget = &adw::WindowTitle {
                     set_title: "Library",
                     #[watch]
-                    set_subtitle: &model.count(),
+                    set_subtitle: &model.subtitle(),
                 },
+
+                pack_end = &gtk::Button {
+                    set_label: "Sync",
+                    set_tooltip_text: Some("Upload what Immich doesn't have yet"),
+                    add_css_class: "suggested-action",
+                    #[watch]
+                    set_visible: !model.activity.is_here(),
+                    #[watch]
+                    set_sensitive: model.can_sync,
+                    connect_clicked[sender] => move |_| {
+                        // Only fails if the window has been closed.
+                        let _ = sender.output(Output::Sync);
+                    },
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Cancel",
+                    #[watch]
+                    set_visible: model.activity.is_here(),
+                    #[watch]
+                    set_sensitive: model.activity.can_cancel(),
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::Cancel);
+                    },
+                },
+            },
+
+            add_top_bar = &gtk::ProgressBar {
+                // Makes it thin, without rounded ends.
+                add_css_class: "osd",
+                #[watch]
+                set_visible: model.activity.is_here(),
+                #[watch]
+                set_fraction: model.activity.fraction(),
             },
 
             gtk::Box {
@@ -113,7 +160,7 @@ impl Component for Library {
     fn init(
         (): Self::Init,
         root: Self::Root,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = Library {
             folder: None,
@@ -122,6 +169,8 @@ impl Component for Library {
             grid: TypedGridView::new(),
             badges: HashMap::new(),
             thumbnails: Thumbnails::new(),
+            can_sync: false,
+            activity: Activity::Idle,
         };
         let grid = &model.grid.view;
         let widgets = view_output!();
@@ -139,6 +188,10 @@ impl Component for Library {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
+            Input::Show { can_sync, activity } => {
+                self.can_sync = can_sync;
+                self.activity = activity;
+            }
             Input::Load { folder, server } => {
                 self.folder = Some(folder.clone());
                 self.server.clone_from(&server);
@@ -211,7 +264,11 @@ impl Library {
         self.files.as_ref().is_some_and(Vec::is_empty)
     }
 
-    fn count(&self) -> String {
+    /// What the sync is doing, or else how many files there are.
+    fn subtitle(&self) -> String {
+        if let Some(status) = self.activity.status() {
+            return status.to_owned();
+        }
         match self.files.as_deref() {
             None | Some([]) => String::new(),
             Some([_]) => "1 item".to_owned(),

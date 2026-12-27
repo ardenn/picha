@@ -3,16 +3,15 @@
 mod add_source;
 mod app;
 mod folder_chooser;
+mod job_row;
 mod library;
 mod preferences;
 mod progress;
-mod progress_card;
 mod server_form;
 mod source_page;
 mod sources;
 mod thumbnails;
 mod toast;
-mod uploads_page;
 
 use std::io;
 

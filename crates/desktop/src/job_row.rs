@@ -1,0 +1,584 @@
+//! A job in the sidebar, such as an import, and the dialog with its details.
+
+use std::path::Path;
+
+use adw::prelude::*;
+use jiff::ZonedDateTime;
+use picha_core::{
+    import::{self, ImportError, ImportEvent},
+    media::MediaKind,
+    sync::{self, SyncError, SyncEvent},
+};
+use relm4::{
+    Component, ComponentParts, ComponentSender, FactorySender, RelmWidgetExt, Sender, adw, gtk,
+    prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
+};
+
+use crate::progress::{Failure, Progress};
+
+/// Every row is a set of widgets that stays in memory, and a card that is pulled out can fail thousands of files.
+const MAX_FAILURE_ROWS: usize = 100;
+
+/// What a job is about, which decides its words.
+#[derive(Debug, Clone)]
+pub enum Kind {
+    /// From the source with this name.
+    Import(String),
+    /// To the server with this name.
+    Sync(String),
+}
+
+impl Kind {
+    fn title(&self, is_active: bool) -> String {
+        match (self, is_active) {
+            (Self::Import(source), true) => format!("Importing from {source}"),
+            (Self::Import(source), false) => format!("Import from {source}"),
+            (Self::Sync(server), true) => format!("Uploading to {server}"),
+            (Self::Sync(server), false) => format!("Upload to {server}"),
+        }
+    }
+
+    /// What happens to the files that work.
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Import(_) => "imported",
+            Self::Sync(_) => "uploaded",
+        }
+    }
+}
+
+pub struct JobRow {
+    kind: Kind,
+    progress: Progress,
+    state: State,
+    /// Whether the job could be started again now.
+    can_retry: bool,
+    /// The rows for the first failures in `progress`.
+    failures: FactoryVecDeque<FailureRow>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    Running,
+    /// It was told to stop. An import still finishes the files in progress.
+    Stopping,
+    Ended {
+        outcome: Outcome,
+        /// The time of day.
+        at: String,
+    },
+}
+
+/// How a job ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    /// The whole job stopped, for this reason.
+    Failed(String),
+}
+
+impl Outcome {
+    fn completed_or_cancelled(is_cancelled: bool) -> Self {
+        if is_cancelled {
+            Self::Cancelled
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn failed(error: impl Into<anyhow::Error>) -> Self {
+        Self::Failed(format!("{:#}", error.into()))
+    }
+}
+
+impl From<Result<import::Summary, ImportError>> for Outcome {
+    fn from(result: Result<import::Summary, ImportError>) -> Self {
+        result.map_or_else(Self::failed, |summary| {
+            Self::completed_or_cancelled(summary.is_cancelled)
+        })
+    }
+}
+
+impl From<Result<sync::Summary, SyncError>> for Outcome {
+    fn from(result: Result<sync::Summary, SyncError>) -> Self {
+        result.map_or_else(Self::failed, |summary| {
+            Self::completed_or_cancelled(summary.is_cancelled)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum Input {
+    Import(ImportEvent),
+    Sync(SyncEvent),
+    /// The job has been told to stop.
+    Stopping,
+    Ended(Outcome),
+    CanRetry(bool),
+    /// Show the details.
+    Open,
+}
+
+#[derive(Debug)]
+pub enum Output {
+    /// Stop the job.
+    Cancel,
+    /// Start the job again.
+    Retry,
+    /// The row isn't needed any more.
+    Dismiss,
+    /// The status or the percentage has changed.
+    Progress { status: String, percent: u8 },
+}
+
+#[relm4::component(pub)]
+impl Component for JobRow {
+    type Init = Kind;
+    type Input = Input;
+    type Output = Output;
+    type CommandOutput = ();
+
+    view! {
+        #[root]
+        gtk::Button {
+            // Draws a rounded box with a background, which reacts to the pointer. It adds no space inside.
+            add_css_class: "card",
+            add_css_class: "activatable",
+            // In `style.css`.
+            add_css_class: "job",
+            set_tooltip_text: Some("Show Details"),
+            connect_clicked => Input::Open,
+
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 8,
+
+                gtk::Box {
+                    set_spacing: 10,
+
+                    gtk::Image {
+                        set_icon_name: Some("dialog-warning-symbolic"),
+                        add_css_class: "error",
+                        #[watch]
+                        set_visible: !model.is_active(),
+                    },
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+
+                        gtk::Label {
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                            #[watch]
+                            set_label: &model.title(),
+                        },
+
+                        gtk::Box {
+                            set_spacing: 4,
+
+                            gtk::Label {
+                                set_ellipsize: gtk::pango::EllipsizeMode::End,
+                                add_css_class: "caption",
+                                add_css_class: "dim-label",
+                                // Keeps the digits the same width, so that the text doesn't jump about.
+                                add_css_class: "numeric",
+                                #[watch]
+                                set_label: &model.short_status(),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "caption-heading",
+                                add_css_class: "error",
+                                #[watch]
+                                set_visible: !model.progress.failures.is_empty(),
+                                #[watch]
+                                set_label: &format!("· {} failed", model.progress.failures.len()),
+                            },
+                        },
+                    },
+
+                    gtk::Image {
+                        set_icon_name: Some("go-next-symbolic"),
+                    },
+                },
+
+                gtk::ProgressBar {
+                    #[watch]
+                    set_visible: model.is_active(),
+                    #[watch]
+                    set_fraction: model.progress.fraction(),
+                },
+            },
+        },
+
+        // Shown inside the window, over the rest of it.
+        #[name = "dialog"]
+        adw::Dialog {
+            // Lets it grow when a failure is added while it is open.
+            set_follows_content_size: true,
+            #[watch]
+            set_title: &model.title(),
+
+            // Keeps bars fixed at the top or bottom, with the content between them.
+            #[wrap(Some)]
+            set_child = &adw::ToolbarView {
+                // Has the title of the dialog, and a button that closes it.
+                add_top_bar = &adw::HeaderBar {},
+
+                // Adds scroll bars when its content is too big.
+                gtk::ScrolledWindow {
+                    set_hscrollbar_policy: gtk::PolicyType::Never,
+                    // Makes the dialog as high as its content, if there is room.
+                    set_propagate_natural_height: true,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 24,
+                        set_width_request: 500,
+                        set_margin_start: 20,
+                        set_margin_end: 20,
+                        set_margin_bottom: 20,
+
+                        gtk::Box {
+                            add_css_class: "card",
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 10,
+                                set_margin_all: 18,
+
+                                gtk::Box {
+                                    set_spacing: 12,
+
+                                    gtk::Label {
+                                        set_hexpand: true,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        add_css_class: "title-2",
+                                        add_css_class: "numeric",
+                                        #[watch]
+                                        set_label: &model.headline(),
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dim-label",
+                                        #[watch]
+                                        set_label: &model.ending(),
+                                    },
+                                },
+
+                                gtk::ProgressBar {
+                                    #[watch]
+                                    set_fraction: model.progress.fraction(),
+                                },
+
+                                gtk::Label {
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                                    set_selectable: true,
+                                    add_css_class: "error",
+                                    #[watch]
+                                    set_visible: model.error().is_some(),
+                                    #[watch]
+                                    set_label: model.error().unwrap_or_default(),
+                                },
+
+                                gtk::Label {
+                                    set_xalign: 0.0,
+                                    add_css_class: "caption",
+                                    add_css_class: "dim-label",
+                                    #[watch]
+                                    set_visible: model.progress.skipped() > 0,
+                                    #[watch]
+                                    set_label: &format!("{} skipped", model.progress.skipped()),
+                                },
+                            },
+                        },
+
+                        // A titled list of rows, drawn as one rounded box.
+                        adw::PreferencesGroup {
+                            set_title: "In Progress",
+                            #[watch]
+                            set_visible: model.is_active() && !model.progress.file.is_empty(),
+
+                            // A list row with a title and subtitle, and room for widgets at either end.
+                            adw::ActionRow {
+                                // Otherwise an `&` in a name would be read as markup.
+                                set_use_markup: false,
+                                #[watch]
+                                set_title: &model.progress.file,
+                                #[watch]
+                                set_subtitle: &model.progress.status,
+
+                                add_prefix = &gtk::Image {
+                                    #[watch]
+                                    set_icon_name: Some(file_icon(&model.progress.file)),
+                                },
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
+                            #[watch]
+                            set_visible: !model.progress.failures.is_empty(),
+
+                            #[local_ref]
+                            failures -> adw::PreferencesGroup {
+                                set_title: "Needs Attention",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "caption",
+                                add_css_class: "dim-label",
+                                #[watch]
+                                set_visible: model.hidden_failures() > 0,
+                                #[watch]
+                                set_label: &format!("And {} more", model.hidden_failures()),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_spacing: 8,
+                            set_halign: gtk::Align::End,
+
+                            gtk::Button {
+                                #[watch]
+                                set_visible: model.is_active(),
+                                #[watch]
+                                set_sensitive: model.state == State::Running,
+                                #[watch]
+                                set_label: if model.state == State::Stopping { "Stopping…" } else { "Cancel" },
+                                connect_clicked[sender] => move |_| {
+                                    // Only fails if the window has been closed.
+                                    let _ = sender.output(Output::Cancel);
+                                },
+                            },
+
+                            gtk::Button {
+                                set_label: "Dismiss",
+                                #[watch]
+                                set_visible: !model.is_active(),
+                                connect_clicked[sender] => move |_| {
+                                    let _ = sender.output(Output::Dismiss);
+                                },
+                            },
+
+                            gtk::Button {
+                                set_label: "Retry",
+                                #[watch]
+                                set_visible: !model.is_active(),
+                                #[watch]
+                                set_sensitive: model.can_retry,
+                                connect_clicked[sender] => move |_| {
+                                    let _ = sender.output(Output::Retry);
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    }
+
+    fn init(
+        kind: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let model = JobRow {
+            kind,
+            progress: Progress::new(),
+            state: State::Running,
+            can_retry: false,
+            failures: FactoryVecDeque::builder()
+                .launch(adw::PreferencesGroup::default())
+                .detach(),
+        };
+        let failures = model.failures.widget();
+        let widgets = view_output!();
+        ComponentParts { model, widgets }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        input: Input,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        match input {
+            Input::Import(event) => self.advance(&sender, |progress| progress.apply_import(event)),
+            Input::Sync(event) => self.advance(&sender, |progress| progress.apply_sync(event)),
+            Input::Stopping => {
+                // The job may have ended just before the click arrived.
+                if self.state == State::Running {
+                    self.state = State::Stopping;
+                }
+            }
+            Input::Ended(outcome) => {
+                self.state = State::Ended {
+                    outcome,
+                    at: ZonedDateTime::now().strftime("%H:%M").to_string(),
+                }
+            }
+            Input::CanRetry(can_retry) => self.can_retry = can_retry,
+            Input::Open => widgets.dialog.present(Some(root)),
+        }
+        self.update_view(widgets, sender);
+    }
+
+    /// Runs when the row is removed, which also has to take its dialog away.
+    fn shutdown(&mut self, widgets: &mut Self::Widgets, _output: Sender<Output>) {
+        widgets.dialog.force_close();
+    }
+}
+
+impl JobRow {
+    /// Applies an event to the progress, then shows and reports what it changed.
+    fn advance(&mut self, sender: &ComponentSender<Self>, apply: impl FnOnce(&mut Progress)) {
+        let percent = self.progress.percent();
+        let status = self.progress.status.clone();
+        apply(&mut self.progress);
+        if percent != self.progress.percent() || status != self.progress.status {
+            // Only fails if the window has been closed.
+            let _ = sender.output(Output::Progress {
+                status: self.progress.status.clone(),
+                percent: self.progress.percent(),
+            });
+        }
+        self.add_failure_rows();
+    }
+
+    /// Whether the job is still running.
+    fn is_active(&self) -> bool {
+        matches!(self.state, State::Running | State::Stopping)
+    }
+
+    fn title(&self) -> String {
+        self.kind.title(self.is_active())
+    }
+
+    fn short_status(&self) -> String {
+        match &self.state {
+            State::Running | State::Stopping if !self.progress.has_results() => {
+                self.progress.status.clone()
+            }
+            State::Ended {
+                outcome: Outcome::Failed(_),
+                ..
+            } => "Stopped".to_owned(),
+            _ => self.progress.done_of_total(),
+        }
+    }
+
+    fn headline(&self) -> String {
+        if !self.is_active() {
+            self.progress.outcome(self.kind.verb())
+        } else if self.progress.has_results() {
+            format!("{} done", self.progress.done_of_total())
+        } else {
+            self.progress.status.clone()
+        }
+    }
+
+    /// How it ended and when, or nothing while it is running.
+    fn ending(&self) -> String {
+        let State::Ended { outcome, at } = &self.state else {
+            return String::new();
+        };
+        match outcome {
+            Outcome::Completed => format!("Finished at {at}"),
+            Outcome::Cancelled => format!("Cancelled at {at}"),
+            Outcome::Failed(_) => format!("Stopped at {at}"),
+        }
+    }
+
+    /// Why the whole job stopped, if it did.
+    fn error(&self) -> Option<&str> {
+        match &self.state {
+            State::Ended {
+                outcome: Outcome::Failed(reason),
+                ..
+            } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Adds rows for the failures that don't have one yet, while there is room.
+    fn add_failure_rows(&mut self) {
+        let shown = self.failures.len();
+        let new = self.progress.failures.iter().take(MAX_FAILURE_ROWS);
+        for failure in new.skip(shown) {
+            self.failures.guard().push_back(failure.clone());
+        }
+    }
+
+    fn hidden_failures(&self) -> usize {
+        self.progress
+            .failures
+            .len()
+            .saturating_sub(MAX_FAILURE_ROWS)
+    }
+}
+
+fn file_icon(name: &str) -> &'static str {
+    match MediaKind::from_path(Path::new(name)) {
+        Some(MediaKind::Video) => "video-x-generic-symbolic",
+        _ => "image-x-generic-symbolic",
+    }
+}
+
+/// A file that failed, and why.
+struct FailureRow {
+    failure: Failure,
+}
+
+#[relm4::factory]
+impl FactoryComponent for FailureRow {
+    type Init = Failure;
+    type Input = ();
+    type Output = ();
+    type CommandOutput = ();
+    type ParentWidget = adw::PreferencesGroup;
+
+    view! {
+        // A list row with a title and subtitle, and room for widgets at either end.
+        adw::ActionRow {
+            // Otherwise an `&` in a name would be read as markup.
+            set_use_markup: false,
+            set_title: &self.failure.name,
+            set_subtitle: &self.failure.reason,
+            set_subtitle_selectable: true,
+
+            add_prefix = &gtk::Image {
+                set_icon_name: Some("dialog-warning-symbolic"),
+                add_css_class: "error",
+            },
+        }
+    }
+
+    fn init_model(failure: Failure, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { failure }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_import_is_not_shown_as_completed() {
+        let summary = import::Summary::default();
+        assert_eq!(Outcome::from(Ok(summary)), Outcome::Completed);
+        let summary = import::Summary {
+            is_cancelled: true,
+            ..summary
+        };
+        assert_eq!(Outcome::from(Ok(summary)), Outcome::Cancelled);
+    }
+}

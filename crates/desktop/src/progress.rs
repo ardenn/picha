@@ -8,6 +8,9 @@ use picha_core::{
     sync::{self, SyncEvent},
 };
 
+/// The status of a job that has only just started.
+pub const FIRST_STATUS: &str = "Looking for files…";
+
 /// How far a job has got, built up from its events.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -18,10 +21,59 @@ pub struct Progress {
     /// Imported or uploaded.
     succeeded: usize,
     skipped: usize,
+    /// Files of the total that failed. `failures` also has those from the scan.
+    failed: usize,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
     pub failures: Vec<Failure>,
+}
+
+/// What a page shows about the job that is running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    /// The job belongs to another page.
+    Elsewhere,
+    Here {
+        status: String,
+        percent: u8,
+        /// Whether it has been told to stop.
+        is_stopping: bool,
+    },
+}
+
+impl Activity {
+    pub fn is_here(&self) -> bool {
+        matches!(self, Self::Here { .. })
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::Here {
+                is_stopping: false,
+                ..
+            }
+        )
+    }
+
+    /// What the job is doing, if it belongs to the page.
+    pub fn status(&self) -> Option<&str> {
+        match self {
+            Self::Here { status, .. } => Some(status),
+            Self::Idle | Self::Elsewhere => None,
+        }
+    }
+
+    /// From 0 to 1.
+    pub fn fraction(&self) -> f64 {
+        match self {
+            Self::Here { percent, .. } => f64::from(*percent) / 100.0,
+            Self::Idle | Self::Elsewhere => 0.0,
+        }
+    }
 }
 
 /// A file that failed.
@@ -42,6 +94,13 @@ impl Failure {
 }
 
 impl Progress {
+    pub fn new() -> Self {
+        Self {
+            status: FIRST_STATUS.to_owned(),
+            ..Self::default()
+        }
+    }
+
     pub fn apply_sync(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::Found { files } => self.found(files),
@@ -121,19 +180,32 @@ impl Progress {
     fn failed(&mut self, failure: Failure) {
         // Before any file is found, failures come from the scan and aren't part of the total.
         if self.files > 0 {
+            self.failed += 1;
             self.processed += 1;
         }
         self.failures.push(failure);
     }
 
-    /// How many files have been dealt with, by outcome. `verb` is what happens to those that work, such as "imported".
-    pub fn counts(&self, verb: &str) -> String {
-        format!(
-            "{} {verb} · {} skipped · {} failed",
-            self.succeeded,
-            self.skipped,
-            self.failures.len()
-        )
+    /// Whether it has got past looking at files, to importing or uploading them.
+    pub fn has_results(&self) -> bool {
+        self.processed > 0
+    }
+
+    /// How many files of the total are fine, whether or not anything had to be done.
+    pub fn done_of_total(&self) -> String {
+        format!("{} of {}", self.processed - self.failed, self.files)
+    }
+
+    /// What came of it. `verb` is what happens to the files that work, such as "imported".
+    pub fn outcome(&self, verb: &str) -> String {
+        match self.failures.len() {
+            0 => format!("{} {verb}", self.succeeded),
+            failed => format!("{} {verb}, {failed} failed", self.succeeded),
+        }
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
     }
 
     /// The fraction as a whole percentage, rounded down.
@@ -231,10 +303,9 @@ mod tests {
         progress.apply_sync(SyncEvent::Hashing { path: path() });
         progress.apply_sync(skipped(sync::SkipReason::AlreadyInImmich));
         assert_fraction(&progress, 1.0);
-        assert_eq!(
-            progress.counts("uploaded"),
-            "0 uploaded · 2 skipped · 0 failed"
-        );
+        assert_eq!(progress.outcome("uploaded"), "0 uploaded");
+        assert_eq!(progress.done_of_total(), "1 of 1");
+        assert_eq!(progress.skipped(), 2);
     }
 
     #[test]
@@ -250,6 +321,8 @@ mod tests {
             reason: "could not read DCIM/a.jpg: bad sector".into(),
         };
         assert_eq!(progress.failures, [failure]);
+        assert_eq!(progress.done_of_total(), "0 of 1");
+        assert_eq!(progress.outcome("uploaded"), "0 uploaded, 1 failed");
     }
 
     #[test]
@@ -257,6 +330,7 @@ mod tests {
         let progress = after([failed(), SyncEvent::Found { files: 1 }]);
         assert_fraction(&progress, 0.0);
         assert_eq!(progress.failures.len(), 1);
+        assert_eq!(progress.done_of_total(), "0 of 1");
     }
 
     #[test]
@@ -290,9 +364,7 @@ mod tests {
         progress.apply_import(imported("a.xmp"));
         assert!((progress.fraction() - 1.0).abs() < f64::EPSILON);
         assert_eq!(progress.percent(), 100);
-        assert_eq!(
-            progress.counts("imported"),
-            "2 imported · 1 skipped · 0 failed"
-        );
+        assert_eq!(progress.outcome("imported"), "2 imported");
+        assert_eq!(progress.done_of_total(), "3 of 3");
     }
 }

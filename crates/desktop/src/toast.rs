@@ -12,6 +12,8 @@ pub struct Message {
     text: String,
     /// Whether it stays until it is closed, instead of going away by itself.
     is_persistent: bool,
+    /// Whether it has a button that opens the library.
+    offers_review: bool,
 }
 
 /// Shows a message that goes away by itself.
@@ -19,6 +21,16 @@ pub fn show(text: impl Into<String>) {
     send(Message {
         text: text.into(),
         is_persistent: false,
+        offers_review: false,
+    });
+}
+
+/// Shows a message about new files in the library, with a button that goes there.
+pub fn show_with_review(text: impl Into<String>) {
+    send(Message {
+        text: text.into(),
+        is_persistent: false,
+        offers_review: true,
     });
 }
 
@@ -37,6 +49,7 @@ impl Message {
         Self {
             text: format!("{:#}", error.into()),
             is_persistent: true,
+            offers_review: false,
         }
     }
 
@@ -51,6 +64,10 @@ impl Message {
         if self.is_persistent {
             // 0 means that it never times out.
             toast.set_timeout(0);
+        }
+        if self.offers_review {
+            toast.set_button_label(Some("Review"));
+            toast.connect_button_clicked(|_| WINDOW.sender().emit(Input::ShowLibrary));
         }
         toast
     }

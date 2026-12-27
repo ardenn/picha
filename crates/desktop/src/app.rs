@@ -22,18 +22,18 @@ use tokio::sync::mpsc;
 use crate::{
     add_source::{self, AddSource},
     folder_chooser::choose_folder,
+    job_row::{self, JobRow, Outcome},
     library::{self, Library},
     preferences::{self, Preferences, Settings},
+    progress::{Activity, FIRST_STATUS},
     server_form::{self, ServerForm},
     source_page::{self, SourcePage},
     sources::{self, SourceRow},
     toast,
-    uploads_page::{self, UploadsPage},
 };
 
-/// The positions of the rows in `App::pages_list`.
+/// The position of the library's row in `App::pages_list`.
 const LIBRARY_ROW: i32 = 0;
-const UPLOADS_ROW: i32 = 1;
 
 pub struct App {
     /// On the welcome screen, which is shown instead of the rest while there is no server set up.
@@ -52,8 +52,7 @@ pub struct App {
     /// The grid of photos.
     library: Controller<Library>,
     source_page: Controller<SourcePage>,
-    uploads_page: Controller<UploadsPage>,
-    /// The rows for the library and the uploads, in that order.
+    /// The row for the library. A list of its own, as the sources can be replaced.
     pages_list: gtk::ListBox,
     /// The page that is open.
     page: Page,
@@ -67,11 +66,18 @@ pub struct App {
     preferences_action: gio::SimpleAction,
     /// The folder to sync. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
+    /// The jobs with a row in the sidebar, oldest first. Only the last can be running.
+    jobs: Vec<JobEntry>,
+    /// Holds the rows of `jobs`, newest first.
+    jobs_box: gtk::Box,
+    /// The ID for the next job.
+    next_job: usize,
     /// What is running in the background, if anything. There is only ever one job at a time.
     job: Option<Job>,
     /// Tells the job that is running to stop. Each job gets a new one.
     cancel: CancellationToken,
-    /// How far the job that is running has got.
+    /// What the job that is running last said about itself.
+    status: String,
     percent: u8,
     /// Where messages are shown that aren't about a job or the server.
     toasts: adw::ToastOverlay,
@@ -83,7 +89,6 @@ pub struct App {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
     Library,
-    Uploads,
     /// The source with this folder.
     Source(PathBuf),
 }
@@ -92,10 +97,10 @@ enum Page {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PageState {
     can_sync: bool,
-    /// The name of the server, once it can be used.
-    server: Option<String>,
+    library_activity: Activity,
     /// The source whose page is open.
     source: Option<SourceRow>,
+    source_activity: Activity,
     import_folder: Option<PathBuf>,
 }
 
@@ -103,7 +108,18 @@ struct PageState {
 pub enum Job {
     /// Importing from the source with this folder.
     Import(PathBuf),
-    Sync,
+    /// Uploading to this server.
+    Sync(ServerId),
+}
+
+/// A job with a row in the sidebar.
+struct JobEntry {
+    /// Tells jobs apart, as the same one can be started again.
+    id: usize,
+    job: Job,
+    row: Controller<JobRow>,
+    /// What the row was last told.
+    can_retry: bool,
 }
 
 /// How far the window has got with finding its server.
@@ -178,15 +194,14 @@ pub enum Input {
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
     ShowLibrary,
-    ShowUploads,
     /// Shows the source at this position in the list.
     ShowSource(i32),
     ChooseSource,
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source),
-    /// How far the job has got.
-    Percent(u8),
+    /// Sent by the row of the job with this ID.
+    JobRow(usize, job_row::Output),
     /// Show a message. Sent by `toast::show` and `toast::show_error`.
     Toast(toast::Message),
     Cancel,
@@ -346,24 +361,14 @@ impl Component for App {
                                             },
                                         },
 
-                                        gtk::Label {
-                                            set_label: "Prepare & Upload",
-                                            set_xalign: 0.0,
-                                            set_margin_top: 18,
-                                            set_margin_start: 18,
-                                            add_css_class: "caption-heading",
-                                            add_css_class: "dim-label",
-                                        },
-
                                         #[local_ref]
                                         pages_list -> gtk::ListBox {
+                                            set_margin_top: 12,
                                             add_css_class: "navigation-sidebar",
                                             connect_row_selected[sender] => move |_, row| {
-                                                match row.map(ListBoxRowExt::index) {
-                                                    Some(LIBRARY_ROW) => sender.input(Input::ShowLibrary),
-                                                    Some(UPLOADS_ROW) => sender.input(Input::ShowUploads),
-                                                    // `None` when the selection moves to the other list.
-                                                    _ => {}
+                                                // `None` when the selection moves to the other list.
+                                                if row.is_some() {
+                                                    sender.input(Input::ShowLibrary);
                                                 }
                                             },
 
@@ -376,27 +381,6 @@ impl Component for App {
                                                     set_label: "Library",
                                                 },
                                             },
-
-                                            gtk::Box {
-                                                set_spacing: 12,
-                                                gtk::Image {
-                                                    set_icon_name: Some("document-send-symbolic"),
-                                                },
-                                                gtk::Label {
-                                                    set_label: "Uploads",
-                                                    set_xalign: 0.0,
-                                                    set_hexpand: true,
-                                                },
-                                                gtk::Label {
-                                                    add_css_class: "caption",
-                                                    add_css_class: "dim-label",
-                                                    add_css_class: "numeric",
-                                                    #[watch]
-                                                    set_label: &format!("{}%", model.percent),
-                                                    #[watch]
-                                                    set_visible: model.job == Some(Job::Sync),
-                                                },
-                                            },
                                         },
                                     },
                                 },
@@ -405,6 +389,14 @@ impl Component for App {
                                     set_orientation: gtk::Orientation::Vertical,
                                     set_spacing: 12,
                                     set_margin_all: 12,
+
+                                    #[local_ref]
+                                    jobs_box -> gtk::Box {
+                                        set_orientation: gtk::Orientation::Vertical,
+                                        set_spacing: 6,
+                                        #[watch]
+                                        set_visible: !model.jobs.is_empty(),
+                                    },
 
                                     // A titled list of rows, drawn as one rounded box.
                                     adw::PreferencesGroup {
@@ -458,11 +450,9 @@ impl Component for App {
                             set_child = &gtk::Stack {
                                 add_named: (model.library.widget(), Some("library")),
                                 add_named: (model.source_page.widget(), Some("source")),
-                                add_named: (model.uploads_page.widget(), Some("uploads")),
                                 #[watch]
                                 set_visible_child_name: match model.page {
                                     Page::Library => "library",
-                                    Page::Uploads => "uploads",
                                     Page::Source(_) => "source",
                                 },
                             },
@@ -501,21 +491,17 @@ impl Component for App {
             sources: FactoryVecDeque::builder()
                 .launch(gtk::ListBox::default())
                 .detach(),
-            library: Library::builder().launch(()).detach(),
+            library: Library::builder()
+                .launch(())
+                .forward(sender.input_sender(), |output| match output {
+                    library::Output::Sync => Input::Sync,
+                    library::Output::Cancel => Input::Cancel,
+                }),
             source_page: SourcePage::builder().launch(()).forward(
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source) => Input::Import(source),
                     source_page::Output::Cancel => Input::Cancel,
-                    source_page::Output::Percent(percent) => Input::Percent(percent),
-                },
-            ),
-            uploads_page: UploadsPage::builder().launch(()).forward(
-                sender.input_sender(),
-                |output| match output {
-                    uploads_page::Output::Sync => Input::Sync,
-                    uploads_page::Output::Cancel => Input::Cancel,
-                    uploads_page::Output::Percent(percent) => Input::Percent(percent),
                 },
             ),
             pages_list: gtk::ListBox::default(),
@@ -525,8 +511,12 @@ impl Component for App {
             preferences: None,
             preferences_action: add_preferences_action(&root, &sender),
             import_folder,
+            jobs: Vec::new(),
+            jobs_box: gtk::Box::default(),
+            next_job: 0,
             job: None,
             cancel: CancellationToken::new(),
+            status: String::new(),
             percent: 0,
             toasts: adw::ToastOverlay::new(),
             sources_error: None,
@@ -540,6 +530,7 @@ impl Component for App {
         let sources_list = model.sources.widget();
         let toasts = &model.toasts;
         let pages_list = &model.pages_list;
+        let jobs_box = &model.jobs_box;
         let widgets = view_output!();
         model.select_page();
         ComponentParts { model, widgets }
@@ -554,8 +545,6 @@ impl Component for App {
             Input::SwitchServer(id) => {
                 if self.server_id.as_ref() != Some(&id) {
                     self.server_id = Some(id);
-                    // What it says is about the other server.
-                    self.uploads_page.emit(uploads_page::Input::Clear);
                     self.look_up_server(&sender);
                 }
             }
@@ -565,7 +554,6 @@ impl Component for App {
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
             Input::ShowLibrary => self.show_page(Page::Library),
-            Input::ShowUploads => self.show_page(Page::Uploads),
             Input::ShowSource(index) => {
                 let row = usize::try_from(index)
                     .ok()
@@ -588,14 +576,19 @@ impl Component for App {
                 sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
             Input::Toast(message) => self.toasts.add_toast(message.into_toast()),
-            Input::Cancel => self.cancel.cancel(),
-            Input::Percent(percent) => {
+            Input::Cancel | Input::JobRow(_, job_row::Output::Cancel) => {
+                self.cancel.cancel();
+                self.tell_running_job(job_row::Input::Stopping);
+            }
+            Input::JobRow(id, job_row::Output::Progress { status, percent }) => {
                 // The last one can arrive after the job has ended.
-                if self.job.is_some() {
+                if self.job.is_some() && self.jobs.last().is_some_and(|entry| entry.id == id) {
+                    self.status = status;
                     self.percent = percent;
-                    self.sources.broadcast(sources::Input::Percent(percent));
                 }
             }
+            Input::JobRow(id, job_row::Output::Dismiss) => self.remove_jobs(|entry| entry.id == id),
+            Input::JobRow(id, job_row::Output::Retry) => self.retry(id, &sender),
             Input::OpenPreferences => self.open_preferences(&sender, root),
             Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
                 self.import_folder = Some(folder);
@@ -637,18 +630,32 @@ impl Component for App {
             }
             CommandOutput::Sources(Err(error)) => self.show_sources_error(error),
             CommandOutput::NothingToSync => {
-                self.set_job(None);
-                self.uploads_page.emit(uploads_page::Input::Clear);
+                self.end_job(Outcome::Completed, false);
                 toast::show("Nothing has been imported yet");
             }
             CommandOutput::ImportEvent(event) => {
-                self.source_page
-                    .emit(source_page::Input::ImportEvent(event));
+                self.tell_running_job(job_row::Input::Import(event));
             }
             CommandOutput::ImportEnded(result) => {
-                self.set_job(None);
                 self.load_library();
-                self.source_page.emit(source_page::Input::Ended(result));
+                let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
+                let imported = result.as_ref().map_or(0, |summary| summary.imported);
+                let outcome = Outcome::from(result);
+                if !has_failures {
+                    let text = match (&outcome, imported) {
+                        (Outcome::Cancelled, _) => {
+                            format!("Import cancelled · {imported} imported")
+                        }
+                        (_, 0) => "Nothing new to import".to_owned(),
+                        _ => format!("{imported} imported"),
+                    };
+                    if imported > 0 && self.page != Page::Library {
+                        toast::show_with_review(text);
+                    } else {
+                        toast::show(text);
+                    }
+                }
+                self.end_job(outcome, has_failures);
             }
             CommandOutput::SyncEvent(event) => {
                 if let SyncEvent::Uploaded { path }
@@ -659,14 +666,24 @@ impl Component for App {
                 {
                     self.library.emit(library::Input::InImmich(path.clone()));
                 }
-                self.uploads_page
-                    .emit(uploads_page::Input::SyncEvent(event));
+                self.tell_running_job(job_row::Input::Sync(event));
             }
             CommandOutput::SyncEnded(result) => {
-                self.set_job(None);
                 // Files can also have been deleted from Immich.
                 self.load_library();
-                self.uploads_page.emit(uploads_page::Input::Ended(result));
+                let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
+                let uploaded = result.as_ref().map_or(0, |summary| summary.uploaded);
+                let outcome = Outcome::from(result);
+                if !has_failures {
+                    toast::show(match (&outcome, uploaded) {
+                        (Outcome::Cancelled, _) => {
+                            format!("Upload cancelled · {uploaded} uploaded")
+                        }
+                        (_, 0) => "Nothing new to upload".to_owned(),
+                        _ => format!("{uploaded} uploaded"),
+                    });
+                }
+                self.end_job(outcome, has_failures);
             }
         }
         self.update_pages();
@@ -749,7 +766,6 @@ impl App {
         let sources = self.sources.widget();
         let (list, other_list, index) = match &self.page {
             Page::Library => (pages, sources, Some(LIBRARY_ROW)),
-            Page::Uploads => (pages, sources, Some(UPLOADS_ROW)),
             Page::Source(folder) => (sources, pages, self.source_index(folder)),
         };
         other_list.unselect_all();
@@ -769,7 +785,6 @@ impl App {
     fn page_title(&self) -> String {
         match &self.page {
             Page::Library => "Library".to_owned(),
-            Page::Uploads => "Uploads".to_owned(),
             Page::Source(_) => self
                 .open_source()
                 .map(|row| row.source.name.clone())
@@ -787,40 +802,34 @@ impl App {
 
     /// Tells the pages what has changed, if anything.
     fn update_pages(&mut self) {
+        self.update_retries();
         let state = PageState {
             can_sync: self.can_sync(),
-            server: match &self.server {
-                ServerState::Ready(server) => Some(server.name.clone()),
-                _ => None,
-            },
-            // The rows only hear about a new job later.
-            source: self.open_source().map(|row| SourceRow {
-                job: self.job.clone(),
-                percent: self.percent,
-                ..row.clone()
+            library_activity: self.activity(|job| matches!(job, Job::Sync(_))),
+            source: self.open_source().cloned(),
+            source_activity: self.activity(|job| {
+                matches!((job, &self.page), (Job::Import(from), Page::Source(open)) if from == open)
             }),
             import_folder: self.import_folder.clone(),
         };
         if state == self.page_state {
             return;
         }
-        self.uploads_page.emit(uploads_page::Input::Show {
+        self.library.emit(library::Input::Show {
             can_sync: state.can_sync,
-            server: state.server.clone(),
+            activity: state.library_activity.clone(),
         });
         if let Some(row) = state.source.clone() {
-            let import_folder = state.import_folder.clone();
-            self.source_page
-                .emit(source_page::Input::Show { row, import_folder });
+            self.source_page.emit(source_page::Input::Show {
+                row,
+                import_folder: state.import_folder.clone(),
+                activity: state.source_activity.clone(),
+            });
         }
         self.page_state = state;
     }
 
-    fn show_sources(&mut self, mut rows: Vec<SourceRow>) {
-        for row in &mut rows {
-            row.job.clone_from(&self.job);
-            row.percent = self.percent;
-        }
+    fn show_sources(&mut self, rows: Vec<SourceRow>) {
         // Replacing the rows would lose the keyboard focus, so it is only done after a change.
         if self.sources.iter().eq(&rows) {
             return;
@@ -889,20 +898,129 @@ impl App {
             && self.job.is_none()
     }
 
-    /// Records what is running, and tells the rows, which disable their buttons in the meantime.
+    /// What to show about the job that is running on the page it belongs to, if `is_here` says it is that page.
+    fn activity(&self, is_here: impl FnOnce(&Job) -> bool) -> Activity {
+        match &self.job {
+            None => Activity::Idle,
+            Some(job) if is_here(job) => Activity::Here {
+                status: self.status.clone(),
+                percent: self.percent,
+                is_stopping: self.cancel.is_cancelled(),
+            },
+            Some(_) => Activity::Elsewhere,
+        }
+    }
+
     fn set_job(&mut self, job: Option<Job>) {
-        self.sources
-            .broadcast(sources::Input::JobChanged(job.clone()));
         // Otherwise the import folder or server could be changed while it is in use.
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
         self.job = job;
         self.percent = 0;
+        FIRST_STATUS.clone_into(&mut self.status);
     }
 
-    fn start_job(&mut self, job: Job) {
+    /// Records what is running, and adds a row for it.
+    fn start_job(&mut self, job: Job, kind: job_row::Kind, sender: &ComponentSender<Self>) {
+        let id = self.next_job;
+        self.next_job += 1;
+        let row = JobRow::builder()
+            .launch(kind)
+            .forward(sender.input_sender(), move |output| {
+                Input::JobRow(id, output)
+            });
+        self.jobs_box.prepend(row.widget());
+        self.jobs.push(JobEntry {
+            id,
+            job: job.clone(),
+            row,
+            can_retry: false,
+        });
         self.set_job(Some(job));
         self.cancel = CancellationToken::new();
+    }
+
+    fn tell_running_job(&self, input: job_row::Input) {
+        if self.job.is_some()
+            && let Some(entry) = self.jobs.last()
+        {
+            entry.row.emit(input);
+        }
+    }
+
+    /// Keeps the row of the job that was running only if something in it needs attention.
+    fn end_job(&mut self, outcome: Outcome, has_failures: bool) {
+        let is_cancelled = outcome == Outcome::Cancelled;
+        self.tell_running_job(job_row::Input::Ended(outcome));
+        self.set_job(None);
+        let Some(ended) = self.jobs.last() else {
+            return;
+        };
+        let (id, job) = (ended.id, ended.job.clone());
+        self.remove_jobs(|entry| {
+            if entry.id == id {
+                !has_failures
+            } else {
+                // The new one went over the same files again, unless it was cancelled.
+                entry.job == job && !is_cancelled
+            }
+        });
+    }
+
+    fn remove_jobs(&mut self, should_remove: impl Fn(&JobEntry) -> bool) {
+        for entry in self.jobs.extract_if(.., |entry| should_remove(entry)) {
+            self.jobs_box.remove(entry.row.widget());
+        }
+    }
+
+    /// Tells the rows whether their jobs can be started again, if that has changed.
+    fn update_retries(&mut self) {
+        let can_retry: Vec<bool> = self
+            .jobs
+            .iter()
+            .map(|entry| self.can_start(&entry.job))
+            .collect();
+        for (entry, can_retry) in self.jobs.iter_mut().zip(can_retry) {
+            if entry.can_retry != can_retry {
+                entry.can_retry = can_retry;
+                entry.row.emit(job_row::Input::CanRetry(can_retry));
+            }
+        }
+    }
+
+    fn can_start(&self, job: &Job) -> bool {
+        match job {
+            Job::Import(folder) => {
+                self.job.is_none()
+                    && self.import_folder.is_some()
+                    && self
+                        .sources
+                        .iter()
+                        .any(|row| row.is_available && row.source.folder == *folder)
+            }
+            Job::Sync(server) => self.can_sync() && self.server_id.as_ref() == Some(server),
+        }
+    }
+
+    /// Starts a job again, with a new row instead of the old one.
+    fn retry(&mut self, id: usize, sender: &ComponentSender<Self>) {
+        let Some(entry) = self.jobs.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        let job = entry.job.clone();
+        if !self.can_start(&job) {
+            return;
+        }
+        self.remove_jobs(|entry| entry.id == id);
+        match job {
+            Job::Import(folder) => {
+                let row = self.sources.iter().find(|row| row.source.folder == folder);
+                if let Some(source) = row.map(|row| row.source.clone()) {
+                    self.start_import(source, sender);
+                }
+            }
+            Job::Sync(_) => self.start_sync(sender),
+        }
     }
 
     /// Runs an import in the background, which reports back through `update_cmd`.
@@ -914,9 +1032,11 @@ impl App {
         let Some(import_folder) = self.import_folder.clone() else {
             return;
         };
-        self.start_job(Job::Import(source.folder.clone()));
-        self.source_page
-            .emit(source_page::Input::Started(source.folder.clone()));
+        self.start_job(
+            Job::Import(source.folder.clone()),
+            job_row::Kind::Import(source.name.clone()),
+            sender,
+        );
 
         let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
@@ -927,6 +1047,10 @@ impl App {
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
     fn start_sync(&mut self, sender: &ComponentSender<Self>) {
+        // A second click can arrive before the buttons are disabled.
+        if self.job.is_some() {
+            return;
+        }
         let (ServerState::Ready(server), Some(id), Some(folder)) = (
             &self.server,
             self.server_id.clone(),
@@ -935,8 +1059,8 @@ impl App {
             return;
         };
         let client = server.client.clone();
-        self.start_job(Job::Sync);
-        self.uploads_page.emit(uploads_page::Input::Started);
+        let kind = job_row::Kind::Sync(server.name.clone());
+        self.start_job(Job::Sync(id.clone()), kind, sender);
 
         let cancel = self.cancel.clone();
         sender.command(|output, shutdown| {

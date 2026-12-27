@@ -11,3 +11,9 @@
   background-color: #e4eedd;
   color: #355c31;
 }
+
+/* A job in the sidebar. Buttons are bold otherwise. */
+.job {
+  padding: 10px;
+  font-weight: normal;
+}
