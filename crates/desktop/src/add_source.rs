@@ -14,13 +14,18 @@ pub enum Input {
     Add,
 }
 
+#[derive(Debug)]
+pub enum Output {
+    /// Add this source. Nothing is sent if the dialog is cancelled.
+    Add(Source),
+}
+
 #[relm4::component(pub)]
 impl Component for AddSource {
     /// The folder that was chosen, with a suggested name.
     type Init = Source;
     type Input = Input;
-    /// The source to add. Nothing is sent if the dialog is cancelled.
-    type Output = Source;
+    type Output = Output;
     type CommandOutput = ();
 
     view! {
@@ -99,7 +104,7 @@ impl Component for AddSource {
                     folder: self.source.folder.clone(),
                 };
                 // Only fails if the window has been closed.
-                let _ = sender.output(source);
+                let _ = sender.output(Output::Add(source));
                 root.close();
             }
             Input::Add => {}

@@ -20,13 +20,13 @@ use relm4::{
 use tokio::sync::mpsc;
 
 use crate::{
-    add_source::AddSource,
+    add_source::{self, AddSource},
     folder_chooser::choose_folder,
     library::{self, Library},
     preferences::{self, Preferences, Settings},
     progress::Progress,
-    server_form::ServerForm,
-    sources::{self, JobChanged, SourceRow},
+    server_form::{self, ServerForm},
+    sources::{self, SourceRow},
 };
 
 pub struct App {
@@ -133,7 +133,7 @@ pub enum Input {
 
 /// What the work in the background sends back.
 #[derive(Debug)]
-pub enum TaskMessage {
+pub enum CommandOutput {
     /// The server to use, and its key. Immich hasn't been contacted yet.
     ServerLookup {
         number: usize,
@@ -158,7 +158,7 @@ impl Component for App {
     type Init = Option<ServerId>;
     type Input = Input;
     type Output = ();
-    type CommandOutput = TaskMessage;
+    type CommandOutput = CommandOutput;
 
     view! {
         adw::ApplicationWindow {
@@ -360,9 +360,10 @@ impl Component for App {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let welcome_form = ServerForm::builder()
-            .launch("Home".to_owned())
-            .forward(sender.input_sender(), Input::ServerAdded);
+        let welcome_form = ServerForm::builder().launch("Home".to_owned()).forward(
+            sender.input_sender(),
+            |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
+        );
         let mut progress = Progress::default();
         let import_folder = match import_folder() {
             Ok(folder) => Some(folder),
@@ -380,7 +381,9 @@ impl Component for App {
             latest_lookup: 0,
             sources: FactoryVecDeque::builder()
                 .launch(adw::PreferencesGroup::default())
-                .forward(sender.input_sender(), Input::Import),
+                .forward(sender.input_sender(), |sources::Output::Import(source)| {
+                    Input::Import(source)
+                }),
             library: Library::builder().launch(()).detach(),
             add_source: None,
             preferences: None,
@@ -431,7 +434,7 @@ impl Component for App {
             }
             Input::SourceChosen(folder) => self.name_source(folder, &sender, root),
             Input::SourceNamed(source) => {
-                sender.spawn_oneshot_command(move || TaskMessage::Sources(sources::add(&source)));
+                sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
             Input::Cancel => self.cancel.cancel(),
             Input::OpenPreferences => self.open_preferences(&sender, root),
@@ -454,13 +457,13 @@ impl Component for App {
 
     fn update_cmd(
         &mut self,
-        message: TaskMessage,
+        message: CommandOutput,
         _sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         match message {
-            TaskMessage::ServerLookup { number, .. } if number != self.latest_lookup => {}
-            TaskMessage::ServerLookup { result, .. } => match result {
+            CommandOutput::ServerLookup { number, .. } if number != self.latest_lookup => {}
+            CommandOutput::ServerLookup { result, .. } => match result {
                 Ok(connection) => {
                     self.use_server(&connection);
                     self.update_server_menu();
@@ -471,16 +474,16 @@ impl Component for App {
                     self.progress.status = format!("{:#}", anyhow::Error::from(error));
                 }
             },
-            TaskMessage::Sources(Ok(rows)) => self.show_sources(rows),
-            TaskMessage::Sources(Err(error)) => {
+            CommandOutput::Sources(Ok(rows)) => self.show_sources(rows),
+            CommandOutput::Sources(Err(error)) => {
                 self.progress.status = format!("{:#}", anyhow::Error::from(error));
             }
-            TaskMessage::NothingToSync => {
+            CommandOutput::NothingToSync => {
                 self.set_job(None);
                 self.progress.status = "Nothing has been imported yet".into();
             }
-            TaskMessage::ImportEvent(event) => self.progress.apply_import(event),
-            TaskMessage::ImportFinished { name, result } => {
+            CommandOutput::ImportEvent(event) => self.progress.apply_import(event),
+            CommandOutput::ImportFinished { name, result } => {
                 self.set_job(None);
                 self.load_library();
                 self.progress.status = match result {
@@ -494,8 +497,8 @@ impl Component for App {
                     Err(error) => format!("{:#}", anyhow::Error::from(error)),
                 };
             }
-            TaskMessage::SyncEvent(event) => self.progress.apply_sync(event),
-            TaskMessage::SyncFinished(result) => {
+            CommandOutput::SyncEvent(event) => self.progress.apply_sync(event),
+            CommandOutput::SyncFinished(result) => {
                 self.set_job(None);
                 self.progress.status = match result {
                     Ok(summary) => format!(
@@ -523,7 +526,7 @@ impl App {
         // In the background, because the keyring may stop to ask for its password.
         sender.oneshot_command(async move {
             let result = find_connection(id.as_ref()).await;
-            TaskMessage::ServerLookup { number, result }
+            CommandOutput::ServerLookup { number, result }
         });
     }
 
@@ -604,7 +607,9 @@ impl App {
         }
         let dialog = AddSource::builder()
             .launch(Source::from_folder(folder))
-            .forward(sender.input_sender(), Input::SourceNamed);
+            .forward(sender.input_sender(), |add_source::Output::Add(source)| {
+                Input::SourceNamed(source)
+            });
         dialog.widget().present(Some(window));
         self.add_source = Some(dialog);
     }
@@ -640,7 +645,8 @@ impl App {
 
     /// Records what is running, and tells the rows, which disable their buttons in the meantime.
     fn set_job(&mut self, job: Option<Job>) {
-        self.sources.broadcast(JobChanged(job.clone()));
+        self.sources
+            .broadcast(sources::Input::JobChanged(job.clone()));
         // Otherwise the import folder or server could be changed while it is in use.
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
@@ -668,7 +674,7 @@ impl App {
         sender.spawn_command(move |output| {
             let result = run_import(&source.folder, &import_folder, &cancel, &output);
             let name = source.name;
-            output.emit(TaskMessage::ImportFinished { name, result });
+            output.emit(CommandOutput::ImportFinished { name, result });
         });
     }
 
@@ -698,12 +704,12 @@ fn run_import(
     source: &Path,
     import_folder: &Path,
     cancel: &CancellationToken,
-    output: &Sender<TaskMessage>,
+    output: &Sender<CommandOutput>,
 ) -> Result<import::Summary, ImportError> {
     let database = sources::open_database()?;
     let now = ZonedDateTime::now();
     import(&database, source, import_folder, &now, cancel, |event| {
-        output.emit(TaskMessage::ImportEvent(event));
+        output.emit(CommandOutput::ImportEvent(event));
     })
 }
 
@@ -711,21 +717,21 @@ async fn run_sync(
     client: Client,
     folder: PathBuf,
     cancel: CancellationToken,
-    output: Sender<TaskMessage>,
+    output: Sender<CommandOutput>,
 ) {
     // Any other problem with the folder is reported by the sync.
     if matches!(folder.try_exists(), Ok(false)) {
-        output.emit(TaskMessage::NothingToSync);
+        output.emit(CommandOutput::NothingToSync);
         return;
     }
     let (events, mut receiver) = mpsc::channel(100);
     let forward = async {
         while let Some(event) = receiver.recv().await {
-            output.emit(TaskMessage::SyncEvent(event));
+            output.emit(CommandOutput::SyncEvent(event));
         }
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, &cancel, events), forward);
-    output.emit(TaskMessage::SyncFinished(result));
+    output.emit(CommandOutput::SyncFinished(result));
 }
 
 /// Lets the menu and Ctrl+, open the preferences.
@@ -760,7 +766,7 @@ fn add_server_action(
 }
 
 fn load_sources(sender: &ComponentSender<App>) {
-    sender.spawn_oneshot_command(|| TaskMessage::Sources(sources::load()));
+    sender.spawn_oneshot_command(|| CommandOutput::Sources(sources::load()));
 }
 
 /// Reads which folder files are imported into, which is the one to sync.

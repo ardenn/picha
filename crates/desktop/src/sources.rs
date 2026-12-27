@@ -19,16 +19,23 @@ pub struct SourceRow {
     pub job: Option<Job>,
 }
 
-/// Tells a row that the window has started or finished a job.
 #[derive(Debug, Clone)]
-pub struct JobChanged(pub Option<Job>);
+pub enum Input {
+    /// The window has started or finished a job.
+    JobChanged(Option<Job>),
+}
+
+#[derive(Debug)]
+pub enum Output {
+    /// Import from this source.
+    Import(Source),
+}
 
 #[relm4::factory(pub)]
 impl FactoryComponent for SourceRow {
     type Init = Self;
-    type Input = JobChanged;
-    /// The source to import from, sent when its button is clicked.
-    type Output = Source;
+    type Input = Input;
+    type Output = Output;
     type CommandOutput = ();
     type ParentWidget = adw::PreferencesGroup;
 
@@ -61,7 +68,7 @@ impl FactoryComponent for SourceRow {
                 set_sensitive: self.job.is_none(),
                 connect_clicked[sender, source = self.source.clone()] => move |_| {
                     // Only fails if the window has been closed.
-                    let _ = sender.output(source.clone());
+                    let _ = sender.output(Output::Import(source.clone()));
                 },
             },
         }
@@ -71,8 +78,10 @@ impl FactoryComponent for SourceRow {
         row
     }
 
-    fn update(&mut self, JobChanged(job): JobChanged, _sender: FactorySender<Self>) {
-        self.job = job;
+    fn update(&mut self, input: Input, _sender: FactorySender<Self>) {
+        match input {
+            Input::JobChanged(job) => self.job = job,
+        }
     }
 }
 

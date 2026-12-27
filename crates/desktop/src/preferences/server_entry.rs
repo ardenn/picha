@@ -22,6 +22,12 @@ pub struct Others {
     pub count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub enum Input {
+    /// The default server or the number of servers has changed.
+    OthersChanged(Others),
+}
+
 #[derive(Debug)]
 pub enum Output {
     Rename { id: ServerId, name: String },
@@ -32,7 +38,7 @@ pub enum Output {
 #[relm4::factory(pub)]
 impl FactoryComponent for ServerEntry {
     type Init = Self;
-    type Input = Others;
+    type Input = Input;
     type Output = Output;
     type CommandOutput = ();
     type ParentWidget = adw::PreferencesGroup;
@@ -93,8 +99,10 @@ impl FactoryComponent for ServerEntry {
         entry
     }
 
-    fn update(&mut self, others: Others, _sender: FactorySender<Self>) {
-        self.others = others;
+    fn update(&mut self, input: Input, _sender: FactorySender<Self>) {
+        match input {
+            Input::OthersChanged(others) => self.others = others,
+        }
     }
 }
 

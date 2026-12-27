@@ -26,11 +26,13 @@ pub enum Input {
     Load(PathBuf),
 }
 
-/// What was found in a folder.
 #[derive(Debug)]
-pub struct Loaded {
-    folder: PathBuf,
-    files: Vec<MediaFile>,
+pub enum CommandOutput {
+    /// What was found in a folder.
+    Loaded {
+        folder: PathBuf,
+        files: Vec<MediaFile>,
+    },
 }
 
 #[relm4::component(pub)]
@@ -38,7 +40,7 @@ impl Component for Library {
     type Init = ();
     type Input = Input;
     type Output = ();
-    type CommandOutput = Loaded;
+    type CommandOutput = CommandOutput;
 
     view! {
         adw::ToolbarView {
@@ -101,16 +103,24 @@ impl Component for Library {
                 self.folder = Some(folder.clone());
                 sender.spawn_oneshot_command(move || {
                     let files = library::list(&folder);
-                    Loaded { folder, files }
+                    CommandOutput::Loaded { folder, files }
                 });
             }
         }
     }
 
-    fn update_cmd(&mut self, loaded: Loaded, _sender: ComponentSender<Self>, _root: &Self::Root) {
-        // It can be about a folder that has been replaced since.
-        if self.folder.as_ref() == Some(&loaded.folder) {
-            self.show(loaded.files);
+    fn update_cmd(
+        &mut self,
+        output: CommandOutput,
+        _sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match output {
+            // It can be about a folder that has been replaced since.
+            CommandOutput::Loaded { folder, files } if self.folder.as_ref() == Some(&folder) => {
+                self.show(files);
+            }
+            CommandOutput::Loaded { .. } => {}
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The preferences dialog. Each change is saved as soon as it is made.
 
 mod server_entry;
+mod source_entry;
 
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,19 @@ use picha_core::{
     servers::{ServerError, remove_server, rename_server, set_default_server},
 };
 use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, FactorySender,
-    RelmWidgetExt, adw, gtk,
-    prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    adw, gtk, prelude::FactoryVecDeque,
 };
 
-use self::server_entry::{Others, ServerEntry};
-use crate::{folder_chooser::choose_folder, server_form::ServerForm, sources::open_database};
+use self::{
+    server_entry::{Others, ServerEntry},
+    source_entry::SourceEntry,
+};
+use crate::{
+    folder_chooser::choose_folder,
+    server_form::{self, ServerForm},
+    sources::open_database,
+};
 
 pub struct Preferences {
     import_folder: Option<PathBuf>,
@@ -50,11 +57,13 @@ pub enum Input {
     RemoveServer(ServerId),
 }
 
-/// The server was removed, or couldn't be.
 #[derive(Debug)]
-pub struct ServerRemoved {
-    id: ServerId,
-    result: Result<(), ServerError>,
+pub enum CommandOutput {
+    /// The server was removed, or couldn't be.
+    ServerRemoved {
+        id: ServerId,
+        result: Result<(), ServerError>,
+    },
 }
 
 /// What was changed and saved.
@@ -72,7 +81,7 @@ impl Component for Preferences {
     type Init = Settings;
     type Input = Input;
     type Output = Output;
-    type CommandOutput = ServerRemoved;
+    type CommandOutput = CommandOutput;
 
     view! {
         // A dialog made of `PreferencesPage`s, which can also slide in subpages and show toasts.
@@ -141,8 +150,8 @@ impl Component for Preferences {
         let mut sources: FactoryVecDeque<SourceEntry> = FactoryVecDeque::builder()
             .launch(adw::PreferencesGroup::default())
             .forward(sender.input_sender(), |output| match output {
-                EntryOutput::Rename(source) => Input::Rename(source),
-                EntryOutput::Remove(source) => Input::AskToRemove(source),
+                source_entry::Output::Rename(source) => Input::Rename(source),
+                source_entry::Output::Remove(source) => Input::AskToRemove(source),
             });
         sources.extend(settings.sources);
         let servers = FactoryVecDeque::builder()
@@ -206,9 +215,10 @@ impl Component for Preferences {
                 Err(error) => show_error(root, error),
             },
             Input::AddServer => {
-                let form = ServerForm::builder()
-                    .launch(String::new())
-                    .forward(sender.input_sender(), Input::ServerAdded);
+                let form = ServerForm::builder().launch(String::new()).forward(
+                    sender.input_sender(),
+                    |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
+                );
                 root.push_subpage(&server_page(form.widget()));
                 self.server_form = Some(form);
             }
@@ -220,17 +230,18 @@ impl Component for Preferences {
             Input::Server(output) => self.change_server(output, &sender, root),
             Input::RemoveServer(id) => sender.oneshot_command(async move {
                 let result = remove_server(&id).await;
-                ServerRemoved { id, result }
+                CommandOutput::ServerRemoved { id, result }
             }),
         }
     }
 
     fn update_cmd(
         &mut self,
-        ServerRemoved { id, result }: ServerRemoved,
+        output: CommandOutput,
         sender: ComponentSender<Self>,
         root: &Self::Root,
     ) {
+        let CommandOutput::ServerRemoved { id, result } = output;
         match result {
             Ok(()) => {
                 self.remove_server_entry(&id);
@@ -339,7 +350,8 @@ impl Preferences {
 
     /// Tells every row which server is the default, and how many there are.
     fn update_server_entries(&self) {
-        self.servers.broadcast(self.others());
+        self.servers
+            .broadcast(server_entry::Input::OthersChanged(self.others()));
     }
 
     fn others(&self) -> Others {
@@ -347,63 +359,6 @@ impl Preferences {
             default: self.default_server.clone(),
             count: self.servers.len(),
         }
-    }
-}
-
-/// A source whose name can be edited.
-#[derive(Debug)]
-struct SourceEntry {
-    source: Source,
-}
-
-#[derive(Debug)]
-enum EntryOutput {
-    /// The source, with its new name.
-    Rename(Source),
-    Remove(Source),
-}
-
-#[relm4::factory]
-impl FactoryComponent for SourceEntry {
-    type Init = Source;
-    type Input = ();
-    type Output = EntryOutput;
-    type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
-
-    view! {
-        // A list row that is a text field, with its title as the label.
-        adw::EntryRow {
-            set_use_markup: false,
-            set_title: &self.source.folder.display().to_string(),
-            set_text: &self.source.name,
-            // Shows a tick after an edit. The name is only saved when that or Enter is pressed.
-            set_show_apply_button: true,
-            connect_apply[sender, source = self.source.clone()] => move |row| {
-                let name = row.text().trim().to_owned();
-                if name.is_empty() {
-                    row.set_text(&source.name);
-                    return;
-                }
-                let folder = source.folder.clone();
-                // Only fails if the dialog has been closed.
-                let _ = sender.output(EntryOutput::Rename(Source { name, folder }));
-            },
-
-            add_suffix = &gtk::Button {
-                set_icon_name: "user-trash-symbolic",
-                set_tooltip_text: Some("Remove"),
-                set_valign: gtk::Align::Center,
-                add_css_class: "flat",
-                connect_clicked[sender, source = self.source.clone()] => move |_| {
-                    let _ = sender.output(EntryOutput::Remove(source.clone()));
-                },
-            },
-        }
-    }
-
-    fn init_model(source: Source, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
-        Self { source }
     }
 }
 

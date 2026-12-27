@@ -36,14 +36,25 @@ pub enum Input {
     Connect(ApiKey),
 }
 
+#[derive(Debug)]
+pub enum Output {
+    /// Immich accepted the server's details, and it was saved.
+    Connected(Connection),
+}
+
+#[derive(Debug)]
+pub enum CommandOutput {
+    /// The server that was added, or why it couldn't be.
+    Checked(anyhow::Result<Connection>),
+}
+
 #[relm4::component(pub)]
 impl Component for ServerForm {
     /// The name to suggest.
     type Init = String;
     type Input = Input;
-    /// The server that was added.
-    type Output = Connection;
-    type CommandOutput = anyhow::Result<Connection>;
+    type Output = Output;
+    type CommandOutput = CommandOutput;
 
     view! {
         gtk::Box {
@@ -147,7 +158,7 @@ impl Component for ServerForm {
                 };
                 self.is_connecting = true;
                 self.error.clear();
-                sender.oneshot_command(add(details));
+                sender.oneshot_command(async { CommandOutput::Checked(add(details).await) });
             }
         }
     }
@@ -155,31 +166,31 @@ impl Component for ServerForm {
     fn update_cmd_with_view(
         &mut self,
         widgets: &mut Self::Widgets,
-        result: anyhow::Result<Connection>,
+        output: CommandOutput,
         sender: ComponentSender<Self>,
         root: &Self::Root,
     ) {
-        if result.is_ok() {
+        if matches!(output, CommandOutput::Checked(Ok(_))) {
             // The form can be shown again later, and shouldn't still hold the key.
             widgets.key_row.set_text("");
         }
-        self.update_cmd(result, sender.clone(), root);
+        self.update_cmd(output, sender.clone(), root);
         self.update_view(widgets, sender);
     }
 
     fn update_cmd(
         &mut self,
-        result: anyhow::Result<Connection>,
+        output: CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         self.is_connecting = false;
-        match result {
-            Ok(connection) => {
+        match output {
+            CommandOutput::Checked(Ok(connection)) => {
                 // Only fails if the window has been closed.
-                let _ = sender.output(connection);
+                let _ = sender.output(Output::Connected(connection));
             }
-            Err(error) => self.error = format!("{error:#}"),
+            CommandOutput::Checked(Err(error)) => self.error = format!("{error:#}"),
         }
     }
 }
