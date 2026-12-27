@@ -29,7 +29,7 @@ pub enum ImportEvent {
     Found {
         files: usize,
     },
-    /// A file is about to be read to work out its checksum.
+    /// A file is about to be checked. It is only read if it has changed since the last time.
     Hashing {
         path: PathBuf,
     },
@@ -97,7 +97,8 @@ pub struct Summary {
 /// Files that belong together, such as a photo and its sidecar, form a set. Each set is checked and imported before the
 /// next one is read. Cancelling leaves the remaining sets for the next import, and never splits one.
 ///
-/// This reads every file in `source`, so it can take minutes and must not run on a thread that has to stay responsive.
+/// This reads every file in `source` that it hasn't read before, so it can take minutes and must not run on a thread
+/// that has to stay responsive.
 ///
 /// # Errors
 ///
@@ -136,7 +137,7 @@ pub fn import(
         if progress.should_stop() {
             break;
         }
-        let new = keep_new(database, set, &mut checksums, &mut progress)?;
+        let new = keep_new(database, &source, set, &mut checksums, &mut progress)?;
         if new.is_empty() {
             continue;
         }
@@ -225,6 +226,7 @@ fn find_files(
 /// photos can be identical.
 fn keep_new(
     database: &Database,
+    source: &Path,
     set: Vec<MediaFile>,
     checksums: &mut HashSet<Checksum>,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
@@ -234,9 +236,11 @@ fn keep_new(
         .partition(|file| file.kind == MediaKind::Sidecar);
 
     let mut new = Vec::new();
-    for MediaFile { path, .. } in media {
+    for file in media {
+        let path = file.path.clone();
         progress.report(ImportEvent::Hashing { path: path.clone() });
-        let checksum = match hash_file(&path) {
+        let saved = database.saved_checksum(source, &file)?;
+        let checksum = match saved.map_or_else(|| hash_file(&path), Ok) {
             Ok(checksum) => checksum,
             Err(source) => {
                 let error = FileError::Read { path, source };
@@ -244,6 +248,9 @@ fn keep_new(
                 continue;
             }
         };
+        if saved.is_none() {
+            database.save_checksum(source, &file, &checksum)?;
+        }
         // Asked first, as the database already has the files imported a moment ago.
         if !checksums.insert(checksum) {
             let reason = SkipReason::Duplicate;
@@ -534,6 +541,47 @@ mod tests {
         let (result, events) = setup.import("2026-12-26");
         assert_eq!(result, summary(1, 0, 1));
         assert!(events.contains(&"failed: could not read /card/a.jpg".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_only_files_that_changed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let setup = Setup::new(&[("a.jpg", "one"), ("b.jpg", "two")]);
+        setup.import("2026-12-26");
+        setup.add("b.jpg", "changed");
+        for name in ["a.jpg", "b.jpg"] {
+            // Makes reading fail, but leaves the modified time alone.
+            let unreadable = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(setup.card().join(name), unreadable).unwrap();
+        }
+
+        let (result, events) = setup.import("2026-12-27");
+
+        assert_eq!(result, summary(0, 1, 1));
+        assert!(events.contains(&"skipped card/a.jpg: AlreadyImported".to_owned()));
+        assert!(events.contains(&"failed: could not read /card/b.jpg".to_owned()));
+    }
+
+    #[test]
+    fn a_cancelled_import_remembers_what_it_read() {
+        let setup = Setup::new(&[("a.jpg", "one")]);
+        let now: ZonedDateTime = "2026-12-26T12:00[Africa/Nairobi]".parse().unwrap();
+        let cancel = CancellationToken::new();
+        let (card, photos) = (setup.card(), setup.photos());
+        let on_event = |event| {
+            if matches!(event, ImportEvent::Hashing { .. }) {
+                cancel.cancel();
+            }
+        };
+        import(&setup.database, &card, &photos, &now, &cancel, on_event).unwrap();
+        assert!(!photos.exists());
+
+        let file = scan(&card).next().unwrap().unwrap();
+        let saved = setup.database.saved_checksum(&card, &file).unwrap();
+        assert_eq!(saved, Some(hash_file(&file.path).unwrap()));
+        assert_eq!(setup.import("2026-12-26").0, summary(1, 0, 0));
     }
 
     #[test]

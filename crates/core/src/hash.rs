@@ -17,6 +17,10 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 pub struct Checksum([u8; 20]);
 
 impl Checksum {
+    pub(crate) fn from_bytes(bytes: [u8; 20]) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }

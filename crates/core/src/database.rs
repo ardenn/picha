@@ -7,14 +7,20 @@ use std::{
 
 use directories::ProjectDirs;
 use jiff::Timestamp;
-use rusqlite::{Connection, ToSql, types::ToSqlOutput};
+use rusqlite::{
+    Connection, OptionalExtension, ToSql,
+    types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef},
+};
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
-use crate::hash::Checksum;
+use crate::{hash::Checksum, scan::MediaFile};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
-const STEPS: &[M] = &[M::up(include_str!("migrations/1-import.sql"))];
+const STEPS: &[M] = &[
+    M::up(include_str!("migrations/1-import.sql")),
+    M::up(include_str!("migrations/2-source-checksums.sql")),
+];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 
 #[derive(Debug)]
@@ -210,11 +216,83 @@ impl Database {
             .prepare_cached("SELECT 1 FROM imports WHERE sha1 = ?1")?;
         Ok(statement.exists([checksum])?)
     }
+
+    /// Returns the checksum of a file in `source` from when it was last read, if it still looks the same: its path
+    /// within the source, its size and its modified time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn saved_checksum(
+        &self,
+        source: &Path,
+        file: &MediaFile,
+    ) -> Result<Option<Checksum>, DatabaseError> {
+        let Some(look) = Look::new(source, file) else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT sha1 FROM source_checksums WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
+        )?;
+        let checksum = statement
+            .query_row((look.path, look.size, look.modified_ns), |row| row.get(0))
+            .optional()?;
+        Ok(checksum)
+    }
+
+    /// Saves the checksum of a file in `source`, for [`saved_checksum`](Self::saved_checksum) to find.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn save_checksum(
+        &self,
+        source: &Path,
+        file: &MediaFile,
+        checksum: &Checksum,
+    ) -> Result<(), DatabaseError> {
+        let Some(look) = Look::new(source, file) else {
+            return Ok(());
+        };
+        let mut statement = self.connection.prepare_cached(
+            "INSERT INTO source_checksums (path, size, modified_ns, sha1) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET sha1 = excluded.sha1",
+        )?;
+        statement.execute((look.path, look.size, look.modified_ns, checksum))?;
+        Ok(())
+    }
+}
+
+/// How a file is recognised without reading it.
+struct Look<'a> {
+    /// Within its source, so that it is the same wherever a card is mounted.
+    path: &'a str,
+    size: i64,
+    modified_ns: i64,
+}
+
+impl<'a> Look<'a> {
+    /// Returns `None` if the file can't be described exactly, such as when its path isn't valid UTF-8. It is then read
+    /// every time.
+    fn new(source: &Path, file: &'a MediaFile) -> Option<Self> {
+        let modified = Timestamp::try_from(file.modified).ok()?;
+        Some(Self {
+            path: file.path.strip_prefix(source).ok()?.to_str()?,
+            size: file.size.try_into().ok()?,
+            modified_ns: modified.as_nanosecond().try_into().ok()?,
+        })
+    }
 }
 
 impl ToSql for Checksum {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(self.as_bytes().into())
+    }
+}
+
+impl FromSql for Checksum {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        FromSql::column_result(value).map(Self::from_bytes)
     }
 }
 
@@ -235,10 +313,12 @@ fn moment(time: Timestamp) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use tempfile::TempDir;
 
     use super::*;
-    use crate::hash::hash_reader;
+    use crate::{hash::hash_reader, media::MediaKind};
 
     fn database_path() -> (TempDir, PathBuf) {
         let folder = tempfile::tempdir().unwrap();
@@ -260,6 +340,26 @@ mod tests {
 
         let database = Database::open(&path).unwrap();
         assert_eq!(database.sources().unwrap(), [source("/photos")]);
+    }
+
+    #[test]
+    fn an_older_database_keeps_its_contents() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("state.db");
+        let mut connection = Connection::open(&path).unwrap();
+        MIGRATIONS.to_version(&mut connection, 1).unwrap();
+        connection
+            .execute("INSERT INTO sources (path, name) VALUES ('/a', 'a')", [])
+            .unwrap();
+        drop(connection);
+
+        let database = Database::open(&path).unwrap();
+        assert_eq!(database.sources().unwrap(), [source("/a")]);
+        let file = photo("/a/1.jpg");
+        assert_eq!(
+            database.saved_checksum(Path::new("/a"), &file).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -382,6 +482,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sources, "/card/a.jpg");
+    }
+
+    fn photo(path: &str) -> MediaFile {
+        MediaFile {
+            path: path.into(),
+            kind: MediaKind::Photo,
+            size: 5,
+            // With a fraction of a second, which must not be lost.
+            modified: SystemTime::UNIX_EPOCH + Duration::from_millis(1_500),
+        }
+    }
+
+    #[test]
+    fn a_saved_checksum_is_only_for_files_that_look_the_same() {
+        let (_folder, database) = new_database();
+        let card = Path::new("/card");
+        let file = photo("/card/DCIM/a.jpg");
+        let checksum = hash_reader(&b"photo"[..]).unwrap();
+        database.save_checksum(card, &file, &checksum).unwrap();
+
+        let saved = |source: &str, file: &MediaFile| {
+            database.saved_checksum(Path::new(source), file).unwrap()
+        };
+        assert_eq!(saved("/card", &file), Some(checksum));
+        assert_eq!(saved("/disk1", &photo("/disk1/DCIM/a.jpg")), Some(checksum));
+
+        assert_eq!(saved("/card", &photo("/card/DCIM/b.jpg")), None);
+        let resized = MediaFile {
+            size: 6,
+            ..file.clone()
+        };
+        assert_eq!(saved("/card", &resized), None);
+        let modified = MediaFile {
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            ..file
+        };
+        assert_eq!(saved("/card", &modified), None);
     }
 
     #[test]
