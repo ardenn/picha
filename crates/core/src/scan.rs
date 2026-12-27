@@ -14,7 +14,7 @@ use crate::media::MediaKind;
 const SYSTEM_FOLDERS: [&str; 2] = ["MISC", "System Volume Information"];
 
 /// A media file as found on disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaFile {
     pub path: PathBuf,
     pub kind: MediaKind,

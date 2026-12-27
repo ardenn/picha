@@ -10,7 +10,11 @@ use directories::ProjectDirs;
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, codecs::jpeg::JpegEncoder};
 use tempfile::NamedTempFile;
 
-use crate::hash::Checksum;
+use crate::{
+    database::{Database, DatabaseError},
+    hash::{Checksum, hash_file},
+    scan::MediaFile,
+};
 
 /// The longest side of a thumbnail, in pixels. Enough to show a whole photo up to 256 pixels wide or high on a screen
 /// that doubles everything, but not to fill a square of that size.
@@ -28,6 +32,8 @@ pub enum ThumbnailError {
     Decode { path: PathBuf, source: ImageError },
     #[error("could not save a thumbnail in {}", folder.display())]
     Save { folder: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
 }
 
 /// Where thumbnails are kept, usually `~/.cache/picha/thumbs`. `None` if the user has no home folder.
@@ -63,6 +69,32 @@ pub fn thumbnail(
         source,
     })?;
     Ok(saved)
+}
+
+/// Returns the path of a thumbnail of a photo in `import_folder`, as [`thumbnail`] does.
+///
+/// The photo's checksum is saved, so that a photo that still looks the same isn't read again to find its thumbnail.
+///
+/// # Errors
+///
+/// Returns an error if the photo can't be read, if the thumbnail can't be saved, or if the database can't be used.
+pub fn for_file(
+    database: &Database,
+    import_folder: &Path,
+    file: &MediaFile,
+    folder: &Path,
+) -> Result<PathBuf, ThumbnailError> {
+    let checksum = if let Some(checksum) = database.saved_checksum(import_folder, file)? {
+        checksum
+    } else {
+        let checksum = hash_file(&file.path).map_err(|source| ThumbnailError::Open {
+            path: file.path.clone(),
+            source,
+        })?;
+        database.save_checksum(import_folder, file, &checksum)?;
+        checksum
+    };
+    thumbnail(&file.path, &checksum, folder)
 }
 
 fn shrink(photo: &Path) -> Result<DynamicImage, ThumbnailError> {
@@ -114,7 +146,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::hash::hash_file;
+    use crate::scan::scan;
 
     const RED: Rgb<u8> = Rgb([255, 0, 0]);
     const BLUE: Rgb<u8> = Rgb([0, 0, 255]);
@@ -211,6 +243,18 @@ mod tests {
             thumbnail(&photo, &checksum, &setup.thumbs()).unwrap(),
             first
         );
+    }
+
+    #[test]
+    fn finds_a_thumbnail_without_reading_the_photo_again() {
+        let setup = Setup::new();
+        let database = Database::open(&setup.root.path().join("state.db")).unwrap();
+        let photo = setup.photo(60, 40, None);
+        let file = scan(setup.root.path()).next().unwrap().unwrap();
+        let find = || for_file(&database, setup.root.path(), &file, &setup.thumbs());
+        let first = find().unwrap();
+        fs::remove_file(photo).unwrap();
+        assert_eq!(find().unwrap(), first);
     }
 
     #[test]

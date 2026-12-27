@@ -8,6 +8,7 @@ mod preferences;
 mod progress;
 mod server_form;
 mod sources;
+mod thumbnails;
 
 use adw::{
     gio::{self, ApplicationFlags},

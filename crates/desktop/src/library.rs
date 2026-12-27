@@ -1,16 +1,21 @@
 //! The grid of photos in the import folder.
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-use adw::prelude::*;
+use adw::{glib, prelude::*};
 use picha_core::{library, media::MediaKind, scan::MediaFile};
 use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
 
+use crate::thumbnails::Thumbnails;
+
 /// The width and height of the space for each photo, in pixels before any scaling of the screen.
-const TILE_SIZE: i32 = 200;
+const TILE_SIZE: i32 = 140;
 
 pub struct Library {
     /// The folder that is shown, or is being read. `None` until the first one is given.
@@ -18,6 +23,7 @@ pub struct Library {
     /// `None` until a folder has been read.
     files: Option<Vec<MediaFile>>,
     grid: TypedGridView<Tile, gtk::NoSelection>,
+    thumbnails: Thumbnails,
 }
 
 #[derive(Debug)]
@@ -64,6 +70,7 @@ impl Component for Library {
                     set_visible: model.found_nothing(),
                 },
 
+                #[name = "scroller"]
                 gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_vexpand: true,
@@ -74,8 +81,9 @@ impl Component for Library {
                     #[local_ref]
                     grid -> gtk::GridView {
                         set_margin_all: 6,
-                        // As many as fit, up to this many.
-                        set_max_columns: 30,
+                        // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many fit,
+                        // so a higher limit uses more memory.
+                        set_max_columns: 14,
                     },
                 },
             },
@@ -91,9 +99,19 @@ impl Component for Library {
             folder: None,
             files: None,
             grid: TypedGridView::new(),
+            thumbnails: Thumbnails::new(),
         };
         let grid = &model.grid.view;
         let widgets = view_output!();
+        // How far the grid is scrolled.
+        let adjustment = widgets.scroller.vadjustment();
+        let thumbnails = model.thumbnails.clone();
+        let items = grid.model();
+        adjustment.connect_value_changed(move |adjustment| {
+            let count = items.as_ref().map_or(0, ListModelExt::n_items);
+            let middle = adjustment.value() + adjustment.page_size() / 2.0;
+            thumbnails.set_middle(position_at(middle / adjustment.upper(), count));
+        });
         ComponentParts { model, widgets }
     }
 
@@ -118,7 +136,7 @@ impl Component for Library {
         match output {
             // It can be about a folder that has been replaced since.
             CommandOutput::Loaded { folder, files } if self.folder.as_ref() == Some(&folder) => {
-                self.show(files);
+                self.show(&folder, files);
             }
             CommandOutput::Loaded { .. } => {}
         }
@@ -126,13 +144,18 @@ impl Component for Library {
 }
 
 impl Library {
-    fn show(&mut self, files: Vec<MediaFile>) {
+    fn show(&mut self, folder: &Path, files: Vec<MediaFile>) {
         // Replacing the tiles would scroll back to the top, so it is only done after a change.
         if self.files.as_ref() == Some(&files) {
             return;
         }
         self.grid.clear();
-        self.grid.extend_from_iter(files.iter().cloned().map(Tile));
+        let folder: Rc<Path> = folder.into();
+        self.grid.extend_from_iter(files.iter().map(|file| Tile {
+            file: file.clone(),
+            folder: Rc::clone(&folder),
+            thumbnails: self.thumbnails.clone(),
+        }));
         self.files = Some(files);
     }
 
@@ -150,13 +173,34 @@ impl Library {
     }
 }
 
+/// Returns the position of the item that is this far down the grid, where 0 is the top and 1 is the bottom.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to between 0 and `count`"
+)]
+fn position_at(fraction: f64, count: u32) -> u32 {
+    (fraction.clamp(0.0, 1.0) * f64::from(count)) as u32
+}
+
 /// A photo or video in the grid.
-struct Tile(MediaFile);
+struct Tile {
+    file: MediaFile,
+    /// The import folder.
+    folder: Rc<Path>,
+    thumbnails: Thumbnails,
+}
 
 /// The widgets that show one tile, and later on another.
 struct TileWidgets {
-    image: gtk::Image,
+    /// Tells which position in the grid the widgets are used for.
+    item: gtk::ListItem,
+    /// Shown until there is a thumbnail.
+    icon: gtk::Image,
+    picture: gtk::Picture,
     name: gtk::Label,
+    /// Waits for the thumbnail.
+    waiting: Option<glib::JoinHandle<()>>,
 }
 
 impl RelmGridItem for Tile {
@@ -164,20 +208,32 @@ impl RelmGridItem for Tile {
     type Widgets = TileWidgets;
 
     /// Makes the widgets, before it is known what they will show.
-    fn setup(_item: &gtk::ListItem) -> (gtk::Box, TileWidgets) {
+    fn setup(item: &gtk::ListItem) -> (gtk::Box, TileWidgets) {
         relm4::view! {
             root = gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
                 set_spacing: 6,
                 set_margin_all: 6,
 
-                #[name = "image"]
-                gtk::Image {
-                    set_pixel_size: 48,
-                    set_size_request: (TILE_SIZE, TILE_SIZE),
+                // Draws widgets on top of its child, which decides the size.
+                gtk::Overlay {
                     set_halign: gtk::Align::Center,
+                    // Rounds the corners of what is inside too.
+                    set_overflow: gtk::Overflow::Hidden,
                     add_css_class: "card",
-                    add_css_class: "dim-label",
+
+                    #[name = "icon"]
+                    gtk::Image {
+                        set_pixel_size: 32,
+                        set_size_request: (TILE_SIZE, TILE_SIZE),
+                        add_css_class: "dim-label",
+                    },
+
+                    #[name = "picture"]
+                    add_overlay = &gtk::Picture {
+                        // Shows the whole photo, and doesn't enlarge a small one.
+                        set_content_fit: gtk::ContentFit::ScaleDown,
+                    },
                 },
 
                 #[name = "name"]
@@ -190,17 +246,61 @@ impl RelmGridItem for Tile {
                 },
             }
         }
-        (root, TileWidgets { image, name })
+        let widgets = TileWidgets {
+            item: item.clone(),
+            icon,
+            picture,
+            name,
+            waiting: None,
+        };
+        (root, widgets)
     }
 
     /// Makes the widgets show this tile. Happens again and again while scrolling, so it has to be quick.
     fn bind(&mut self, widgets: &mut TileWidgets, _root: &mut gtk::Box) {
-        let icon = match self.0.kind {
+        let icon = match self.file.kind {
             MediaKind::Video => "video-x-generic-symbolic",
             MediaKind::Photo | MediaKind::Raw | MediaKind::Sidecar => "image-x-generic-symbolic",
         };
-        widgets.image.set_icon_name(Some(icon));
-        let name = self.0.path.file_name().unwrap_or_default();
+        widgets.icon.set_icon_name(Some(icon));
+        let name = self.file.path.file_name().unwrap_or_default();
         widgets.name.set_label(&name.to_string_lossy());
+
+        if self.file.kind != MediaKind::Photo {
+            return;
+        }
+        let position = widgets.item.position();
+        let receiver = self.thumbnails.request(&self.folder, &self.file, position);
+        let icon = widgets.icon.clone();
+        let picture = widgets.picture.clone();
+        // Runs on this thread, whenever it has nothing else to do.
+        widgets.waiting = Some(glib::spawn_future_local(async move {
+            if let Ok(texture) = receiver.await {
+                picture.set_paintable(Some(&texture));
+                icon.set_icon_name(None);
+            }
+        }));
+    }
+
+    /// Clears the widgets when this tile is scrolled away, before they show another.
+    fn unbind(&mut self, widgets: &mut TileWidgets, _root: &mut gtk::Box) {
+        if let Some(waiting) = widgets.waiting.take() {
+            // Drops the receiver, which withdraws the request.
+            waiting.abort();
+        }
+        widgets.picture.set_paintable(gtk::gdk::Paintable::NONE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_position_from_how_far_down_it_is() {
+        assert_eq!(position_at(0.5, 100), 50);
+        assert_eq!(position_at(2.0, 100), 100);
+        // Before the grid has a height.
+        assert_eq!(position_at(f64::NAN, 0), 0);
     }
 }
