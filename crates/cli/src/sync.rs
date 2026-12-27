@@ -6,7 +6,7 @@ use picha_core::{
     CancellationToken, ServerId,
     config::{self, Config},
     connection::find_connection,
-    database::{self, Database},
+    database::Database,
     immich::Client,
     sync::{Records, SkipReason, Summary, SyncEvent, sync},
 };
@@ -37,7 +37,7 @@ pub async fn run(
     let connection = find_connection(server).await?;
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
     let records = Records {
-        database: Database::open(&database::default_path()?)?,
+        database: Database::open_default()?,
         server: connection.id,
     };
 

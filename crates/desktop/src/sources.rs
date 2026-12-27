@@ -1,7 +1,7 @@
 //! The list of folders to import from.
 
 use adw::prelude::*;
-use picha_core::database::{self, Database, DatabaseError, Source};
+use picha_core::database::{Database, DatabaseError, Source};
 use relm4::{
     FactorySender, RelmWidgetExt, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent},
@@ -95,18 +95,14 @@ impl SourceRow {
 
 /// Reads the saved sources. This also looks at each folder, which can take a while on a network drive.
 pub fn load() -> Result<Vec<SourceRow>, DatabaseError> {
-    rows(&open_database()?)
+    rows(&Database::open_default()?)
 }
 
 /// Saves a source, and returns the new list.
 pub fn add(source: &Source) -> Result<Vec<SourceRow>, DatabaseError> {
-    let database = open_database()?;
+    let database = Database::open_default()?;
     database.add_source(source)?;
     rows(&database)
-}
-
-pub fn open_database() -> Result<Database, DatabaseError> {
-    Database::open(&database::default_path()?)
 }
 
 fn rows(database: &Database) -> Result<Vec<SourceRow>, DatabaseError> {

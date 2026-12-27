@@ -6,7 +6,7 @@ use jiff::ZonedDateTime;
 use picha_core::{
     CancellationToken,
     config::{self, Config},
-    database::{self, Database},
+    database::Database,
     import::{ImportEvent, SkipReason, Summary, import, preview},
 };
 
@@ -16,7 +16,7 @@ use crate::output::Output;
 /// done.
 pub fn run(source: &Path, is_dry_run: bool, is_verbose: bool) -> anyhow::Result<Summary> {
     let import_folder = Config::load(&config::default_path()?)?.import_folder()?;
-    let database = Database::open(&database::default_path()?)?;
+    let database = Database::open_default()?;
     let now = ZonedDateTime::now();
     let mut output = Output::new(is_verbose);
     // Ctrl+C stops the whole program instead.

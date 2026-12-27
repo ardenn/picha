@@ -85,6 +85,15 @@ pub fn default_path() -> Result<PathBuf, DatabaseError> {
 }
 
 impl Database {
+    /// Opens the database of the user, at [`default_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user has no home folder, or for any of the reasons [`Database::open`] does.
+    pub fn open_default() -> Result<Self, DatabaseError> {
+        Self::open(&default_path()?)
+    }
+
     /// Opens the database at `path`, creating it if needed, and brings its tables up to date.
     ///
     /// # Errors

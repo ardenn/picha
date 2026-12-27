@@ -13,8 +13,6 @@ use relm4::adw;
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use crate::sources::open_database;
-
 /// How many thumbnails are made at once. Each can take 100 MB of memory while it is being made.
 const MAX_WORKERS: usize = 4;
 
@@ -114,7 +112,7 @@ impl Queue {
 }
 
 fn work(shared: &Shared) {
-    let database = open_database().ok();
+    let database = Database::open_default().ok();
     let thumbs = thumbnail::default_folder();
     loop {
         let request = wait_for_request(shared);

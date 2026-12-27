@@ -10,7 +10,7 @@ use picha_core::{
     ServerId,
     config::{self, Config, ConfigError, ServerConfig},
     connection::Connection,
-    database::{DatabaseError, Source},
+    database::{Database, DatabaseError, Source},
     servers::{ServerError, remove_server, rename_server, set_default_server},
 };
 use relm4::{
@@ -25,7 +25,6 @@ use self::{
 use crate::{
     folder_chooser::choose_folder,
     server_form::{self, ServerForm},
-    sources::open_database,
     toast,
 };
 
@@ -60,6 +59,12 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum CommandOutput {
+    SourceRenamed(Result<(), DatabaseError>),
+    /// The source with this folder was removed, or couldn't be.
+    SourceRemoved {
+        folder: PathBuf,
+        result: Result<(), DatabaseError>,
+    },
     /// The server was removed, or couldn't be.
     ServerRemoved {
         id: ServerId,
@@ -195,12 +200,10 @@ impl Component for Preferences {
                     Err(error) => show_error(root, error),
                 }
             }
-            Input::Rename(source) => match rename(&source) {
-                Ok(()) => {
-                    let _ = sender.output(Output::Sources);
-                }
-                Err(error) => show_error(root, error),
-            },
+            // Changing the database may have to wait for something else that is writing to it.
+            Input::Rename(source) => {
+                sender.spawn_oneshot_command(move || CommandOutput::SourceRenamed(rename(&source)));
+            }
             Input::AskToRemove(source) => {
                 let detail = "Its files stay where they are, and so does everything you have imported from it.";
                 let name = source.name.clone();
@@ -208,13 +211,13 @@ impl Component for Preferences {
                     sender.input(Input::Remove(source.clone()));
                 });
             }
-            Input::Remove(source) => match remove(&source) {
-                Ok(()) => {
-                    self.remove_entry(&source.folder);
-                    let _ = sender.output(Output::Sources);
+            Input::Remove(source) => sender.spawn_oneshot_command(move || {
+                let result = remove(&source);
+                CommandOutput::SourceRemoved {
+                    folder: source.folder,
+                    result,
                 }
-                Err(error) => show_error(root, error),
-            },
+            }),
             Input::AddServer => {
                 let form = ServerForm::builder().launch(String::new()).forward(
                     sender.input_sender(),
@@ -242,13 +245,28 @@ impl Component for Preferences {
         sender: ComponentSender<Self>,
         root: &Self::Root,
     ) {
-        let CommandOutput::ServerRemoved { id, result } = output;
-        match result {
-            Ok(()) => {
+        match output {
+            CommandOutput::SourceRenamed(Ok(())) => {
+                let _ = sender.output(Output::Sources);
+            }
+            CommandOutput::SourceRemoved {
+                folder,
+                result: Ok(()),
+            } => {
+                self.remove_entry(&folder);
+                let _ = sender.output(Output::Sources);
+            }
+            CommandOutput::ServerRemoved { id, result: Ok(()) } => {
                 self.remove_server_entry(&id);
                 let _ = sender.output(Output::ServerRemoved(id));
             }
-            Err(error) => show_error(root, error),
+            CommandOutput::SourceRenamed(Err(error))
+            | CommandOutput::SourceRemoved {
+                result: Err(error), ..
+            } => show_error(root, error),
+            CommandOutput::ServerRemoved {
+                result: Err(error), ..
+            } => show_error(root, error),
         }
     }
 }
@@ -400,11 +418,11 @@ fn save_import_folder(config_path: &Path, folder: &Path) -> Result<(), ConfigErr
 }
 
 fn rename(source: &Source) -> Result<(), DatabaseError> {
-    open_database()?.rename_source(&source.folder, &source.name)
+    Database::open_default()?.rename_source(&source.folder, &source.name)
 }
 
 fn remove(source: &Source) -> Result<(), DatabaseError> {
-    open_database()?.remove_source(&source.folder)
+    Database::open_default()?.remove_source(&source.folder)
 }
 
 #[cfg(test)]

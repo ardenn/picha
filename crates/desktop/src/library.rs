@@ -7,7 +7,7 @@ use std::{
 };
 
 use adw::{glib, prelude::*};
-use picha_core::{ServerId, library, media::MediaKind, scan::MediaFile};
+use picha_core::{ServerId, database::Database, library, media::MediaKind, scan::MediaFile};
 use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, adw,
     binding::BoolBinding,
@@ -15,7 +15,7 @@ use relm4::{
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
 
-use crate::{sources::open_database, thumbnails::Thumbnails};
+use crate::thumbnails::Thumbnails;
 
 /// The width and height of the space for each photo, in pixels before any scaling of the screen.
 const TILE_SIZE: i32 = 140;
@@ -223,7 +223,7 @@ impl Library {
 /// Lists what is in `folder`, and looks up which of it is in Immich.
 fn list(folder: &Path, server: Option<&ServerId>) -> Vec<ListedFile> {
     // The window reports a problem with the database when it reads the sources. Until then there are just no badges.
-    let database = open_database().ok();
+    let database = Database::open_default().ok();
     let is_in_immich = |file: &MediaFile| {
         let (Some(database), Some(server)) = (&database, server) else {
             return false;

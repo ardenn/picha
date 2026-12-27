@@ -8,7 +8,7 @@ use picha_core::{
     CancellationToken, ServerId,
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
-    database::{DatabaseError, Source},
+    database::{Database, DatabaseError, Source},
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
     sync::{self, Records, SyncError, SyncEvent, sync},
@@ -953,7 +953,7 @@ fn run_import(
     cancel: &CancellationToken,
     output: &Sender<CommandOutput>,
 ) -> Result<import::Summary, ImportError> {
-    let database = sources::open_database()?;
+    let database = Database::open_default()?;
     let now = ZonedDateTime::now();
     import(&database, source, import_folder, &now, cancel, |event| {
         output.emit(CommandOutput::ImportEvent(event));
@@ -972,7 +972,7 @@ async fn run_sync(
         output.emit(CommandOutput::NothingToSync);
         return;
     }
-    let records = match sources::open_database() {
+    let records = match Database::open_default() {
         Ok(database) => Records { database, server },
         Err(error) => {
             output.emit(CommandOutput::SyncEnded(Err(error.into())));
