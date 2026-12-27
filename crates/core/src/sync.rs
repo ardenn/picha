@@ -61,6 +61,15 @@ pub enum FileError {
     Upload { path: PathBuf, source: ImmichError },
 }
 
+/// Why the whole sync stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("could not open the folder {}", path.display())]
+    Folder { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Server(#[from] ImmichError),
+}
+
 /// How many files ended each way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -75,12 +84,18 @@ pub struct Summary {
 ///
 /// # Errors
 ///
-/// Returns an error if the server can't be asked which files it has. Problems with single files are sent as events.
+/// Returns an error if `folder` isn't there, or if the server can't be asked which files it has. Problems with single
+/// files are sent as events.
 pub async fn sync(
     client: &Client,
     folder: &Path,
     events: Sender<SyncEvent>,
-) -> Result<Summary, ImmichError> {
+) -> Result<Summary, SyncError> {
+    // The scan would report this as one file that failed.
+    if let Err(source) = fs::metadata(folder).await {
+        let path = folder.to_owned();
+        return Err(SyncError::Folder { path, source });
+    }
     let mut progress = Progress {
         events,
         summary: Summary::default(),
@@ -380,6 +395,9 @@ mod tests {
         let folder = folder_with(&[("a.jpg", "a")]);
         let (sender, _receiver) = mpsc::channel(100);
         let result = sync(&client("http://127.0.0.1:1"), folder.path(), sender).await;
-        assert!(matches!(result, Err(ImmichError::Network(_))));
+        assert!(matches!(
+            result,
+            Err(SyncError::Server(ImmichError::Network(_)))
+        ));
     }
 }

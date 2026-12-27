@@ -11,7 +11,7 @@ use picha_core::{
     database::{DatabaseError, Source},
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
-    sync::{self, SyncEvent, sync},
+    sync::{self, SyncError, SyncEvent, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -137,7 +137,7 @@ pub enum TaskMessage {
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
     SyncEvent(SyncEvent),
-    SyncFinished(Result<sync::Summary, ImmichError>),
+    SyncFinished(Result<sync::Summary, SyncError>),
     ImportEvent(ImportEvent),
     ImportFinished {
         /// The name of the source.
