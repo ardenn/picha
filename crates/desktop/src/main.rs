@@ -7,6 +7,7 @@ mod library;
 mod preferences;
 mod progress;
 mod server_form;
+mod source_page;
 mod sources;
 mod thumbnails;
 

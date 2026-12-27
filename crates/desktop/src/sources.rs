@@ -25,51 +25,41 @@ pub enum Input {
     JobChanged(Option<Job>),
 }
 
-#[derive(Debug)]
-pub enum Output {
-    /// Import from this source.
-    Import(Source),
-}
-
 #[relm4::factory(pub)]
 impl FactoryComponent for SourceRow {
     type Init = Self;
     type Input = Input;
-    type Output = Output;
+    type Output = ();
     type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
+    type ParentWidget = gtk::ListBox;
 
     view! {
-        // A list row with a title and subtitle, and room for widgets at either end.
-        adw::ActionRow {
-            // Otherwise an `&` in a name would be read as markup.
-            set_use_markup: false,
-            set_title: &self.source.name,
-            set_subtitle: &self.subtitle(),
-            set_sensitive: self.is_available,
+        gtk::Box {
+            set_spacing: 12,
 
-            add_prefix = &gtk::Image {
+            gtk::Image {
                 set_icon_name: Some("folder-symbolic"),
             },
 
-            add_suffix = &gtk::Spinner {
-                set_margin_horizontal: 12,
+            gtk::Label {
+                set_label: &self.source.name,
+                set_xalign: 0.0,
+                set_hexpand: true,
+                set_ellipsize: gtk::pango::EllipsizeMode::End,
+                set_class_active: ("dim-label", !self.is_available),
+            },
+
+            gtk::Label {
+                set_label: "Not connected",
+                add_css_class: "caption",
+                add_css_class: "dim-label",
+                set_visible: !self.is_available,
+            },
+
+            gtk::Spinner {
                 set_spinning: true,
                 #[watch]
                 set_visible: self.is_importing(),
-            },
-
-            add_suffix = &gtk::Button {
-                set_label: "Import",
-                set_valign: gtk::Align::Center,
-                #[watch]
-                set_visible: !self.is_importing(),
-                #[watch]
-                set_sensitive: self.job.is_none(),
-                connect_clicked[sender, source = self.source.clone()] => move |_| {
-                    // Only fails if the window has been closed.
-                    let _ = sender.output(Output::Import(source.clone()));
-                },
             },
         }
     }
@@ -86,16 +76,8 @@ impl FactoryComponent for SourceRow {
 }
 
 impl SourceRow {
-    fn is_importing(&self) -> bool {
+    pub fn is_importing(&self) -> bool {
         self.job == Some(Job::Import(self.source.folder.clone()))
-    }
-
-    fn subtitle(&self) -> String {
-        if self.is_available {
-            self.source.folder.display().to_string()
-        } else {
-            "Not connected".to_owned()
-        }
     }
 }
 
@@ -146,7 +128,7 @@ mod tests {
         let rows = rows(&database).unwrap();
         let row = |folder: &Path| rows.iter().find(|row| row.source.folder == folder).unwrap();
 
-        assert_eq!(row(root.path()).subtitle(), root.path().to_str().unwrap());
-        assert_eq!(row(&missing).subtitle(), "Not connected");
+        assert!(row(root.path()).is_available);
+        assert!(!row(&missing).is_available);
     }
 }
