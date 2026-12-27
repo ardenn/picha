@@ -56,7 +56,7 @@ impl Progress {
                 }
                 self.finished += 1;
             }
-            ImportEvent::Imported { .. } => self.finished += 1,
+            ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => self.finished += 1,
             ImportEvent::Failed { error } => self.failed(error),
         }
     }

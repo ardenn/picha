@@ -32,6 +32,9 @@ enum Command {
     Import {
         /// Folder to import from, including its subfolders.
         folder: PathBuf,
+        /// Work out what would be imported, without copying anything. Add `--verbose` to list the files.
+        #[arg(long)]
+        dry_run: bool,
         /// List every file, and what happened to it.
         #[arg(short, long)]
         verbose: bool,
@@ -84,9 +87,11 @@ enum ServerCommand {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Import { folder, verbose }) => {
-            Ok(exit_code(import::run(&folder, verbose)?.failed))
-        }
+        Some(Command::Import {
+            folder,
+            dry_run,
+            verbose,
+        }) => Ok(exit_code(import::run(&folder, dry_run, verbose)?.failed)),
         Some(Command::Sync {
             folder,
             server,

@@ -75,33 +75,53 @@ fn imports_only_what_is_new() {
 }
 
 #[test]
-fn lists_files_only_when_verbose() {
-    let text = |arguments: &[&str]| {
-        let output = picha(home_with_card().path(), arguments);
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let verbose = text(&["import", "card", "--verbose"]);
-    assert!(verbose.contains("/a.jpg to "), "{verbose}");
-    assert!(
-        verbose.contains("/b.jpg: the same as another file"),
-        "{verbose}"
+fn a_dry_run_copies_nothing() {
+    let home = home_with_card();
+    let output = picha(home.path(), &["import", "--dry-run", "card"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        last_line(&output),
+        "2 would be imported, 1 skipped, 0 failed"
     );
-    assert!(!text(&["import", "card"]).contains(".jpg"));
+    assert!(!home.path().join("Imported").exists());
+
+    let import = picha(home.path(), &["import", "card"]);
+    assert_eq!(last_line(&import), "2 imported, 1 skipped, 0 failed");
 }
 
 #[test]
-fn an_import_carries_on_when_nobody_reads_its_output() {
+fn lists_files_only_when_verbose() {
     let home = home_with_card();
-    let mut child = command(home.path(), &["import", "card"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Closes this end of the pipe, as `head` does once it has enough lines.
-    drop(child.stdout.take());
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = |arguments: &[&str]| {
+        let output = picha(home.path(), arguments);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for command in [&["import", "--dry-run", "card"][..], &["import", "card"]] {
+        let verbose = text(&[command, &["--verbose"]].concat());
+        assert!(verbose.contains("/a.jpg to "), "{verbose}");
+        assert!(
+            verbose.contains("/b.jpg: the same as another file"),
+            "{verbose}"
+        );
+        assert!(!text(command).contains(".jpg"));
+    }
+}
+
+#[test]
+fn a_closed_output_ends_a_dry_run_but_not_an_import() {
+    let home = home_with_card();
+    for arguments in [&["import", "--dry-run", "card"][..], &["import", "card"]] {
+        let mut child = command(home.path(), arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Closes this end of the pipe, as `head` does once it has enough lines.
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
     let again = picha(home.path(), &["import", "card"]);
     assert_eq!(last_line(&again), "0 imported, 3 skipped, 0 failed");
 }

@@ -7,32 +7,51 @@ use picha_core::{
     CancellationToken,
     config::{self, Config},
     database::{self, Database},
-    import::{ImportEvent, SkipReason, Summary, import},
+    import::{ImportEvent, SkipReason, Summary, import, preview},
 };
 
 use crate::output::Output;
 
-/// Imports what is new in `source`. This blocks until it is done.
-pub fn run(source: &Path, is_verbose: bool) -> anyhow::Result<Summary> {
+/// Imports what is new in `source`, or only works out what that would do if this is a dry run. This blocks until it is
+/// done.
+pub fn run(source: &Path, is_dry_run: bool, is_verbose: bool) -> anyhow::Result<Summary> {
     let import_folder = Config::load(&config::default_path()?)?.import_folder()?;
     let database = Database::open(&database::default_path()?)?;
     let now = ZonedDateTime::now();
     let mut output = Output::new(is_verbose);
     // Ctrl+C stops the whole program instead.
-    let never_cancelled = CancellationToken::new();
+    let cancel = CancellationToken::new();
 
-    output.line(format_args!("Importing into {}", import_folder.display()));
-    let summary = import(
-        &database,
-        source,
-        &import_folder,
-        &now,
-        &never_cancelled,
-        |event| show(&mut output, event),
-    )?;
+    let folder = import_folder.display();
+    if is_dry_run {
+        output.line(format_args!(
+            "Previewing an import into {folder}. Nothing will be copied."
+        ));
+    } else {
+        output.line(format_args!("Importing into {folder}"));
+    }
+    let on_event = |event| {
+        show(&mut output, event);
+        // An import is still worth finishing if nobody reads the output, but a preview isn't.
+        if is_dry_run && output.is_broken() {
+            cancel.cancel();
+        }
+    };
+    let summary = if is_dry_run {
+        preview(&database, source, &import_folder, &now, &cancel, on_event)?
+    } else {
+        import(&database, source, &import_folder, &now, &cancel, on_event)?
+    };
     output.line(format_args!(
-        "{} imported, {} skipped, {} failed",
-        summary.imported, summary.skipped, summary.failed
+        "{} {}, {} skipped, {} failed",
+        summary.imported,
+        if is_dry_run {
+            "would be imported"
+        } else {
+            "imported"
+        },
+        summary.skipped,
+        summary.failed
     ));
     output.finish()?;
     Ok(summary)
@@ -46,6 +65,14 @@ fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
         ImportEvent::Imported { from, to } => {
             output.detail(format_args!(
                 "Imported {} to {}",
+                from.display(),
+                to.display()
+            ));
+            output.file_finished();
+        }
+        ImportEvent::Planned { from, to } => {
+            output.detail(format_args!(
+                "Would import {} to {}",
                 from.display(),
                 to.display()
             ));

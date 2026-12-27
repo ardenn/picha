@@ -20,7 +20,7 @@ use crate::{
 };
 
 pub use plan::PlanError;
-use plan::{check_overlap, group_into_sets, plan_set};
+use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set};
 
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
@@ -37,6 +37,11 @@ pub enum ImportEvent {
         path: PathBuf,
     },
     Imported {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// In a preview: what an import would do with this file.
+    Planned {
         from: PathBuf,
         to: PathBuf,
     },
@@ -85,6 +90,7 @@ pub enum ImportError {
 /// How many files ended each way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// In a preview, how many would be.
     pub imported: usize,
     pub skipped: usize,
     pub failed: usize,
@@ -105,6 +111,59 @@ pub struct Summary {
 /// Returns an error if `source` isn't there, if one folder is inside the other, if the import folder can't be read, or
 /// if the database fails. Problems with single files are sent as events.
 pub fn import(
+    database: &Database,
+    source: &Path,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    cancel: &CancellationToken,
+    on_event: impl FnMut(ImportEvent),
+) -> Result<Summary, ImportError> {
+    run(
+        Mode::Import,
+        database,
+        source,
+        import_folder,
+        now,
+        cancel,
+        on_event,
+    )
+}
+
+/// Works out what [`import`] would do, without copying anything or recording it as imported.
+///
+/// Files are read as they would be for an import, and their checksums are saved, so an import afterwards doesn't have
+/// to check them again. It can still choose other names, if the day or the import folder has changed by then.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`import`].
+pub fn preview(
+    database: &Database,
+    source: &Path,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    cancel: &CancellationToken,
+    on_event: impl FnMut(ImportEvent),
+) -> Result<Summary, ImportError> {
+    run(
+        Mode::Preview,
+        database,
+        source,
+        import_folder,
+        now,
+        cancel,
+        on_event,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Import,
+    Preview,
+}
+
+fn run(
+    mode: Mode,
     database: &Database,
     source: &Path,
     import_folder: &Path,
@@ -133,6 +192,7 @@ pub fn import(
 
     let files = find_files(&source, &mut progress);
     let mut checksums = HashSet::new();
+    let mut names = HashSet::new();
     for (stem, set) in group_into_sets(files) {
         if progress.should_stop() {
             break;
@@ -145,33 +205,43 @@ pub fn import(
         if progress.should_stop() {
             break;
         }
-        for copy in plan_set(&source, import_folder, now.date(), &stem, new)? {
-            let path = copy.from.clone();
-            progress.report(ImportEvent::Importing { path });
-            let event = match import_file(&copy.from, &copy.to) {
-                Ok(checksum) => {
-                    if MediaKind::from_path(&copy.from) != Some(MediaKind::Sidecar) {
-                        let import_path = copy.to.strip_prefix(import_folder).unwrap_or(&copy.to);
-                        database.record_import(
-                            &checksum,
-                            &copy.from,
-                            import_path,
-                            now.timestamp(),
-                        )?;
-                    }
-                    ImportEvent::Imported {
-                        from: copy.from,
-                        to: copy.to,
-                    }
+        for copy in plan_set(&source, import_folder, now.date(), &stem, new, &mut names)? {
+            let event = match mode {
+                Mode::Import => {
+                    let path = copy.from.clone();
+                    progress.report(ImportEvent::Importing { path });
+                    import_and_record(database, import_folder, now, copy)?
                 }
-                Err(error) => ImportEvent::Failed {
-                    error: error.into(),
+                Mode::Preview => ImportEvent::Planned {
+                    from: copy.from,
+                    to: copy.to,
                 },
             };
             progress.report(event);
         }
     }
     Ok(progress.summary)
+}
+
+/// Returns how it went, as an event to report. Only a problem with the database is an error.
+fn import_and_record(
+    database: &Database,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    PlannedCopy { from, to }: PlannedCopy,
+) -> Result<ImportEvent, DatabaseError> {
+    let checksum = match import_file(&from, &to) {
+        Ok(checksum) => checksum,
+        Err(error) => {
+            let error = error.into();
+            return Ok(ImportEvent::Failed { error });
+        }
+    };
+    if MediaKind::from_path(&from) != Some(MediaKind::Sidecar) {
+        let import_path = to.strip_prefix(import_folder).unwrap_or(&to);
+        database.record_import(&checksum, &from, import_path, now.timestamp())?;
+    }
+    Ok(ImportEvent::Imported { from, to })
 }
 
 /// Sends events and keeps count of the outcomes.
@@ -184,7 +254,9 @@ struct Progress<'a, F> {
 impl<F: FnMut(ImportEvent)> Progress<'_, F> {
     fn report(&mut self, event: ImportEvent) {
         match event {
-            ImportEvent::Imported { .. } => self.summary.imported += 1,
+            ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => {
+                self.summary.imported += 1;
+            }
             ImportEvent::Skipped { .. } => self.summary.skipped += 1,
             ImportEvent::Failed { .. } => self.summary.failed += 1,
             ImportEvent::Found { .. }
@@ -343,6 +415,7 @@ mod tests {
                 ImportEvent::Hashing { path } => format!("hashing {}", name(path)),
                 ImportEvent::Importing { path } => format!("importing {}", name(path)),
                 ImportEvent::Imported { to, .. } => format!("imported {}", name(to)),
+                ImportEvent::Planned { to, .. } => format!("planned {}", name(to)),
                 ImportEvent::Skipped { path, reason } => {
                     format!("skipped {}: {reason:?}", name(path))
                 }
@@ -562,6 +635,40 @@ mod tests {
         assert_eq!(result, summary(0, 1, 1));
         assert!(events.contains(&"skipped card/a.jpg: AlreadyImported".to_owned()));
         assert!(events.contains(&"failed: could not read /card/b.jpg".to_owned()));
+    }
+
+    #[test]
+    fn a_preview_matches_the_import_but_changes_nothing() {
+        let setup = Setup::new(&[
+            ("100CANON/IMG_1.JPG", "one"),
+            // Goes to the same place as the one above, so it gets a number.
+            ("DCIM/100CANON/IMG_1.JPG", "two"),
+            ("DCIM/100CANON/IMG_1.xmp", "edits"),
+            ("DCIM/100CANON/IMG_2.JPG", "one"),
+        ]);
+        let now: ZonedDateTime = "2026-12-26T12:00[Africa/Nairobi]".parse().unwrap();
+        let mut planned = Vec::new();
+        let result = preview(
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &now,
+            &CancellationToken::new(),
+            |event| planned.push(setup.describe(&event)),
+        );
+        assert_eq!(result.unwrap(), summary(3, 1, 0));
+        assert!(!setup.photos().exists());
+
+        let (result, events) = setup.import("2026-12-26");
+        assert_eq!(result, summary(3, 1, 0));
+        let is_result = |event: &String| !event.starts_with("importing ");
+        let imported: Vec<_> = events.into_iter().filter(is_result).collect();
+        let planned: Vec<_> = planned
+            .iter()
+            .map(|event| event.replace("planned ", "imported "))
+            .collect();
+        assert_eq!(planned, imported);
+        assert!(planned.contains(&"imported photos/2026-12-26/100CANON/IMG_1-2.xmp".to_owned()));
     }
 
     #[test]

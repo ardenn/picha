@@ -101,6 +101,11 @@ impl<O: Write, E: Write> Output<O, E> {
         }
     }
 
+    /// Whether what is printed no longer gets anywhere.
+    pub fn is_broken(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// Returns an error if some lines couldn't be written, unless that was because nobody was reading them any more, as
     /// with `| head`.
     pub fn finish(mut self) -> anyhow::Result<()> {
@@ -184,6 +189,7 @@ mod tests {
         let finish = |kind| {
             let mut output = Output::to(Broken(kind), Vec::new(), false, false);
             output.line(format_args!("Done"));
+            assert!(output.is_broken());
             output.finish()
         };
         finish(ErrorKind::BrokenPipe).unwrap();

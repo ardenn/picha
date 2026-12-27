@@ -1,7 +1,7 @@
 //! Working out where imported files go.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     io::{self, ErrorKind},
@@ -51,8 +51,8 @@ pub(super) fn group_into_sets(
 /// Works out where the files of one set should be copied to, without copying anything. `stem` is the path they share.
 ///
 /// They go in a folder named after `date`, and keep their path within `source`, apart from a leading `DCIM`. If any of
-/// their names is taken, they all get the same number. Only files that are already there count as taken, so each set
-/// has to be copied before the next is planned.
+/// their names is taken, they all get the same number. A name is taken if it is on disk, or in `given`, which holds the
+/// names given to other sets. Those of this set are added to it.
 ///
 /// # Errors
 ///
@@ -63,6 +63,7 @@ pub(super) fn plan_set(
     date: Date,
     stem: &Path,
     files: Vec<PathBuf>,
+    given: &mut HashSet<PathBuf>,
 ) -> Result<Vec<PlannedCopy>, PlanError> {
     let Ok(relative) = stem.strip_prefix(source) else {
         return Err(PlanError::OutsideSource(stem.to_owned()));
@@ -71,15 +72,15 @@ pub(super) fn plan_set(
         .join(date.to_string())
         .join(relative.strip_prefix(CAMERA_ROOT).unwrap_or(relative));
     let extensions: Vec<_> = files.iter().map(|file| split_extension(file).1).collect();
-    let target = free_name(&target, &extensions)?;
+    let target = free_name(&target, &extensions, given)?;
 
-    let copies = files.into_iter().zip(extensions);
-    Ok(copies
-        .map(|(from, extension)| PlannedCopy {
-            from,
-            to: append(&target, extension),
-        })
-        .collect())
+    let mut copies = Vec::new();
+    for (from, extension) in files.into_iter().zip(extensions) {
+        let to = append(&target, extension);
+        given.insert(to.clone());
+        copies.push(PlannedCopy { from, to });
+    }
+    Ok(copies)
 }
 
 /// Splits `IMG_1.JPG` into `IMG_1` and `.JPG`. A sidecar can be named after the whole file, so `IMG_1.JPG.xmp` becomes
@@ -108,19 +109,28 @@ fn append(path: &Path, suffix: impl AsRef<OsStr>) -> PathBuf {
 }
 
 /// Returns `target`, with a number added if any of its files would replace another.
-fn free_name(target: &Path, extensions: &[OsString]) -> Result<PathBuf, PlanError> {
+fn free_name(
+    target: &Path,
+    extensions: &[OsString],
+    given: &HashSet<PathBuf>,
+) -> Result<PathBuf, PlanError> {
     let mut candidate = target.to_owned();
     let mut number = 2;
-    while is_any_taken(&candidate, extensions)? {
+    while is_any_taken(&candidate, extensions, given)? {
         candidate = append(target, format!("-{number}"));
         number += 1;
     }
     Ok(candidate)
 }
 
-fn is_any_taken(target: &Path, extensions: &[OsString]) -> Result<bool, PlanError> {
+fn is_any_taken(
+    target: &Path,
+    extensions: &[OsString],
+    given: &HashSet<PathBuf>,
+) -> Result<bool, PlanError> {
     for extension in extensions {
-        if is_on_disk(&append(target, extension))? {
+        let path = append(target, extension);
+        if given.contains(&path) || is_on_disk(&path)? {
             return Ok(true);
         }
     }
@@ -209,8 +219,7 @@ mod tests {
             fs::write(path, "data").unwrap();
         }
 
-        /// Plans to import these files from the card, and returns where each goes within the dated folder. An empty
-        /// file is put there, as if it had been copied.
+        /// Plans to import these files from the card, and returns where each goes within the dated folder.
         fn plan(&self, files: &[&str]) -> Vec<(String, String)> {
             let card = self.card();
             let dated_folder = self.photos().join("2026-12-26");
@@ -219,14 +228,14 @@ mod tests {
                 path.to_str().unwrap().to_owned()
             };
             let mut planned = Vec::new();
+            let mut given = HashSet::new();
             for (stem, set) in group_into_sets(files.iter().map(|file| media_file(card.join(file))))
             {
                 let paths = set.into_iter().map(|file| file.path).collect();
                 let day = date(2026, 12, 26);
-                for copy in plan_set(&card, &self.photos(), day, &stem, paths).unwrap() {
-                    let to = text(&copy.to, &dated_folder);
-                    self.already_imported(&to);
-                    planned.push((text(&copy.from, &card), to));
+                for copy in plan_set(&card, &self.photos(), day, &stem, paths, &mut given).unwrap()
+                {
+                    planned.push((text(&copy.from, &card), text(&copy.to, &dated_folder)));
                 }
             }
             planned
@@ -341,6 +350,7 @@ mod tests {
             date(2026, 12, 26),
             Path::new("/elsewhere/a"),
             vec!["/elsewhere/a.jpg".into()],
+            &mut HashSet::new(),
         )
         .unwrap_err();
         assert_eq!(
