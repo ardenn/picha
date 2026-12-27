@@ -83,7 +83,8 @@ pub struct Summary {
 
 /// Uploads the files in `folder` that Immich doesn't have yet, one at a time.
 ///
-/// Cancelling stops it before the next file.
+/// Cancelling stops it straight away, even during an upload. That file is left for the next sync, which skips it if the
+/// server got all of it after all.
 ///
 /// Takes ownership of `events` so that the channel closes when the sync ends, which tells the receiver to stop waiting.
 ///
@@ -130,7 +131,16 @@ pub async fn sync(
         progress
             .report(SyncEvent::Uploading { path: path.clone() })
             .await;
-        let event = match upload(client, &file, checksum).await {
+        let result = tokio::select! {
+            // Checked first, as an upload that has just finished should still be counted.
+            biased;
+            result = upload(client, &file, checksum) => result,
+            () = cancel.cancelled() => {
+                progress.summary.is_cancelled = true;
+                break;
+            }
+        };
+        let event = match result {
             Ok(UploadStatus::Created) => SyncEvent::Uploaded { path },
             // Happens when the folder holds two copies of the same new file.
             Ok(UploadStatus::Duplicate) => SyncEvent::Skipped {
@@ -265,6 +275,8 @@ async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stat
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -441,16 +453,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_leaves_the_rest_for_the_next_sync() {
+    async fn cancelling_ends_the_upload_in_progress() {
         let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
         let server = server_with(&[]).await;
-        answer_upload(&server, "jpg", uploaded_as("created")).await;
+        let never = Duration::from_hours(1);
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        answer_upload(&server, "b.jpg", uploaded_as("created").set_delay(never)).await;
 
         let cancel = CancellationToken::new();
         let (sender, mut receiver) = mpsc::channel(1);
         let cancel_on_upload = async {
             while let Some(event) = receiver.recv().await {
-                if matches!(event, SyncEvent::Uploading { .. }) {
+                if matches!(event, SyncEvent::Uploading { path } if path.ends_with("b.jpg")) {
                     cancel.cancel();
                 }
             }

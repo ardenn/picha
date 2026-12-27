@@ -288,7 +288,7 @@ impl Component for App {
                                 },
 
                                 gtk::Button {
-                                    // It can take a while, as the file in progress is finished first.
+                                    // It can take a while, as an import finishes the files in progress first.
                                     #[watch]
                                     set_label: if model.cancel.is_cancelled() { "Stopping…" } else { "Cancel" },
                                     #[watch]

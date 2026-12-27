@@ -24,7 +24,8 @@ services:
     env_file:
       - .env
     environment:
-      # Only the API: no thumbnails, no metadata read from photos, and no machine learning. To have the first two:
+      # Only the API: no thumbnails, no metadata read from photos, and no machine learning. Uploads that are cut off
+      # also stay on disk, which matters for large files. To have all but machine learning:
       # IMMICH_WORKERS_INCLUDE=api,microservices podman compose up -d
       IMMICH_WORKERS_INCLUDE: ${IMMICH_WORKERS_INCLUDE:-api}
     ports:

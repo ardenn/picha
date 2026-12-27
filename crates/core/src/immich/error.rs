@@ -26,6 +26,10 @@ pub enum ImmichError {
     Refused { status: StatusCode, message: String },
     #[error("the server sent a reply Picha doesn't understand")]
     UnexpectedReply(#[source] reqwest::Error),
+    #[error("the upload stopped moving")]
+    Stalled,
+    #[error("the server got the whole file, but didn't answer")]
+    NoAnswer,
     /// Also covers a file that becomes unreadable during its upload.
     #[error("could not reach the server")]
     Network(#[source] reqwest::Error),

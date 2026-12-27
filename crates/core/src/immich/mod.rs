@@ -1,6 +1,7 @@
 //! Talking to an Immich server.
 
 mod error;
+mod stall;
 
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 
@@ -8,14 +9,17 @@ use jiff::Timestamp;
 
 pub use reqwest::Url;
 use reqwest::{
-    RequestBuilder, Response, StatusCode,
+    Body, RequestBuilder, Response, StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
-    multipart::Form,
+    multipart::{Form, Part},
     redirect,
 };
 use serde::{Deserialize, Serialize};
+use tokio::fs::File;
+use tokio_util::io::ReaderStream;
 
 pub use self::error::{AddressError, ImmichError};
+use self::stall::{Patience, WatchedFile, stalled};
 use crate::{hash::Checksum, scan::MediaFile};
 
 // `from_static` only accepts lowercase names. HTTP ignores their case.
@@ -24,6 +28,12 @@ const X_IMMICH_CHECKSUM: HeaderName = HeaderName::from_static("x-immich-checksum
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// For requests that send and receive a small amount of JSON.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const UPLOAD_PATIENCE: Patience = Patience {
+    sending: Duration::from_mins(1),
+    answer: Duration::from_mins(5),
+};
+/// How much of a file is read at a time during an upload: 64 KiB.
+const UPLOAD_CHUNK: usize = 64 * 1024;
 
 /// A connection to one Immich server as one user. Cloning is cheap: clones share the same connections.
 #[derive(Debug, Clone)]
@@ -31,6 +41,7 @@ pub struct Client {
     http: reqwest::Client,
     /// Without a trailing slash.
     api_url: String,
+    upload_patience: Patience,
 }
 
 /// The user an API key belongs to.
@@ -75,7 +86,11 @@ impl Client {
             .redirect(redirect::Policy::none())
             .build()?;
         let api_url = format!("{}/api", server.as_str().trim_end_matches('/'));
-        Ok(Self { http, api_url })
+        Ok(Self {
+            http,
+            api_url,
+            upload_patience: UPLOAD_PATIENCE,
+        })
     }
 
     /// Returns the user the API key belongs to, which also shows that the key works.
@@ -130,33 +145,45 @@ impl Client {
             .collect())
     }
 
-    /// Uploads a file, streaming it from disk. There is no time limit, as a large file can take hours.
+    /// Uploads a file, streaming it from disk. There is no overall time limit, as a large file can take
+    /// hours, but it fails if nothing moves for a while.
+    ///
+    /// Dropping the future ends the upload. The server may still have received the whole file by then.
     ///
     /// The server stores the modified time as the capture date only if the file's own metadata has none.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file can't be read, the server can't be reached or it refuses the file.
+    /// Returns an error if the file can't be read, the server can't be reached or stops responding, or it
+    /// refuses the file.
     pub async fn upload(
         &self,
         file: &MediaFile,
         checksum: Checksum,
     ) -> Result<Upload, ImmichError> {
         let modified = Timestamp::try_from(file.modified)?.to_string();
+        let opened = File::open(&file.path)
+            .await
+            .map_err(ImmichError::OpenFile)?;
+        let metadata = opened.metadata().await.map_err(ImmichError::OpenFile)?;
+        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let (watched, moved_receiver) = WatchedFile::new(opened);
+        let body = Body::wrap_stream(ReaderStream::with_capacity(watched, UPLOAD_CHUNK));
+        let part = Part::stream_with_length(body, metadata.len()).file_name(name.into_owned());
         let form = Form::new()
             .text("fileCreatedAt", modified.clone())
             .text("fileModifiedAt", modified)
-            .file("assetData", &file.path)
-            .await
-            .map_err(ImmichError::OpenFile)?;
+            .part("assetData", part);
         let request = self
             .http
             .post(format!("{}/assets", self.api_url))
             // Lets the server recognise a duplicate before receiving the file.
             .header(X_IMMICH_CHECKSUM, checksum.to_string())
             .multipart(form);
-        let upload = send(request).await?.json().await?;
-        Ok(upload)
+        tokio::select! {
+            result = async { Ok(send(request).await?.json().await?) } => result,
+            error = stalled(moved_receiver, self.upload_patience) => Err(error),
+        }
     }
 }
 
@@ -233,10 +260,19 @@ struct ErrorReply {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::UNIX_EPOCH};
+    use std::{
+        fs,
+        future::pending,
+        time::{Instant, UNIX_EPOCH},
+    };
 
     use serde_json::json;
     use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::sleep,
+    };
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, body_string_contains, header, method, path},
@@ -364,6 +400,75 @@ mod tests {
             status: UploadStatus::Created,
         };
         assert_eq!(upload, expected);
+    }
+
+    /// Uploads 40 MB, which is more than the network holds while nobody reads it, to a server that behaves like
+    /// `serve`.
+    async fn upload_to(serve: impl AsyncFnOnce(&mut TcpStream)) -> Result<Upload, ImmichError> {
+        let (_folder, mut file) = photo();
+        file.size = 40_000_000;
+        let contents = fs::File::create(&file.path).unwrap();
+        contents.set_len(file.size).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = client(&format!("http://{}", listener.local_addr().unwrap()));
+        client.upload_patience = Patience {
+            sending: Duration::from_millis(500),
+            answer: Duration::from_secs(1),
+        };
+        let server = async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            serve(&mut connection).await;
+            // Keeps the connection open.
+            pending::<()>().await;
+        };
+        let checksum = checksum_of("anything");
+        tokio::select! {
+            result = client.upload(&file, checksum) => result,
+            () = server => unreachable!("it never ends"),
+        }
+    }
+
+    /// Reads a request for as long as more of it arrives, in pieces with a pause after each.
+    async fn read_request(connection: &mut TcpStream, pause: Duration) {
+        let mut piece = vec![0; 1_000_000];
+        let mut received = 0;
+        while received < 40_000_000 {
+            received += connection.read(&mut piece).await.unwrap();
+            sleep(pause).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_an_upload_that_stops_moving() {
+        let result = upload_to(async |connection| {
+            connection.read_exact(&mut [0; 1000]).await.unwrap();
+        });
+        assert!(matches!(result.await, Err(ImmichError::Stalled)));
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_slow_upload_that_keeps_moving() {
+        let start = Instant::now();
+        let result = upload_to(async |connection| {
+            read_request(connection, Duration::from_millis(20)).await;
+            let body = r#"{"id":"a1","status":"created"}"#;
+            let answer = format!(
+                "HTTP/1.1 201 Created\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            connection.write_all(answer.as_bytes()).await.unwrap();
+        });
+        assert_eq!(result.await.unwrap().status, UploadStatus::Created);
+        assert!(start.elapsed() > Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_server_that_never_answers() {
+        let result = upload_to(async |connection| {
+            read_request(connection, Duration::ZERO).await;
+        });
+        assert!(matches!(result.await, Err(ImmichError::NoAnswer)));
     }
 
     #[tokio::test]
