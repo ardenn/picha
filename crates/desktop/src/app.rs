@@ -73,7 +73,7 @@ pub struct App {
     cancel: CancellationToken,
     /// How far the job that is running has got.
     percent: u8,
-    /// Shows messages that aren't about a job or the server.
+    /// Where messages are shown that aren't about a job or the server.
     toasts: adw::ToastOverlay,
     /// Why the sources couldn't be read, if the last attempt failed.
     sources_error: Option<String>,
@@ -187,6 +187,8 @@ pub enum Input {
     Import(Source),
     /// How far the job has got.
     Percent(u8),
+    /// Show a message. Sent by `toast::show` and `toast::show_error`.
+    Toast(toast::Message),
     Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
@@ -482,11 +484,10 @@ impl Component for App {
             sender.input_sender(),
             |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
         );
-        let toasts = adw::ToastOverlay::new();
         let import_folder = match import_folder() {
             Ok(folder) => Some(folder),
             Err(error) => {
-                toasts.add_toast(toast::error(error));
+                toast::show_error(error);
                 None
             }
         };
@@ -527,7 +528,7 @@ impl Component for App {
             job: None,
             cancel: CancellationToken::new(),
             percent: 0,
-            toasts,
+            toasts: adw::ToastOverlay::new(),
             sources_error: None,
         };
         model.look_up_server(&sender);
@@ -586,6 +587,7 @@ impl Component for App {
             Input::SourceNamed(source) => {
                 sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
+            Input::Toast(message) => self.toasts.add_toast(message.into_toast()),
             Input::Cancel => self.cancel.cancel(),
             Input::Percent(percent) => {
                 // The last one can arrive after the job has ended.
@@ -637,8 +639,7 @@ impl Component for App {
             CommandOutput::NothingToSync => {
                 self.set_job(None);
                 self.uploads_page.emit(uploads_page::Input::Clear);
-                self.toasts
-                    .add_toast(toast::message("Nothing has been imported yet"));
+                toast::show("Nothing has been imported yet");
             }
             CommandOutput::ImportEvent(event) => {
                 self.source_page
@@ -838,7 +839,7 @@ impl App {
     fn show_sources_error(&mut self, error: DatabaseError) {
         let text = Some(error.to_string());
         if self.sources_error != text {
-            self.toasts.add_toast(toast::error(error));
+            toast::show_error(error);
             self.sources_error = text;
         }
     }
@@ -851,8 +852,10 @@ impl App {
         window: &adw::ApplicationWindow,
     ) {
         if let Some(row) = self.sources.iter().find(|row| row.source.folder == folder) {
-            let text = format!("That folder is already added, as {}", row.source.name);
-            self.toasts.add_toast(toast::message(&text));
+            toast::show(format!(
+                "That folder is already added, as {}",
+                row.source.name
+            ));
             return;
         }
         let dialog = AddSource::builder()

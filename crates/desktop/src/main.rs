@@ -55,6 +55,7 @@ fn main() {
     RelmApp::from_app(app)
         // The arguments are already handled, and GTK would reject `--server`.
         .with_args(Vec::new())
+        .with_broker(&toast::WINDOW)
         .run::<App>(args.server);
 }
 

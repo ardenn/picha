@@ -387,8 +387,9 @@ fn ask_to_remove(
     question.present(Some(dialog));
 }
 
+/// Shows an error in the dialog itself, as it covers the toasts of the window.
 fn show_error(dialog: &adw::PreferencesDialog, error: impl Into<anyhow::Error>) {
-    dialog.add_toast(toast::error(error));
+    dialog.add_toast(toast::Message::from_error(error).into_toast());
 }
 
 /// Reads the settings again first, so that nothing changed since is lost.
