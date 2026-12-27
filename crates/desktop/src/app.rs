@@ -24,11 +24,15 @@ use crate::{
     folder_chooser::choose_folder,
     library::{self, Library},
     preferences::{self, Preferences, Settings},
-    progress::Progress,
     server_form::{self, ServerForm},
     source_page::{self, SourcePage},
     sources::{self, SourceRow},
+    uploads_page::{self, UploadsPage},
 };
+
+/// The positions of the rows in `App::pages_list`.
+const LIBRARY_ROW: i32 = 0;
+const UPLOADS_ROW: i32 = 1;
 
 pub struct App {
     /// On the welcome screen, which is shown instead of the rest while there is no server set up.
@@ -47,8 +51,9 @@ pub struct App {
     /// The grid of photos.
     library: Controller<Library>,
     source_page: Controller<SourcePage>,
-    /// Has a single row, which opens the library.
-    library_list: gtk::ListBox,
+    uploads_page: Controller<UploadsPage>,
+    /// The rows for the library and the uploads, in that order.
+    pages_list: gtk::ListBox,
     /// The page that is open.
     page: Page,
     /// What the pages were last told.
@@ -65,16 +70,17 @@ pub struct App {
     job: Option<Job>,
     /// Tells the job that is running to stop. Each job gets a new one.
     cancel: CancellationToken,
-    /// How far the import that is running has got.
-    import_percent: u8,
-    /// About the sync that is running, or the last one. The source's page has its own for an import.
-    progress: Progress,
+    /// How far the job that is running has got.
+    percent: u8,
+    /// A message that isn't about a job. Empty if there is none.
+    status: String,
 }
 
 /// What can be opened from the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
     Library,
+    Uploads,
     /// The source with this folder.
     Source(PathBuf),
 }
@@ -83,6 +89,8 @@ enum Page {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PageState {
     can_sync: bool,
+    /// The name of the server, once it can be used.
+    server: Option<String>,
     /// The source whose page is open.
     source: Option<SourceRow>,
     import_folder: Option<PathBuf>,
@@ -149,14 +157,15 @@ pub enum Input {
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
     ShowLibrary,
+    ShowUploads,
     /// Shows the source at this position in the list.
     ShowSource(i32),
     ChooseSource,
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source),
-    /// How far the import has got.
-    ImportPercent(u8),
+    /// How far the job has got.
+    Percent(u8),
     Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
@@ -175,9 +184,9 @@ pub enum CommandOutput {
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
     SyncEvent(SyncEvent),
-    SyncFinished(Result<sync::Summary, SyncError>),
+    SyncEnded(Result<sync::Summary, SyncError>),
     ImportEvent(ImportEvent),
-    ImportFinished(Result<import::Summary, ImportError>),
+    ImportEnded(Result<import::Summary, ImportError>),
 }
 
 #[relm4::component(pub)]
@@ -321,11 +330,14 @@ impl Component for App {
                                     },
 
                                     #[local_ref]
-                                    library_list -> gtk::ListBox {
+                                    pages_list -> gtk::ListBox {
                                         add_css_class: "navigation-sidebar",
                                         connect_row_selected[sender] => move |_, row| {
-                                            if row.is_some() {
-                                                sender.input(Input::ShowLibrary);
+                                            match row.map(ListBoxRowExt::index) {
+                                                Some(LIBRARY_ROW) => sender.input(Input::ShowLibrary),
+                                                Some(UPLOADS_ROW) => sender.input(Input::ShowUploads),
+                                                // `None` when the selection moves to the other list.
+                                                _ => {}
                                             }
                                         },
 
@@ -338,6 +350,27 @@ impl Component for App {
                                                 set_label: "Library",
                                             },
                                         },
+
+                                        gtk::Box {
+                                            set_spacing: 12,
+                                            gtk::Image {
+                                                set_icon_name: Some("document-send-symbolic"),
+                                            },
+                                            gtk::Label {
+                                                set_label: "Uploads",
+                                                set_xalign: 0.0,
+                                                set_hexpand: true,
+                                            },
+                                            gtk::Label {
+                                                add_css_class: "caption",
+                                                add_css_class: "dim-label",
+                                                add_css_class: "numeric",
+                                                #[watch]
+                                                set_label: &format!("{}%", model.percent),
+                                                #[watch]
+                                                set_visible: model.job == Some(Job::Sync),
+                                            },
+                                        },
                                     },
                                 },
                             },
@@ -347,43 +380,13 @@ impl Component for App {
                                 set_spacing: 12,
                                 set_margin_all: 12,
 
-                                gtk::Box {
-                                    set_spacing: 12,
-                                    #[watch]
-                                    set_visible: model.job == Some(Job::Sync),
-
-                                    gtk::ProgressBar {
-                                        set_hexpand: true,
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_fraction: model.progress.fraction(),
-                                    },
-
-                                    gtk::Button {
-                                        #[watch]
-                                        set_label: if model.cancel.is_cancelled() { "Stopping…" } else { "Cancel" },
-                                        #[watch]
-                                        set_sensitive: !model.cancel.is_cancelled(),
-                                        connect_clicked => Input::Cancel,
-                                    },
-                                },
-
-                                gtk::Label {
-                                    set_wrap: true,
-                                    #[watch]
-                                    set_label: &model.progress.status,
-                                },
-
                                 gtk::Label {
                                     set_wrap: true,
                                     set_wrap_mode: gtk::pango::WrapMode::WordChar,
-                                    set_selectable: true,
-                                    set_xalign: 0.0,
-                                    add_css_class: "error",
                                     #[watch]
-                                    set_visible: !model.progress.failures.is_empty(),
+                                    set_visible: !model.status.is_empty(),
                                     #[watch]
-                                    set_label: &model.failure_reasons(),
+                                    set_label: &model.status,
                                 },
 
                                 // A titled list of rows, drawn as one rounded box.
@@ -430,9 +433,11 @@ impl Component for App {
                         set_child = &gtk::Stack {
                             add_named: (model.library.widget(), Some("library")),
                             add_named: (model.source_page.widget(), Some("source")),
+                            add_named: (model.uploads_page.widget(), Some("uploads")),
                             #[watch]
                             set_visible_child_name: match model.page {
                                 Page::Library => "library",
+                                Page::Uploads => "uploads",
                                 Page::Source(_) => "source",
                             },
                         },
@@ -451,11 +456,11 @@ impl Component for App {
             sender.input_sender(),
             |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
         );
-        let mut progress = Progress::default();
+        let mut status = String::new();
         let import_folder = match import_folder() {
             Ok(folder) => Some(folder),
             Err(error) => {
-                progress.status = format!("{:#}", anyhow::Error::from(error));
+                status = format!("{:#}", anyhow::Error::from(error));
                 None
             }
         };
@@ -469,18 +474,24 @@ impl Component for App {
             sources: FactoryVecDeque::builder()
                 .launch(gtk::ListBox::default())
                 .detach(),
-            library: Library::builder()
-                .launch(())
-                .forward(sender.input_sender(), |library::Output::Sync| Input::Sync),
+            library: Library::builder().launch(()).detach(),
             source_page: SourcePage::builder().launch(()).forward(
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source) => Input::Import(source),
                     source_page::Output::Cancel => Input::Cancel,
-                    source_page::Output::Percent(percent) => Input::ImportPercent(percent),
+                    source_page::Output::Percent(percent) => Input::Percent(percent),
                 },
             ),
-            library_list: gtk::ListBox::default(),
+            uploads_page: UploadsPage::builder().launch(()).forward(
+                sender.input_sender(),
+                |output| match output {
+                    uploads_page::Output::Sync => Input::Sync,
+                    uploads_page::Output::Cancel => Input::Cancel,
+                    uploads_page::Output::Percent(percent) => Input::Percent(percent),
+                },
+            ),
+            pages_list: gtk::ListBox::default(),
             page: Page::Library,
             page_state: PageState::default(),
             add_source: None,
@@ -489,8 +500,8 @@ impl Component for App {
             import_folder,
             job: None,
             cancel: CancellationToken::new(),
-            import_percent: 0,
-            progress,
+            percent: 0,
+            status,
         };
         model.look_up_server(&sender);
         load_sources(&sender);
@@ -499,7 +510,7 @@ impl Component for App {
         menu.append(Some("Preferences"), Some("win.preferences"));
         let welcome_form = model.welcome_form.widget();
         let sources_list = model.sources.widget();
-        let library_list = &model.library_list;
+        let pages_list = &model.pages_list;
         let widgets = view_output!();
         model.select_page();
         ComponentParts { model, widgets }
@@ -514,8 +525,9 @@ impl Component for App {
             Input::SwitchServer(id) => {
                 if self.server_id.as_ref() != Some(&id) {
                     self.server_id = Some(id);
-                    // What it says is about the other server.
-                    self.progress = Progress::default();
+                    // What they say is about the other server.
+                    self.status.clear();
+                    self.uploads_page.emit(uploads_page::Input::Clear);
                     self.look_up_server(&sender);
                 }
             }
@@ -525,6 +537,7 @@ impl Component for App {
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
             Input::ShowLibrary => self.show_page(Page::Library),
+            Input::ShowUploads => self.show_page(Page::Uploads),
             Input::ShowSource(index) => {
                 let row = usize::try_from(index)
                     .ok()
@@ -547,10 +560,10 @@ impl Component for App {
                 sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
             Input::Cancel => self.cancel.cancel(),
-            Input::ImportPercent(percent) => {
-                // The last one can arrive after the import has finished.
-                if matches!(self.job, Some(Job::Import(_))) {
-                    self.import_percent = percent;
+            Input::Percent(percent) => {
+                // The last one can arrive after the job has ended.
+                if self.job.is_some() {
+                    self.percent = percent;
                     self.sources.broadcast(sources::Input::Percent(percent));
                 }
             }
@@ -589,43 +602,34 @@ impl Component for App {
                 Err(ConnectionError::NotSetUp) => self.server = ServerState::NotSetUp,
                 Err(error) => {
                     self.server = ServerState::Failed;
-                    self.progress.status = format!("{:#}", anyhow::Error::from(error));
+                    self.status = format!("{:#}", anyhow::Error::from(error));
                 }
             },
             CommandOutput::Sources(Ok(rows)) => self.show_sources(rows),
             CommandOutput::Sources(Err(error)) => {
-                self.progress.status = format!("{:#}", anyhow::Error::from(error));
+                self.status = format!("{:#}", anyhow::Error::from(error));
             }
             CommandOutput::NothingToSync => {
                 self.set_job(None);
-                self.progress.status = "Nothing has been imported yet".into();
+                self.uploads_page.emit(uploads_page::Input::Clear);
+                self.status = "Nothing has been imported yet".into();
             }
             CommandOutput::ImportEvent(event) => {
                 self.source_page
                     .emit(source_page::Input::ImportEvent(event));
             }
-            CommandOutput::ImportFinished(result) => {
+            CommandOutput::ImportEnded(result) => {
                 self.set_job(None);
                 self.load_library();
-                self.source_page.emit(source_page::Input::Finished(result));
+                self.source_page.emit(source_page::Input::Ended(result));
             }
-            CommandOutput::SyncEvent(event) => self.progress.apply_sync(event),
-            CommandOutput::SyncFinished(result) => {
+            CommandOutput::SyncEvent(event) => {
+                self.uploads_page
+                    .emit(uploads_page::Input::SyncEvent(event));
+            }
+            CommandOutput::SyncEnded(result) => {
                 self.set_job(None);
-                self.progress.status = match result {
-                    Ok(summary) => format!(
-                        "{}{} uploaded, {} skipped, {} failed",
-                        if summary.is_cancelled {
-                            "Cancelled. "
-                        } else {
-                            ""
-                        },
-                        summary.uploaded,
-                        summary.skipped,
-                        summary.failed
-                    ),
-                    Err(error) => format!("{:#}", anyhow::Error::from(error)),
-                };
+                self.uploads_page.emit(uploads_page::Input::Ended(result));
             }
         }
         self.update_pages();
@@ -652,7 +656,7 @@ impl App {
         self.server = match Server::new(connection) {
             Ok(server) => ServerState::Ready(server),
             Err(error) => {
-                self.progress.status = format!("{:#}", anyhow::Error::from(error));
+                self.status = format!("{:#}", anyhow::Error::from(error));
                 ServerState::Failed
             }
         };
@@ -699,30 +703,39 @@ impl App {
 
     /// Selects the row of the page that is open. Goes to the library if its source is gone.
     fn select_page(&mut self) {
-        let sources = self.sources.widget();
-        if let Page::Source(folder) = &self.page {
-            let index = self
-                .sources
-                .iter()
-                .position(|row| row.source.folder == *folder);
-            let row = index
-                .and_then(|index| i32::try_from(index).ok())
-                .and_then(|index| sources.row_at_index(index));
-            if row.is_some() {
-                self.library_list.unselect_all();
-                sources.select_row(row.as_ref());
-                return;
-            }
+        if matches!(self.page, Page::Source(_)) && self.open_source().is_none() {
             self.page = Page::Library;
         }
-        sources.unselect_all();
-        self.library_list
-            .select_row(self.library_list.row_at_index(0).as_ref());
+        let pages = &self.pages_list;
+        let sources = self.sources.widget();
+        let (list, other_list, index) = match &self.page {
+            Page::Library => (pages, sources, Some(LIBRARY_ROW)),
+            Page::Uploads => (pages, sources, Some(UPLOADS_ROW)),
+            Page::Source(folder) => (sources, pages, self.source_index(folder)),
+        };
+        other_list.unselect_all();
+        let row = index.and_then(|index| list.row_at_index(index));
+        list.select_row(row.as_ref());
+    }
+
+    /// The position of the source with this folder in the list.
+    fn source_index(&self, folder: &Path) -> Option<i32> {
+        let index = self
+            .sources
+            .iter()
+            .position(|row| row.source.folder == folder)?;
+        i32::try_from(index).ok()
     }
 
     fn page_title(&self) -> String {
-        self.open_source()
-            .map_or_else(|| "Library".to_owned(), |row| row.source.name.clone())
+        match &self.page {
+            Page::Library => "Library".to_owned(),
+            Page::Uploads => "Uploads".to_owned(),
+            Page::Source(_) => self
+                .open_source()
+                .map(|row| row.source.name.clone())
+                .unwrap_or_default(),
+        }
     }
 
     /// The source whose page is open.
@@ -737,10 +750,14 @@ impl App {
     fn update_pages(&mut self) {
         let state = PageState {
             can_sync: self.can_sync(),
+            server: match &self.server {
+                ServerState::Ready(server) => Some(server.name.clone()),
+                _ => None,
+            },
             // The rows only hear about a new job later.
             source: self.open_source().map(|row| SourceRow {
                 job: self.job.clone(),
-                percent: self.import_percent,
+                percent: self.percent,
                 ..row.clone()
             }),
             import_folder: self.import_folder.clone(),
@@ -748,7 +765,10 @@ impl App {
         if state == self.page_state {
             return;
         }
-        self.library.emit(library::Input::CanSync(state.can_sync));
+        self.uploads_page.emit(uploads_page::Input::Show {
+            can_sync: state.can_sync,
+            server: state.server.clone(),
+        });
         if let Some(row) = state.source.clone() {
             let import_folder = state.import_folder.clone();
             self.source_page
@@ -760,7 +780,7 @@ impl App {
     fn show_sources(&mut self, mut rows: Vec<SourceRow>) {
         for row in &mut rows {
             row.job.clone_from(&self.job);
-            row.percent = self.import_percent;
+            row.percent = self.percent;
         }
         // Replacing the rows would lose the keyboard focus, so it is only done after a change.
         if self.sources.iter().eq(&rows) {
@@ -784,7 +804,7 @@ impl App {
         window: &adw::ApplicationWindow,
     ) {
         if let Some(row) = self.sources.iter().find(|row| row.source.folder == folder) {
-            self.progress.status = format!("That folder is already added, as {}", row.source.name);
+            self.status = format!("That folder is already added, as {}", row.source.name);
             return;
         }
         let dialog = AddSource::builder()
@@ -812,17 +832,6 @@ impl App {
         self.preferences = Some(dialog);
     }
 
-    /// Why files failed in a sync, one per line.
-    fn failure_reasons(&self) -> String {
-        let reasons: Vec<_> = self
-            .progress
-            .failures
-            .iter()
-            .map(|failure| failure.reason.as_str())
-            .collect();
-        reasons.join("\n")
-    }
-
     fn can_sync(&self) -> bool {
         matches!(self.server, ServerState::Ready(_))
             && self.import_folder.is_some()
@@ -837,12 +846,12 @@ impl App {
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
         self.job = job;
-        self.import_percent = 0;
+        self.percent = 0;
     }
 
     fn start_job(&mut self, job: Job) {
         self.set_job(Some(job));
-        self.progress = Progress::default();
+        self.status.clear();
         self.cancel = CancellationToken::new();
     }
 
@@ -862,7 +871,7 @@ impl App {
         let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
             let result = run_import(&source.folder, &import_folder, &cancel, &output);
-            output.emit(CommandOutput::ImportFinished(result));
+            output.emit(CommandOutput::ImportEnded(result));
         });
     }
 
@@ -874,6 +883,7 @@ impl App {
         };
         let client = server.client.clone();
         self.start_job(Job::Sync);
+        self.uploads_page.emit(uploads_page::Input::Started);
 
         let cancel = self.cancel.clone();
         sender.command(|output, shutdown| {
@@ -915,7 +925,7 @@ async fn run_sync(
         }
     };
     let (result, ()) = tokio::join!(sync(&client, &folder, &cancel, events), forward);
-    output.emit(CommandOutput::SyncFinished(result));
+    output.emit(CommandOutput::SyncEnded(result));
 }
 
 /// Lets the menu and Ctrl+, open the preferences.

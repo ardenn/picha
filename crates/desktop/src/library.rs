@@ -24,21 +24,12 @@ pub struct Library {
     files: Option<Vec<MediaFile>>,
     grid: TypedGridView<Tile, gtk::NoSelection>,
     thumbnails: Thumbnails,
-    can_sync: bool,
 }
 
 #[derive(Debug)]
 pub enum Input {
-    /// Whether a sync could be started now.
-    CanSync(bool),
     /// Show what is in this folder now.
     Load(PathBuf),
-}
-
-#[derive(Debug)]
-pub enum Output {
-    /// The button to upload what is in the folder was clicked.
-    Sync,
 }
 
 #[derive(Debug)]
@@ -54,7 +45,7 @@ pub enum CommandOutput {
 impl Component for Library {
     type Init = ();
     type Input = Input;
-    type Output = Output;
+    type Output = ();
     type CommandOutput = CommandOutput;
 
     view! {
@@ -66,18 +57,6 @@ impl Component for Library {
                     set_title: "Library",
                     #[watch]
                     set_subtitle: &model.count(),
-                },
-
-                pack_end = &gtk::Button {
-                    set_label: "Sync",
-                    set_tooltip_text: Some("Upload what Immich doesn't have yet"),
-                    add_css_class: "suggested-action",
-                    #[watch]
-                    set_sensitive: model.can_sync,
-                    connect_clicked[sender] => move |_| {
-                        // Only fails if the window has been closed.
-                        let _ = sender.output(Output::Sync);
-                    },
                 },
             },
 
@@ -114,14 +93,13 @@ impl Component for Library {
     fn init(
         (): Self::Init,
         root: Self::Root,
-        sender: ComponentSender<Self>,
+        _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = Library {
             folder: None,
             files: None,
             grid: TypedGridView::new(),
             thumbnails: Thumbnails::new(),
-            can_sync: false,
         };
         let grid = &model.grid.view;
         let widgets = view_output!();
@@ -139,7 +117,6 @@ impl Component for Library {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
-            Input::CanSync(can_sync) => self.can_sync = can_sync,
             Input::Load(folder) => {
                 self.folder = Some(folder.clone());
                 sender.spawn_oneshot_command(move || {

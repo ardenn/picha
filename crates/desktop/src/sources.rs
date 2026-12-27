@@ -23,7 +23,7 @@ pub struct SourceRow {
 
 #[derive(Debug, Clone)]
 pub enum Input {
-    /// The window has started or finished a job.
+    /// The window has started or ended a job.
     JobChanged(Option<Job>),
     Percent(u8),
 }

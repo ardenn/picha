@@ -1,7 +1,10 @@
-//! A card that shows how far an import has got, with the files that failed below it.
+//! A card that shows how far an import or a sync has got, with the files that failed below it.
 
 use adw::prelude::*;
-use picha_core::import::{ImportError, ImportEvent, Summary};
+use picha_core::{
+    import::{self, ImportError, ImportEvent},
+    sync::{self, SyncError, SyncEvent},
+};
 use relm4::{
     Component, ComponentParts, ComponentSender, FactorySender, RelmWidgetExt, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
@@ -12,7 +15,15 @@ use crate::progress::{Failure, Progress};
 /// Every row is a set of widgets that stays in memory, and a card that is pulled out can fail thousands of files.
 const MAX_FAILURE_ROWS: usize = 100;
 
+/// What a card is about, which decides its words.
+#[derive(Debug, Clone, Copy)]
+pub enum Kind {
+    Import,
+    Sync,
+}
+
 pub struct ProgressCard {
+    kind: Kind,
     progress: Progress,
     state: State,
     /// The rows for the first failures in `progress`.
@@ -22,20 +33,57 @@ pub struct ProgressCard {
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     Running,
-    /// Cancel was clicked, but the files in progress are finished first.
+    /// Cancel was clicked. An import still finishes the files in progress.
     Stopping,
-    Finished,
+    Ended(Outcome),
+}
+
+/// How a job ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
     Cancelled,
-    /// The whole import stopped, for this reason.
+    /// The whole job stopped, for this reason.
     Failed(String),
+}
+
+impl Outcome {
+    fn completed_or_cancelled(is_cancelled: bool) -> Self {
+        if is_cancelled {
+            Self::Cancelled
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn failed(error: impl Into<anyhow::Error>) -> Self {
+        Self::Failed(format!("{:#}", error.into()))
+    }
+}
+
+impl From<Result<import::Summary, ImportError>> for Outcome {
+    fn from(result: Result<import::Summary, ImportError>) -> Self {
+        result.map_or_else(Self::failed, |summary| {
+            Self::completed_or_cancelled(summary.is_cancelled)
+        })
+    }
+}
+
+impl From<Result<sync::Summary, SyncError>> for Outcome {
+    fn from(result: Result<sync::Summary, SyncError>) -> Self {
+        result.map_or_else(Self::failed, |summary| {
+            Self::completed_or_cancelled(summary.is_cancelled)
+        })
+    }
 }
 
 #[derive(Debug)]
 pub enum Input {
-    /// A new import has started, so everything about the last one goes.
+    /// A new job has started, so everything about the last one goes.
     Started,
     Import(ImportEvent),
-    Finished(Result<Summary, ImportError>),
+    Sync(SyncEvent),
+    Ended(Outcome),
     /// The button was clicked.
     Cancel,
 }
@@ -51,7 +99,7 @@ pub enum Output {
 
 #[relm4::component(pub)]
 impl Component for ProgressCard {
-    type Init = ();
+    type Init = Kind;
     type Input = Input;
     type Output = Output;
     type CommandOutput = ();
@@ -126,9 +174,9 @@ impl Component for ProgressCard {
                         set_selectable: true,
                         add_css_class: "error",
                         #[watch]
-                        set_visible: matches!(model.state, State::Failed(_)),
+                        set_visible: model.error().is_some(),
                         #[watch]
-                        set_label: if let State::Failed(reason) = &model.state { reason } else { "" },
+                        set_label: model.error().unwrap_or_default(),
                     },
 
                     gtk::Label {
@@ -136,7 +184,7 @@ impl Component for ProgressCard {
                         add_css_class: "caption",
                         add_css_class: "dim-label",
                         #[watch]
-                        set_label: &model.progress.import_counts(),
+                        set_label: &model.counts(),
                     },
                 },
             },
@@ -159,11 +207,12 @@ impl Component for ProgressCard {
     }
 
     fn init(
-        (): Self::Init,
+        kind: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = ProgressCard {
+            kind,
             progress: Progress::default(),
             state: State::Running,
             failures: FactoryVecDeque::builder()
@@ -183,18 +232,11 @@ impl Component for ProgressCard {
                 self.state = State::Running;
                 self.failures.guard().clear();
             }
-            Input::Import(event) => {
-                let before = self.progress.percent();
-                self.progress.apply_import(event);
-                let percent = self.progress.percent();
-                if percent != before {
-                    let _ = sender.output(Output::Percent(percent));
-                }
-                self.add_failure_rows();
-            }
-            Input::Finished(result) => self.state = finished_state(result),
+            Input::Import(event) => self.advance(&sender, |progress| progress.apply_import(event)),
+            Input::Sync(event) => self.advance(&sender, |progress| progress.apply_sync(event)),
+            Input::Ended(outcome) => self.state = State::Ended(outcome),
             Input::Cancel => {
-                // The import may have finished just before the click arrived.
+                // The job may have ended just before the click arrived.
                 if self.state == State::Running {
                     self.state = State::Stopping;
                     let _ = sender.output(Output::Cancel);
@@ -205,18 +247,50 @@ impl Component for ProgressCard {
 }
 
 impl ProgressCard {
-    /// Whether the import is still running.
+    /// Applies an event to the progress, then shows and reports what it changed.
+    fn advance(&mut self, sender: &ComponentSender<Self>, apply: impl FnOnce(&mut Progress)) {
+        let before = self.progress.percent();
+        apply(&mut self.progress);
+        let percent = self.progress.percent();
+        if percent != before {
+            // Only fails if the window has been closed.
+            let _ = sender.output(Output::Percent(percent));
+        }
+        self.add_failure_rows();
+    }
+
+    /// Whether the job is still running.
     fn is_active(&self) -> bool {
         matches!(self.state, State::Running | State::Stopping)
     }
 
     fn title(&self) -> &str {
-        match self.state {
-            State::Running | State::Stopping => &self.progress.status,
-            State::Finished => "Import finished",
-            State::Cancelled => "Import cancelled",
-            State::Failed(_) => "Import stopped",
+        let State::Ended(outcome) = &self.state else {
+            return &self.progress.status;
+        };
+        match (self.kind, outcome) {
+            (Kind::Import, Outcome::Completed) => "Import complete",
+            (Kind::Import, Outcome::Cancelled) => "Import cancelled",
+            (Kind::Import, Outcome::Failed(_)) => "Import stopped",
+            (Kind::Sync, Outcome::Completed) => "Sync complete",
+            (Kind::Sync, Outcome::Cancelled) => "Sync cancelled",
+            (Kind::Sync, Outcome::Failed(_)) => "Sync stopped",
         }
+    }
+
+    /// Why the whole job stopped, if it did.
+    fn error(&self) -> Option<&str> {
+        match &self.state {
+            State::Ended(Outcome::Failed(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn counts(&self) -> String {
+        self.progress.counts(match self.kind {
+            Kind::Import => "imported",
+            Kind::Sync => "uploaded",
+        })
     }
 
     /// Adds rows for the failures that don't have one yet, while there is room.
@@ -233,14 +307,6 @@ impl ProgressCard {
             .failures
             .len()
             .saturating_sub(MAX_FAILURE_ROWS)
-    }
-}
-
-fn finished_state(result: Result<Summary, ImportError>) -> State {
-    match result {
-        Ok(summary) if summary.is_cancelled => State::Cancelled,
-        Ok(_) => State::Finished,
-        Err(error) => State::Failed(format!("{:#}", anyhow::Error::from(error))),
     }
 }
 
@@ -283,13 +349,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cancelled_import_is_not_shown_as_finished() {
-        let summary = Summary::default();
-        assert_eq!(finished_state(Ok(summary)), State::Finished);
-        let summary = Summary {
+    fn a_cancelled_import_is_not_shown_as_completed() {
+        let summary = import::Summary::default();
+        assert_eq!(Outcome::from(Ok(summary)), Outcome::Completed);
+        let summary = import::Summary {
             is_cancelled: true,
             ..summary
         };
-        assert_eq!(finished_state(Ok(summary)), State::Cancelled);
+        assert_eq!(Outcome::from(Ok(summary)), Outcome::Cancelled);
     }
 }

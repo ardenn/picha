@@ -13,11 +13,13 @@ use picha_core::{
 pub struct Progress {
     files: usize,
     checked: usize,
-    finished: usize,
-    imported: usize,
+    /// Files of the total that have been dealt with, however they ended.
+    processed: usize,
+    /// Imported or uploaded.
+    succeeded: usize,
     skipped: usize,
     pub status: String,
-    /// The name of the file an import is busy with.
+    /// The name of the file the job is busy with.
     pub file: String,
     pub failures: Vec<Failure>,
 }
@@ -43,22 +45,35 @@ impl Progress {
     pub fn apply_sync(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::Found { files } => self.found(files),
-            SyncEvent::Hashing { .. } => self.checking(),
-            SyncEvent::Uploading { path } => self.status = format!("Uploading {}", name(&path)),
-            SyncEvent::Retrying { path, .. } => {
-                self.status = format!("Lost contact, trying {} again", name(&path));
+            SyncEvent::Hashing { path } => {
+                self.checked += 1;
+                self.status = format!("Checking {} of {}", self.checked, self.files);
+                self.file = name(&path);
             }
-            SyncEvent::Uploaded { .. }
-            | SyncEvent::Skipped {
+            SyncEvent::Uploading { path } => {
+                self.status = format!("Uploading {} of {}", self.processed + 1, self.files);
+                self.file = name(&path);
+            }
+            SyncEvent::Retrying { .. } => {
+                self.status = "Lost contact, trying again…".into();
+            }
+            SyncEvent::Uploaded { .. } => {
+                self.succeeded += 1;
+                self.processed += 1;
+            }
+            SyncEvent::Skipped {
                 reason: sync::SkipReason::AlreadyInImmich,
                 ..
-            } => self.finished += 1,
+            } => {
+                self.skipped += 1;
+                self.processed += 1;
+            }
             SyncEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
             // Not part of the total.
             SyncEvent::Skipped {
                 reason: sync::SkipReason::Sidecar,
                 ..
-            } => {}
+            } => self.skipped += 1,
         }
     }
 
@@ -81,11 +96,11 @@ impl Progress {
                     self.checked += 1;
                 }
                 self.skipped += 1;
-                self.finished += 1;
+                self.processed += 1;
             }
             ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => {
-                self.imported += 1;
-                self.finished += 1;
+                self.succeeded += 1;
+                self.processed += 1;
             }
             ImportEvent::Failed { error } => {
                 self.failed(Failure::new(error.path().map(name), error));
@@ -98,29 +113,24 @@ impl Progress {
         self.status = format!("Found {files} files");
     }
 
-    fn checking(&mut self) {
-        self.checked += 1;
-        self.status = format!("Checking {} of {}", self.checked, self.files);
-    }
-
     fn importing(&mut self, path: &Path) {
-        self.status = format!("Importing {} of {}", self.finished + 1, self.files);
+        self.status = format!("Importing {} of {}", self.processed + 1, self.files);
         self.file = name(path);
     }
 
     fn failed(&mut self, failure: Failure) {
         // Before any file is found, failures come from the scan and aren't part of the total.
         if self.files > 0 {
-            self.finished += 1;
+            self.processed += 1;
         }
         self.failures.push(failure);
     }
 
-    /// How many files an import has dealt with, by outcome.
-    pub fn import_counts(&self) -> String {
+    /// How many files have been dealt with, by outcome. `verb` is what happens to those that work, such as "imported".
+    pub fn counts(&self, verb: &str) -> String {
         format!(
-            "{} imported · {} skipped · {} failed",
-            self.imported,
+            "{} {verb} · {} skipped · {} failed",
+            self.succeeded,
             self.skipped,
             self.failures.len()
         )
@@ -128,7 +138,7 @@ impl Progress {
 
     /// The fraction as a whole percentage, rounded down.
     pub fn percent(&self) -> u8 {
-        let percent = ((self.checked + self.finished) * 100).checked_div(self.files * 2);
+        let percent = ((self.checked + self.processed) * 100).checked_div(self.files * 2);
         percent.map_or(0, |percent| u8::try_from(percent).unwrap_or(100))
     }
 
@@ -138,7 +148,7 @@ impl Progress {
             return 0.0;
         }
         #[expect(clippy::cast_precision_loss, reason = "a rough value is enough")]
-        let fraction = (self.checked + self.finished) as f64 / (self.files * 2) as f64;
+        let fraction = (self.checked + self.processed) as f64 / (self.files * 2) as f64;
         fraction
     }
 }
@@ -199,11 +209,32 @@ mod tests {
 
         progress.apply_sync(SyncEvent::Hashing { path: path() });
         progress.apply_sync(SyncEvent::Uploading { path: path() });
-        assert_eq!(progress.status, "Uploading a.jpg");
+        assert_eq!(progress.status, "Uploading 1 of 2");
+        assert_eq!(progress.file, "a.jpg");
         assert_fraction(&progress, 0.5);
 
         progress.apply_sync(SyncEvent::Uploaded { path: path() });
         assert_fraction(&progress, 0.75);
+    }
+
+    #[test]
+    fn sidecars_count_as_skipped_without_moving_the_bar_in_a_sync() {
+        let skipped = |reason| SyncEvent::Skipped {
+            path: path(),
+            reason,
+        };
+        let mut progress = after([
+            SyncEvent::Found { files: 1 },
+            skipped(sync::SkipReason::Sidecar),
+        ]);
+        assert_fraction(&progress, 0.0);
+        progress.apply_sync(SyncEvent::Hashing { path: path() });
+        progress.apply_sync(skipped(sync::SkipReason::AlreadyInImmich));
+        assert_fraction(&progress, 1.0);
+        assert_eq!(
+            progress.counts("uploaded"),
+            "0 uploaded · 2 skipped · 0 failed"
+        );
     }
 
     #[test]
@@ -260,7 +291,7 @@ mod tests {
         assert!((progress.fraction() - 1.0).abs() < f64::EPSILON);
         assert_eq!(progress.percent(), 100);
         assert_eq!(
-            progress.import_counts(),
+            progress.counts("imported"),
             "2 imported · 1 skipped · 0 failed"
         );
     }

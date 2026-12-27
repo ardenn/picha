@@ -39,7 +39,7 @@ pub enum Input {
     /// An import from the source with this folder has started.
     Started(PathBuf),
     ImportEvent(ImportEvent),
-    Finished(Result<Summary, ImportError>),
+    Ended(Result<Summary, ImportError>),
     Card(progress_card::Output),
 }
 
@@ -147,7 +147,7 @@ impl Component for SourcePage {
             row: None,
             import_folder: None,
             card: ProgressCard::builder()
-                .launch(())
+                .launch(progress_card::Kind::Import)
                 .forward(sender.input_sender(), Input::Card),
             card_folder: None,
         };
@@ -173,7 +173,7 @@ impl Component for SourcePage {
                 self.card.emit(progress_card::Input::Started);
             }
             Input::ImportEvent(event) => self.card.emit(progress_card::Input::Import(event)),
-            Input::Finished(result) => self.card.emit(progress_card::Input::Finished(result)),
+            Input::Ended(result) => self.card.emit(progress_card::Input::Ended(result.into())),
             Input::Card(progress_card::Output::Cancel) => {
                 let _ = sender.output(Output::Cancel);
             }
