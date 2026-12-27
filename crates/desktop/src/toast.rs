@@ -1,6 +1,7 @@
 //! Short messages that appear at the bottom of the window. Any component can show one, on any thread.
 
 use relm4::{MessageBroker, adw};
+use tracing::error;
 
 use crate::app::Input;
 
@@ -36,7 +37,9 @@ pub fn show_with_review(text: impl Into<String>) {
 
 /// Shows an error, which stays until it is closed.
 pub fn show_error(error: impl Into<anyhow::Error>) {
-    send(Message::from_error(error));
+    let message = Message::from_error(error);
+    error!("{}", message.text);
+    send(message);
 }
 
 fn send(message: Message) {

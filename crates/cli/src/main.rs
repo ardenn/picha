@@ -19,6 +19,9 @@ struct Cli {
     /// ID of the server to open the GUI on, instead of the default one.
     #[arg(long, value_name = "ID")]
     server: Option<ServerId>,
+    /// Have the GUI log more about what it does.
+    #[arg(long)]
+    debug: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -112,7 +115,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         None => {
-            gui::open(cli.server.as_ref())?;
+            gui::open(cli.server.as_ref(), cli.debug)?;
             Ok(ExitCode::SUCCESS)
         }
     }

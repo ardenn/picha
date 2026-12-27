@@ -13,6 +13,7 @@ use relm4::{
     Component, ComponentParts, ComponentSender, FactorySender, RelmWidgetExt, Sender, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
 };
+use tracing::{info, warn};
 
 use crate::progress::{Failure, Progress};
 
@@ -399,6 +400,7 @@ impl Component for JobRow {
                 .launch(adw::PreferencesGroup::default())
                 .detach(),
         };
+        info!("{}", model.title());
         let failures = model.failures.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -421,6 +423,11 @@ impl Component for JobRow {
                 }
             }
             Input::Ended(outcome) => {
+                info!(
+                    "{}: {outcome:?}, {}",
+                    self.title(),
+                    self.progress.outcome(self.kind.verb())
+                );
                 self.state = State::Ended {
                     outcome,
                     at: ZonedDateTime::now().strftime("%H:%M").to_string(),
@@ -443,7 +450,11 @@ impl JobRow {
     fn advance(&mut self, sender: &ComponentSender<Self>, apply: impl FnOnce(&mut Progress)) {
         let percent = self.progress.percent();
         let status = self.progress.status.clone();
+        let failed = self.progress.failures.len();
         apply(&mut self.progress);
+        for failure in &self.progress.failures[failed..] {
+            warn!("{}: {}", failure.name, failure.reason);
+        }
         if percent != self.progress.percent() || status != self.progress.status {
             // Only fails if the window has been closed.
             let _ = sender.output(Output::Progress {

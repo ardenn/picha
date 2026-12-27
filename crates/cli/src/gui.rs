@@ -15,7 +15,7 @@ const PROGRAM: &str = "picha-desktop";
 const HINT: &str = "To sync from the terminal, use `picha sync <folder>`.";
 
 /// Starts the GUI and returns without waiting for it to close. It uses the default server unless one is given.
-pub fn open(server: Option<&ServerId>) -> anyhow::Result<()> {
+pub fn open(server: Option<&ServerId>, debug: bool) -> anyhow::Result<()> {
     if !has_display() {
         bail!("there is no display to open the Picha GUI on. {HINT}");
     }
@@ -23,6 +23,9 @@ pub fn open(server: Option<&ServerId>) -> anyhow::Result<()> {
     let mut command = Command::new(locate(&this_program));
     if let Some(id) = server {
         command.args(["--server", &id.to_string()]);
+    }
+    if debug {
+        command.arg("--debug");
     }
     let started = command
         .stdin(Stdio::null())

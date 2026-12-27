@@ -14,6 +14,7 @@ use relm4::{
     gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
+use tracing::debug;
 
 use crate::{progress::Activity, thumbnails::Thumbnails};
 
@@ -248,6 +249,7 @@ impl Library {
         if self.files.as_ref() == Some(&files) {
             return;
         }
+        debug!("showing {} files in {}", files.len(), folder.display());
         self.grid.clear();
         let folder: Rc<Path> = folder.into();
         self.grid.extend_from_iter(files.iter().map(|file| Tile {

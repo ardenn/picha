@@ -1932,6 +1932,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "directories",
  "jiff",
  "picha-core",
  "relm4",

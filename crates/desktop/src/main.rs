@@ -5,6 +5,7 @@ mod app;
 mod folder_chooser;
 mod job_row;
 mod library;
+mod log;
 mod preferences;
 mod progress;
 mod server_form;
@@ -13,8 +14,6 @@ mod sources;
 mod thumbnails;
 mod toast;
 
-use std::io;
-
 use adw::{
     gio::{self, ApplicationFlags},
     prelude::*,
@@ -22,7 +21,6 @@ use adw::{
 use clap::Parser;
 use picha_core::ServerId;
 use relm4::{RelmApp, adw};
-use tracing::Level;
 
 use crate::app::App;
 
@@ -35,15 +33,13 @@ struct Args {
     /// ID of the server to use, instead of the default one.
     #[arg(long, value_name = "ID")]
     server: Option<ServerId>,
+    /// Log more about what Picha does.
+    #[arg(long)]
+    debug: bool,
 }
 
 fn main() {
     let args = Args::parse();
-    // Relm4 logs every message at the levels below this one.
-    tracing_subscriber::fmt()
-        .with_max_level(Level::WARN)
-        .with_writer(io::stderr)
-        .init();
     // An open window may be using another server, so giving a server always opens a new one.
     let flags = if args.server.is_some() {
         ApplicationFlags::NON_UNIQUE
@@ -52,6 +48,7 @@ fn main() {
     } else {
         ApplicationFlags::default()
     };
+    log::start(args.debug);
     let app = adw::Application::new(Some(APP_ID), flags);
     // Sent when Picha is opened again.
     app.connect_activate(|app| {

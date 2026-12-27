@@ -18,6 +18,7 @@ use relm4::{
     Sender, adw, gtk, prelude::FactoryVecDeque,
 };
 use tokio::sync::mpsc;
+use tracing::{debug, warn};
 
 use crate::{
     add_source::{self, AddSource},
@@ -135,7 +136,9 @@ enum ServerState {
 
 impl ServerState {
     fn failed(error: impl Into<anyhow::Error>) -> Self {
-        Self::Failed(format!("{:#}", error.into()))
+        let reason = format!("{:#}", error.into());
+        warn!("no server: {reason}");
+        Self::Failed(reason)
     }
 
     /// How many lines `detail` may take up, where 0 means as many as it needs.
@@ -706,6 +709,10 @@ impl App {
     }
 
     fn use_server(&mut self, connection: &Connection) {
+        debug!(
+            "using the server {} at {}",
+            connection.id, connection.address
+        );
         self.server_id = Some(connection.id.clone());
         self.server = match Server::new(connection) {
             Ok(server) => ServerState::Ready(server),
