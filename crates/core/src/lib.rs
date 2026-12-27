@@ -12,6 +12,7 @@ pub mod preview;
 pub mod scan;
 mod server_id;
 pub mod servers;
+pub mod source;
 pub mod sync;
 pub mod thumbnail;
 
