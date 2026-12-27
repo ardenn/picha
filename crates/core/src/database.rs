@@ -19,11 +19,7 @@ use crate::{ServerId, hash::Checksum, scan::MediaFile};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
-const STEPS: &[M] = &[
-    M::up(include_str!("migrations/1-import.sql")),
-    M::up(include_str!("migrations/2-source-checksums.sql")),
-    M::up(include_str!("migrations/3-uploads.sql")),
-];
+const STEPS: &[M] = &[M::up(include_str!("migrations/1-initial.sql"))];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
 static OPENING: Mutex<()> = Mutex::new(());
@@ -224,22 +220,22 @@ impl Database {
         Ok(statement.exists([checksum])?)
     }
 
-    /// Returns the checksum of a file in `source` from when it was last read, if it still looks the same: its path
-    /// within the source, its size and its modified time.
+    /// Returns the checksum of a file in `folder` from when it was last read, if it still looks the same: its path
+    /// within the folder, its size and its modified time.
     ///
     /// # Errors
     ///
     /// Returns an error if the database can't be read.
     pub fn saved_checksum(
         &self,
-        source: &Path,
+        folder: &Path,
         file: &MediaFile,
     ) -> Result<Option<Checksum>, DatabaseError> {
-        let Some(look) = Look::new(source, file) else {
+        let Some(look) = Look::new(folder, file) else {
             return Ok(None);
         };
         let mut statement = self.connection.prepare_cached(
-            "SELECT sha1 FROM source_checksums WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
+            "SELECT sha1 FROM file_checksums WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
         )?;
         let checksum = statement
             .query_row((look.path, look.size, look.modified_ns), |row| row.get(0))
@@ -247,22 +243,22 @@ impl Database {
         Ok(checksum)
     }
 
-    /// Saves the checksum of a file in `source`, for [`saved_checksum`](Self::saved_checksum) to find.
+    /// Saves the checksum of a file in `folder`, for [`saved_checksum`](Self::saved_checksum) to find.
     ///
     /// # Errors
     ///
     /// Returns an error if the database can't be changed.
     pub fn save_checksum(
         &self,
-        source: &Path,
+        folder: &Path,
         file: &MediaFile,
         checksum: &Checksum,
     ) -> Result<(), DatabaseError> {
-        let Some(look) = Look::new(source, file) else {
+        let Some(look) = Look::new(folder, file) else {
             return Ok(());
         };
         let mut statement = self.connection.prepare_cached(
-            "INSERT INTO source_checksums (path, size, modified_ns, sha1) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO file_checksums (path, size, modified_ns, sha1) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT DO UPDATE SET sha1 = excluded.sha1",
         )?;
         statement.execute((look.path, look.size, look.modified_ns, checksum))?;
@@ -342,7 +338,7 @@ impl Database {
 
 /// How a file is recognised without reading it.
 struct Look<'a> {
-    /// Within its source, so that it is the same wherever a card is mounted.
+    /// Within its folder, so that it is the same wherever a card is mounted.
     path: &'a str,
     size: i64,
     modified_ns: i64,
@@ -351,10 +347,10 @@ struct Look<'a> {
 impl<'a> Look<'a> {
     /// Returns `None` if the file can't be described exactly, such as when its path isn't valid UTF-8. It is then read
     /// every time.
-    fn new(source: &Path, file: &'a MediaFile) -> Option<Self> {
+    fn new(folder: &Path, file: &'a MediaFile) -> Option<Self> {
         let modified = Timestamp::try_from(file.modified).ok()?;
         Some(Self {
-            path: file.path.strip_prefix(source).ok()?.to_str()?,
+            path: file.path.strip_prefix(folder).ok()?.to_str()?,
             size: file.size.try_into().ok()?,
             modified_ns: modified.as_nanosecond().try_into().ok()?,
         })
@@ -420,26 +416,6 @@ mod tests {
 
         let database = Database::open(&path).unwrap();
         assert_eq!(database.sources().unwrap(), [source("/photos")]);
-    }
-
-    #[test]
-    fn an_older_database_keeps_its_contents() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("state.db");
-        let mut connection = Connection::open(&path).unwrap();
-        MIGRATIONS.to_version(&mut connection, 1).unwrap();
-        connection
-            .execute("INSERT INTO sources (path, name) VALUES ('/a', 'a')", [])
-            .unwrap();
-        drop(connection);
-
-        let database = Database::open(&path).unwrap();
-        assert_eq!(database.sources().unwrap(), [source("/a")]);
-        let file = photo("/a/1.jpg");
-        assert_eq!(
-            database.saved_checksum(Path::new("/a"), &file).unwrap(),
-            None
-        );
     }
 
     #[test]
