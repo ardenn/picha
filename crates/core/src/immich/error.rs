@@ -35,6 +35,24 @@ pub enum ImmichError {
     Network(#[source] reqwest::Error),
 }
 
+impl ImmichError {
+    /// Whether the same request could work a little later.
+    #[must_use]
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Self::Stalled | Self::NoAnswer | Self::Network(_) => true,
+            Self::Refused { status, .. } => {
+                status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::MalformedKey(_)
+            | Self::OpenFile(_)
+            | Self::ModifiedTime(_)
+            | Self::Unauthorised
+            | Self::UnexpectedReply(_) => false,
+        }
+    }
+}
+
 impl From<reqwest::Error> for ImmichError {
     fn from(error: reqwest::Error) -> Self {
         if error.is_decode() {

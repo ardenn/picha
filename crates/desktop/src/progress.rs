@@ -25,6 +25,9 @@ impl Progress {
             SyncEvent::Found { files } => self.found(files),
             SyncEvent::Hashing { .. } => self.checking(),
             SyncEvent::Uploading { path } => self.status = format!("Uploading {}", name(&path)),
+            SyncEvent::Retrying { path, .. } => {
+                self.status = format!("Lost contact, trying {} again", name(&path));
+            }
             SyncEvent::Uploaded { .. }
             | SyncEvent::Skipped {
                 reason: sync::SkipReason::AlreadyInImmich,

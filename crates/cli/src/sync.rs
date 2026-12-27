@@ -65,6 +65,14 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 output.progress_at("Checking", checked);
             }
             SyncEvent::Uploading { .. } => output.progress("Uploading"),
+            SyncEvent::Retrying { path, wait, reason } => {
+                output.detail(format_args!(
+                    "Trying {} again in {wait:?}: {:#}",
+                    path.display(),
+                    anyhow::Error::from(reason)
+                ));
+                output.progress("Retrying");
+            }
             SyncEvent::Uploaded { path } => {
                 output.detail(format_args!("Uploaded {}", path.display()));
                 output.file_finished();

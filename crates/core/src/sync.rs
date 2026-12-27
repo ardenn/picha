@@ -1,11 +1,13 @@
 //! Uploading everything new in a folder.
 
 use std::{
+    collections::HashMap,
     io, panic,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use tokio::{fs, sync::mpsc::Sender, task};
+use tokio::{fs, sync::mpsc::Sender, task, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -14,6 +16,13 @@ use crate::{
     media::MediaKind,
     scan::{MediaFile, ScanError, scan},
 };
+
+/// How long to wait before each new attempt at an upload that failed for a reason that may pass.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(15),
+];
 
 /// Something that happened during a sync, for showing progress.
 #[derive(Debug)]
@@ -26,8 +35,15 @@ pub enum SyncEvent {
     Hashing {
         path: PathBuf,
     },
+    /// Sent again for each new attempt.
     Uploading {
         path: PathBuf,
+    },
+    /// An upload failed, and will be tried again after a wait.
+    Retrying {
+        path: PathBuf,
+        wait: Duration,
+        reason: ImmichError,
     },
     Uploaded {
         path: PathBuf,
@@ -62,6 +78,13 @@ pub enum FileError {
     Upload { path: PathBuf, source: ImmichError },
 }
 
+impl FileError {
+    /// Whether the same file could work a little later.
+    fn is_temporary(&self) -> bool {
+        matches!(self, Self::Upload { source, .. } if source.is_temporary())
+    }
+}
+
 /// Why the whole sync stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -69,6 +92,11 @@ pub enum SyncError {
     Folder { path: PathBuf, source: io::Error },
     #[error(transparent)]
     Server(#[from] ImmichError),
+    #[error("lost the server (uploaded {uploaded} so far)")]
+    Lost {
+        uploaded: usize,
+        source: ImmichError,
+    },
 }
 
 /// How many files ended each way.
@@ -86,17 +114,30 @@ pub struct Summary {
 /// Cancelling stops it straight away, even during an upload. That file is left for the next sync, which skips it if the
 /// server got all of it after all.
 ///
+/// An upload that fails because of the network or a busy server is tried again a few times. If the server then can't be
+/// reached at all, the whole sync stops.
+///
 /// Takes ownership of `events` so that the channel closes when the sync ends, which tells the receiver to stop waiting.
 ///
 /// # Errors
 ///
-/// Returns an error if `folder` isn't there, or if the server can't be asked which files it has. Problems with single
-/// files are sent as events.
+/// Returns an error if `folder` isn't there, or if the server can't be asked which files it has or is lost later on.
+/// Problems with single files are sent as events.
 pub async fn sync(
     client: &Client,
     folder: &Path,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
+) -> Result<Summary, SyncError> {
+    sync_with_retry_delays(client, folder, cancel, events, &RETRY_DELAYS).await
+}
+
+async fn sync_with_retry_delays(
+    client: &Client,
+    folder: &Path,
+    cancel: &CancellationToken,
+    events: Sender<SyncEvent>,
+    retry_delays: &[Duration],
 ) -> Result<Summary, SyncError> {
     // The scan would report this as one file that failed.
     if let Err(source) = fs::metadata(folder).await {
@@ -122,34 +163,18 @@ pub async fn sync(
         if progress.should_stop() {
             break;
         }
-        let path = file.path.clone();
-        if existing.contains_key(&checksum) {
-            let reason = SkipReason::AlreadyInImmich;
-            progress.report(SyncEvent::Skipped { path, reason }).await;
-            continue;
-        }
-        progress
-            .report(SyncEvent::Uploading { path: path.clone() })
-            .await;
-        let result = tokio::select! {
+        let outcome = tokio::select! {
             // Checked first, as an upload that has just finished should still be counted.
             biased;
-            result = upload(client, &file, checksum) => result,
+            outcome = sync_file(client, &file, checksum, &existing, retry_delays, &mut progress) => {
+                outcome?
+            }
             () = cancel.cancelled() => {
                 progress.summary.is_cancelled = true;
                 break;
             }
         };
-        let event = match result {
-            Ok(UploadStatus::Created) => SyncEvent::Uploaded { path },
-            // Happens when the folder holds two copies of the same new file.
-            Ok(UploadStatus::Duplicate) => SyncEvent::Skipped {
-                path,
-                reason: SkipReason::AlreadyInImmich,
-            },
-            Err(error) => SyncEvent::Failed { error },
-        };
-        progress.report(event).await;
+        progress.report(outcome).await;
     }
     Ok(progress.summary)
 }
@@ -167,7 +192,10 @@ impl Progress<'_> {
             SyncEvent::Uploaded { .. } => self.summary.uploaded += 1,
             SyncEvent::Skipped { .. } => self.summary.skipped += 1,
             SyncEvent::Failed { .. } => self.summary.failed += 1,
-            SyncEvent::Found { .. } | SyncEvent::Hashing { .. } | SyncEvent::Uploading { .. } => {}
+            SyncEvent::Found { .. }
+            | SyncEvent::Hashing { .. }
+            | SyncEvent::Uploading { .. }
+            | SyncEvent::Retrying { .. } => {}
         }
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
         let _ = self.events.send(event).await;
@@ -238,6 +266,78 @@ async fn hash_files(
     hashed
 }
 
+/// Uploads a file if Immich doesn't have it yet, and returns the event that says how it went.
+///
+/// # Errors
+///
+/// Returns an error only if the server is lost, so that there is no point in going on to the next file.
+async fn sync_file(
+    client: &Client,
+    file: &MediaFile,
+    checksum: Checksum,
+    existing: &HashMap<Checksum, String>,
+    retry_delays: &[Duration],
+    progress: &mut Progress<'_>,
+) -> Result<SyncEvent, SyncError> {
+    let path = file.path.clone();
+    let already_in_immich = SyncEvent::Skipped {
+        path: path.clone(),
+        reason: SkipReason::AlreadyInImmich,
+    };
+    if existing.contains_key(&checksum) {
+        return Ok(already_in_immich);
+    }
+
+    match upload_with_retries(client, file, checksum, retry_delays, progress).await {
+        Ok(UploadStatus::Created) => Ok(SyncEvent::Uploaded { path }),
+        // Happens when the folder holds two copies of the same new file.
+        Ok(UploadStatus::Duplicate) => Ok(already_in_immich),
+        Err(error) => {
+            if error.is_temporary() {
+                // Any request will do, to tell a problem with this file from one that every other file would have too.
+                client
+                    .find_existing(&[checksum])
+                    .await
+                    .map_err(|source| SyncError::Lost {
+                        uploaded: progress.summary.uploaded,
+                        source,
+                    })?;
+            }
+            Ok(SyncEvent::Failed { error })
+        }
+    }
+}
+
+/// Uploads a file. If that fails for a reason that may pass, tries again after each of `retry_delays`.
+async fn upload_with_retries(
+    client: &Client,
+    file: &MediaFile,
+    checksum: Checksum,
+    retry_delays: &[Duration],
+    progress: &mut Progress<'_>,
+) -> Result<UploadStatus, FileError> {
+    let mut retry_delays = retry_delays.iter();
+    loop {
+        let path = file.path.clone();
+        progress.report(SyncEvent::Uploading { path }).await;
+        let result = upload(client, file, checksum).await;
+
+        let Some(&wait) = retry_delays.next() else {
+            return result;
+        };
+        match result {
+            Err(FileError::Upload { path, source }) if source.is_temporary() => {
+                let reason = source;
+                progress
+                    .report(SyncEvent::Retrying { path, wait, reason })
+                    .await;
+                sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Uploads a file, unless it has changed since it was scanned and so no longer matches its checksum.
 async fn upload(
     client: &Client,
@@ -275,8 +375,6 @@ async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stat
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use serde_json::json;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -329,20 +427,28 @@ mod tests {
 
     /// Runs a sync and describes each event in a few words.
     async fn run(server: &MockServer, folder: &TempDir) -> (Summary, Vec<String>) {
+        let (result, events) = try_run(server, folder).await;
+        (result.unwrap(), events)
+    }
+
+    async fn try_run(
+        server: &MockServer,
+        folder: &TempDir,
+    ) -> (Result<Summary, SyncError>, Vec<String>) {
         let (sender, mut receiver) = mpsc::channel(100);
-        let summary = sync(
+        let result = sync_with_retry_delays(
             &client(&server.uri()),
             folder.path(),
             &CancellationToken::new(),
             sender,
+            &[Duration::from_millis(1); 2],
         )
-        .await
-        .unwrap();
+        .await;
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
             events.push(describe(&event));
         }
-        (summary, events)
+        (result, events)
     }
 
     fn describe(event: &SyncEvent) -> String {
@@ -351,6 +457,9 @@ mod tests {
             SyncEvent::Found { files } => format!("found {files}"),
             SyncEvent::Hashing { path } => format!("hashing {}", name(path)),
             SyncEvent::Uploading { path } => format!("uploading {}", name(path)),
+            SyncEvent::Retrying { path, reason, .. } => {
+                format!("retrying {}: {reason}", name(path))
+            }
             SyncEvent::Uploaded { path } => format!("uploaded {}", name(path)),
             SyncEvent::Skipped { path, reason } => format!("skipped {}: {reason:?}", name(path)),
             SyncEvent::Failed {
@@ -408,6 +517,98 @@ mod tests {
             ]
         );
         assert_eq!((summary.uploaded, summary.failed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn tries_again_after_a_temporary_problem() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = server_with(&[]).await;
+        Mock::given(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+
+        let (summary, events) = run(&server, &folder).await;
+
+        let retrying = "retrying a.jpg: the server refused the request (503 Service Unavailable): no reason given";
+        assert_eq!(
+            events[2..],
+            [
+                "uploading a.jpg",
+                retrying,
+                "uploading a.jpg",
+                retrying,
+                "uploading a.jpg",
+                "uploaded a.jpg",
+            ]
+        );
+        assert_eq!((summary.uploaded, summary.failed), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn carries_on_if_only_one_file_keeps_failing() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "a.jpg", ResponseTemplate::new(500)).await;
+        answer_upload(&server, "b.jpg", uploaded_as("created")).await;
+
+        let (summary, events) = run(&server, &folder).await;
+
+        assert_eq!((summary.uploaded, summary.failed), (1, 1));
+        let attempts = events.iter().filter(|event| *event == "uploading a.jpg");
+        assert_eq!(attempts.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn stops_if_the_server_is_lost() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b"), ("c.jpg", "c")]);
+        let server = MockServer::start().await;
+        // Only the first check is answered.
+        Mock::given(path("/api/assets/bulk-upload-check"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+
+        let (result, events) = try_run(&server, &folder).await;
+
+        assert!(matches!(result, Err(SyncError::Lost { uploaded: 1, .. })));
+        assert!(!events.contains(&"uploading c.jpg".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_the_wait_for_another_attempt() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "a.jpg", ResponseTemplate::new(503)).await;
+
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let cancel_on_retry = async {
+            while let Some(event) = receiver.recv().await {
+                if matches!(event, SyncEvent::Retrying { .. }) {
+                    cancel.cancel();
+                }
+            }
+        };
+        let client = client(&server.uri());
+        let delays = [Duration::from_hours(1)];
+        let (result, ()) = tokio::join!(
+            sync_with_retry_delays(&client, folder.path(), &cancel, sender, &delays),
+            cancel_on_retry
+        );
+        let expected = Summary {
+            is_cancelled: true,
+            ..Summary::default()
+        };
+        assert_eq!(result.unwrap(), expected);
     }
 
     #[tokio::test]
