@@ -1,6 +1,6 @@
 //! The `picha sync` command.
 
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use picha_core::{
     CancellationToken, ServerId,
@@ -11,18 +11,26 @@ use picha_core::{
 };
 use tokio::sync::mpsc::{self, Receiver};
 
-/// Uploads what is new in `folder`, or in the import folder if none is given, printing progress.
-pub async fn run(folder: Option<PathBuf>, server: Option<&ServerId>) -> anyhow::Result<Summary> {
+use crate::output::Output;
+
+/// Uploads what is new in `folder`, or in the import folder if none is given.
+pub async fn run(
+    folder: Option<PathBuf>,
+    server: Option<&ServerId>,
+    is_verbose: bool,
+) -> anyhow::Result<Summary> {
+    let mut output = Output::new(is_verbose);
     let folder = if let Some(folder) = folder {
         folder
     } else {
         let folder = Config::load(&config::default_path()?)?.import_folder()?;
         // Any other problem with the folder is reported by the sync.
         if matches!(folder.try_exists(), Ok(false)) {
-            println!("Nothing has been imported yet");
+            output.line(format_args!("Nothing has been imported yet"));
+            output.finish()?;
             return Ok(Summary::default());
         }
-        println!("Syncing {}", folder.display());
+        output.line(format_args!("Syncing {}", folder.display()));
         folder
     };
     let connection = find_connection(server).await?;
@@ -33,36 +41,46 @@ pub async fn run(folder: Option<PathBuf>, server: Option<&ServerId>) -> anyhow::
     let (sender, receiver) = mpsc::channel(100);
     let (result, ()) = tokio::join!(
         sync(&client, &folder, &never_cancelled, sender),
-        print_events(receiver)
+        show_events(&mut output, receiver)
     );
 
     let summary = result?;
-    println!(
+    output.line(format_args!(
         "{} uploaded, {} skipped, {} failed",
         summary.uploaded, summary.skipped, summary.failed
-    );
+    ));
+    output.finish()?;
     Ok(summary)
 }
 
-/// Prints events until the sync closes the channel.
-async fn print_events(mut events: Receiver<SyncEvent>) {
+/// Shows events until the sync closes the channel.
+async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Receiver<SyncEvent>) {
+    // Every file is checked before the first one is uploaded, so these are counted separately.
+    let mut checked = 0;
     while let Some(event) = events.recv().await {
         match event {
-            SyncEvent::Found { files } => println!("Checking {files} files"),
-            SyncEvent::Uploading { path } => println!("Uploading {}", path.display()),
-            SyncEvent::Skipped {
-                path,
-                reason: SkipReason::Sidecar,
-            } => println!("Skipping sidecar {}", path.display()),
-            // `{:#}` includes the underlying causes.
-            SyncEvent::Failed { error } => eprintln!("Failed: {:#}", anyhow::Error::from(error)),
-            // Too many to list one by one; the summary counts them.
-            SyncEvent::Skipped {
-                reason: SkipReason::AlreadyInImmich,
-                ..
+            SyncEvent::Found { files } => output.found(files),
+            SyncEvent::Hashing { .. } => {
+                checked += 1;
+                output.progress_at("Checking", checked);
             }
-            | SyncEvent::Hashing { .. }
-            | SyncEvent::Uploaded { .. } => {}
+            SyncEvent::Uploading { .. } => output.progress("Uploading"),
+            SyncEvent::Uploaded { path } => {
+                output.detail(format_args!("Uploaded {}", path.display()));
+                output.file_finished();
+            }
+            SyncEvent::Skipped { path, reason } => {
+                let reason = match reason {
+                    SkipReason::AlreadyInImmich => "already in Immich",
+                    SkipReason::Sidecar => "Immich doesn't accept sidecars",
+                };
+                output.detail(format_args!("Skipped {}: {reason}", path.display()));
+                output.file_finished();
+            }
+            SyncEvent::Failed { error } => {
+                output.failure(error);
+                output.file_finished();
+            }
         }
     }
 }

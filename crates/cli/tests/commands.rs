@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use tempfile::TempDir;
@@ -37,15 +37,19 @@ fn home_with_card() -> TempDir {
 
 /// Runs `picha` in `home`, which is also where relative paths start.
 fn picha(home: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_picha"))
+    command(home, arguments).output().unwrap()
+}
+
+fn command(home: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_picha"));
+    command
         .args(arguments)
         .current_dir(home)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
-        .env("PICHA_IMMICH_API_KEY_TEST", "key")
-        .output()
-        .unwrap()
+        .env("PICHA_IMMICH_API_KEY_TEST", "key");
+    command
 }
 
 fn last_line(output: &Output) -> String {
@@ -68,6 +72,38 @@ fn imports_only_what_is_new() {
     let second = picha(home.path(), &["import", "card"]);
     assert!(second.status.success(), "{second:?}");
     assert_eq!(last_line(&second), "0 imported, 3 skipped, 0 failed");
+}
+
+#[test]
+fn lists_files_only_when_verbose() {
+    let text = |arguments: &[&str]| {
+        let output = picha(home_with_card().path(), arguments);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let verbose = text(&["import", "card", "--verbose"]);
+    assert!(verbose.contains("/a.jpg to "), "{verbose}");
+    assert!(
+        verbose.contains("/b.jpg: the same as another file"),
+        "{verbose}"
+    );
+    assert!(!text(&["import", "card"]).contains(".jpg"));
+}
+
+#[test]
+fn an_import_carries_on_when_nobody_reads_its_output() {
+    let home = home_with_card();
+    let mut child = command(home.path(), &["import", "card"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Closes this end of the pipe, as `head` does once it has enough lines.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let again = picha(home.path(), &["import", "card"]);
+    assert_eq!(last_line(&again), "0 imported, 3 skipped, 0 failed");
 }
 
 #[test]

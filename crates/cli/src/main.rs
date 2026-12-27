@@ -2,6 +2,7 @@
 
 mod gui;
 mod import;
+mod output;
 mod server;
 mod sync;
 
@@ -31,6 +32,9 @@ enum Command {
     Import {
         /// Folder to import from, including its subfolders.
         folder: PathBuf,
+        /// List every file, and what happened to it.
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Upload the photos and videos in the import folder that Immich doesn't have yet.
     ///
@@ -42,6 +46,9 @@ enum Command {
         /// ID of the server to use, instead of the default one.
         #[arg(long, value_name = "ID")]
         server: Option<ServerId>,
+        /// List every file, and what happened to it.
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Set up the Immich servers to use.
     #[command(subcommand)]
@@ -77,9 +84,15 @@ enum ServerCommand {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Import { folder }) => Ok(exit_code(import::run(&folder)?.failed)),
-        Some(Command::Sync { folder, server }) => {
-            let summary = sync::run(folder, server.as_ref()).await?;
+        Some(Command::Import { folder, verbose }) => {
+            Ok(exit_code(import::run(&folder, verbose)?.failed))
+        }
+        Some(Command::Sync {
+            folder,
+            server,
+            verbose,
+        }) => {
+            let summary = sync::run(folder, server.as_ref(), verbose).await?;
             Ok(exit_code(summary.failed))
         }
         Some(Command::Server(command)) => {
