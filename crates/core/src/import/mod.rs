@@ -252,6 +252,10 @@ fn import_and_record(
     if MediaKind::from_path(&from) != Some(MediaKind::Sidecar) {
         let import_path = to.strip_prefix(import_folder).unwrap_or(&to);
         database.record_import(&checksum, &from, import_path, now.timestamp())?;
+        // Saves the library and the sync from reading the copy again. If this can't look at it, they will.
+        if let Some(Ok(copy)) = scan(&to).next() {
+            database.save_checksum(import_folder, &copy, &checksum)?;
+        }
     }
     Ok(ImportEvent::Imported { from, to })
 }
@@ -701,6 +705,15 @@ mod tests {
         let saved = setup.database.saved_checksum(&card, &file).unwrap();
         assert_eq!(saved, Some(hash_file(&file.path).unwrap()));
         assert_eq!(setup.import("2026-12-26").0, summary(1, 0, 0));
+    }
+
+    #[test]
+    fn an_imported_copy_does_not_have_to_be_read_again() {
+        let setup = Setup::new(&[("DCIM/a.jpg", "one")]);
+        setup.import("2026-12-26");
+        let copy = scan(&setup.photos()).next().unwrap().unwrap();
+        let saved = setup.database.saved_checksum(&setup.photos(), &copy);
+        assert_eq!(saved.unwrap(), Some(hash_file(&copy.path).unwrap()));
     }
 
     #[test]
