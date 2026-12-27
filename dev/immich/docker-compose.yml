@@ -23,6 +23,10 @@ services:
       - /etc/localtime:/etc/localtime:ro
     env_file:
       - .env
+    environment:
+      # Only the API: no thumbnails, no metadata read from photos, and no machine learning. To have the first two:
+      # IMMICH_WORKERS_INCLUDE=api,microservices podman compose up -d
+      IMMICH_WORKERS_INCLUDE: ${IMMICH_WORKERS_INCLUDE:-api}
     ports:
       - '2283:2283'
     depends_on:
