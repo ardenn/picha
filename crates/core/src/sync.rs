@@ -79,6 +79,17 @@ pub enum FileError {
 }
 
 impl FileError {
+    /// The file or folder it is about, if known.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Scan(error) => error.path(),
+            Self::Read { path, .. } | Self::Changed { path } | Self::Upload { path, .. } => {
+                Some(path)
+            }
+        }
+    }
+
     /// Whether the same file could work a little later.
     fn is_temporary(&self) -> bool {
         matches!(self, Self::Upload { source, .. } if source.is_temporary())

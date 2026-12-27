@@ -76,6 +76,18 @@ pub enum FileError {
     Copy(#[from] CopyError),
 }
 
+impl FileError {
+    /// The file or folder it is about, if known.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Scan(error) => error.path(),
+            Self::Read { path, .. } => Some(path),
+            Self::Copy(error) => Some(error.path()),
+        }
+    }
+}
+
 /// Why the whole import stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {

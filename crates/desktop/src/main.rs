@@ -6,6 +6,7 @@ mod folder_chooser;
 mod library;
 mod preferences;
 mod progress;
+mod progress_card;
 mod server_form;
 mod source_page;
 mod sources;

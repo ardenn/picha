@@ -33,6 +33,17 @@ pub enum ScanError {
     Modified { path: PathBuf, source: io::Error },
 }
 
+impl ScanError {
+    /// The file or folder it is about, if known.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Walk(error) => error.path(),
+            Self::Modified { path, .. } => Some(path),
+        }
+    }
+}
+
 /// Finds the media files in `root` and its subfolders, ordered by name within each folder.
 ///
 /// Hidden items, system folders and symbolic links are skipped. The folder is read as the iterator advances, and an

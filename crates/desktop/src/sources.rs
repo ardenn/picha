@@ -17,12 +17,15 @@ pub struct SourceRow {
     pub is_available: bool,
     /// What the window is doing, which may be an import from another source.
     pub job: Option<Job>,
+    /// How far the import that is running has got, whichever source it is from.
+    pub percent: u8,
 }
 
 #[derive(Debug, Clone)]
 pub enum Input {
     /// The window has started or finished a job.
     JobChanged(Option<Job>),
+    Percent(u8),
 }
 
 #[relm4::factory(pub)]
@@ -56,8 +59,13 @@ impl FactoryComponent for SourceRow {
                 set_visible: !self.is_available,
             },
 
-            gtk::Spinner {
-                set_spinning: true,
+            gtk::Label {
+                add_css_class: "caption",
+                add_css_class: "dim-label",
+                // Keeps the digits the same width, so that the text doesn't jump about.
+                add_css_class: "numeric",
+                #[watch]
+                set_label: &format!("{}%", self.percent),
                 #[watch]
                 set_visible: self.is_importing(),
             },
@@ -70,7 +78,11 @@ impl FactoryComponent for SourceRow {
 
     fn update(&mut self, input: Input, _sender: FactorySender<Self>) {
         match input {
-            Input::JobChanged(job) => self.job = job,
+            Input::JobChanged(job) => {
+                self.job = job;
+                self.percent = 0;
+            }
+            Input::Percent(percent) => self.percent = percent,
         }
     }
 }
@@ -105,6 +117,7 @@ fn rows(database: &Database) -> Result<Vec<SourceRow>, DatabaseError> {
             is_available: source.folder.is_dir(),
             source,
             job: None,
+            percent: 0,
         })
         .collect())
 }

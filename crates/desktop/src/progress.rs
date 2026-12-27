@@ -14,9 +14,29 @@ pub struct Progress {
     files: usize,
     checked: usize,
     finished: usize,
+    imported: usize,
+    skipped: usize,
     pub status: String,
-    /// One line for each file that failed.
-    pub failures: Vec<String>,
+    /// The name of the file an import is busy with.
+    pub file: String,
+    pub failures: Vec<Failure>,
+}
+
+/// A file that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The name of the file, or of a folder that couldn't be read.
+    pub name: String,
+    pub reason: String,
+}
+
+impl Failure {
+    fn new(name: Option<String>, error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            name: name.unwrap_or_else(|| "Unknown file".to_owned()),
+            reason: format!("{:#}", error.into()),
+        }
+    }
 }
 
 impl Progress {
@@ -33,7 +53,7 @@ impl Progress {
                 reason: sync::SkipReason::AlreadyInImmich,
                 ..
             } => self.finished += 1,
-            SyncEvent::Failed { error } => self.failed(error),
+            SyncEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
             // Not part of the total.
             SyncEvent::Skipped {
                 reason: sync::SkipReason::Sidecar,
@@ -45,22 +65,31 @@ impl Progress {
     pub fn apply_import(&mut self, event: ImportEvent) {
         match event {
             ImportEvent::Found { files } => self.found(files),
-            ImportEvent::Hashing { .. } => self.checking(),
+            ImportEvent::Hashing { path } => {
+                self.checked += 1;
+                self.importing(&path);
+            }
             ImportEvent::Importing { path } => {
                 // Sidecars are part of the total, but aren't checked.
                 if MediaKind::from_path(&path) == Some(MediaKind::Sidecar) {
                     self.checked += 1;
                 }
-                self.status = format!("Importing {} of {}", self.finished + 1, self.files);
+                self.importing(&path);
             }
             ImportEvent::Skipped { reason, .. } => {
                 if reason == import::SkipReason::SidecarAlone {
                     self.checked += 1;
                 }
+                self.skipped += 1;
                 self.finished += 1;
             }
-            ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => self.finished += 1,
-            ImportEvent::Failed { error } => self.failed(error),
+            ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => {
+                self.imported += 1;
+                self.finished += 1;
+            }
+            ImportEvent::Failed { error } => {
+                self.failed(Failure::new(error.path().map(name), error));
+            }
         }
     }
 
@@ -74,12 +103,33 @@ impl Progress {
         self.status = format!("Checking {} of {}", self.checked, self.files);
     }
 
-    fn failed(&mut self, error: impl Into<anyhow::Error>) {
+    fn importing(&mut self, path: &Path) {
+        self.status = format!("Importing {} of {}", self.finished + 1, self.files);
+        self.file = name(path);
+    }
+
+    fn failed(&mut self, failure: Failure) {
         // Before any file is found, failures come from the scan and aren't part of the total.
         if self.files > 0 {
             self.finished += 1;
         }
-        self.failures.push(format!("{:#}", error.into()));
+        self.failures.push(failure);
+    }
+
+    /// How many files an import has dealt with, by outcome.
+    pub fn import_counts(&self) -> String {
+        format!(
+            "{} imported · {} skipped · {} failed",
+            self.imported,
+            self.skipped,
+            self.failures.len()
+        )
+    }
+
+    /// The fraction as a whole percentage, rounded down.
+    pub fn percent(&self) -> u8 {
+        let percent = ((self.checked + self.finished) * 100).checked_div(self.files * 2);
+        percent.map_or(0, |percent| u8::try_from(percent).unwrap_or(100))
     }
 
     /// From 0 to 1. Checking a file and dealing with it afterwards each count as half.
@@ -135,6 +185,7 @@ mod tests {
     fn starts_at_zero() {
         assert_fraction(&after([]), 0.0);
         assert_fraction(&after([SyncEvent::Found { files: 0 }]), 0.0);
+        assert_eq!(after([]).percent(), 0);
     }
 
     #[test]
@@ -163,7 +214,11 @@ mod tests {
             failed(),
         ]);
         assert_fraction(&progress, 1.0);
-        assert_eq!(progress.failures, ["could not read DCIM/a.jpg: bad sector"]);
+        let failure = Failure {
+            name: "a.jpg".into(),
+            reason: "could not read DCIM/a.jpg: bad sector".into(),
+        };
+        assert_eq!(progress.failures, [failure]);
     }
 
     #[test]
@@ -198,8 +253,15 @@ mod tests {
             progress.apply_import(event);
         }
         assert_eq!(progress.status, "Importing 3 of 3");
+        assert_eq!(progress.file, "a.xmp");
         assert!(progress.fraction() < 1.0);
+        assert_eq!(progress.percent(), 83);
         progress.apply_import(imported("a.xmp"));
         assert!((progress.fraction() - 1.0).abs() < f64::EPSILON);
+        assert_eq!(progress.percent(), 100);
+        assert_eq!(
+            progress.import_counts(),
+            "2 imported · 1 skipped · 0 failed"
+        );
     }
 }

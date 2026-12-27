@@ -65,7 +65,9 @@ pub struct App {
     job: Option<Job>,
     /// Tells the job that is running to stop. Each job gets a new one.
     cancel: CancellationToken,
-    /// About the job that is running, or the last one.
+    /// How far the import that is running has got.
+    import_percent: u8,
+    /// About the sync that is running, or the last one. The source's page has its own for an import.
     progress: Progress,
 }
 
@@ -153,6 +155,8 @@ pub enum Input {
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source),
+    /// How far the import has got.
+    ImportPercent(u8),
     Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
@@ -173,11 +177,7 @@ pub enum CommandOutput {
     SyncEvent(SyncEvent),
     SyncFinished(Result<sync::Summary, SyncError>),
     ImportEvent(ImportEvent),
-    ImportFinished {
-        /// The name of the source.
-        name: String,
-        result: Result<import::Summary, ImportError>,
-    },
+    ImportFinished(Result<import::Summary, ImportError>),
 }
 
 #[relm4::component(pub)]
@@ -350,7 +350,7 @@ impl Component for App {
                                 gtk::Box {
                                     set_spacing: 12,
                                     #[watch]
-                                    set_visible: model.job.is_some(),
+                                    set_visible: model.job == Some(Job::Sync),
 
                                     gtk::ProgressBar {
                                         set_hexpand: true,
@@ -360,7 +360,6 @@ impl Component for App {
                                     },
 
                                     gtk::Button {
-                                        // It can take a while, as an import finishes the files in progress first.
                                         #[watch]
                                         set_label: if model.cancel.is_cancelled() { "Stopping…" } else { "Cancel" },
                                         #[watch]
@@ -384,7 +383,7 @@ impl Component for App {
                                     #[watch]
                                     set_visible: !model.progress.failures.is_empty(),
                                     #[watch]
-                                    set_label: &model.progress.failures.join("\n"),
+                                    set_label: &model.failure_reasons(),
                                 },
 
                                 // A titled list of rows, drawn as one rounded box.
@@ -475,7 +474,11 @@ impl Component for App {
                 .forward(sender.input_sender(), |library::Output::Sync| Input::Sync),
             source_page: SourcePage::builder().launch(()).forward(
                 sender.input_sender(),
-                |source_page::Output::Import(source)| Input::Import(source),
+                |output| match output {
+                    source_page::Output::Import(source) => Input::Import(source),
+                    source_page::Output::Cancel => Input::Cancel,
+                    source_page::Output::Percent(percent) => Input::ImportPercent(percent),
+                },
             ),
             library_list: gtk::ListBox::default(),
             page: Page::Library,
@@ -486,6 +489,7 @@ impl Component for App {
             import_folder,
             job: None,
             cancel: CancellationToken::new(),
+            import_percent: 0,
             progress,
         };
         model.look_up_server(&sender);
@@ -543,6 +547,13 @@ impl Component for App {
                 sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
             Input::Cancel => self.cancel.cancel(),
+            Input::ImportPercent(percent) => {
+                // The last one can arrive after the import has finished.
+                if matches!(self.job, Some(Job::Import(_))) {
+                    self.import_percent = percent;
+                    self.sources.broadcast(sources::Input::Percent(percent));
+                }
+            }
             Input::OpenPreferences => self.open_preferences(&sender, root),
             Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
                 self.import_folder = Some(folder);
@@ -589,20 +600,14 @@ impl Component for App {
                 self.set_job(None);
                 self.progress.status = "Nothing has been imported yet".into();
             }
-            CommandOutput::ImportEvent(event) => self.progress.apply_import(event),
-            CommandOutput::ImportFinished { name, result } => {
+            CommandOutput::ImportEvent(event) => {
+                self.source_page
+                    .emit(source_page::Input::ImportEvent(event));
+            }
+            CommandOutput::ImportFinished(result) => {
                 self.set_job(None);
                 self.load_library();
-                self.progress.status = match result {
-                    Ok(summary) => format!(
-                        "{}{name}: {} imported, {} skipped, {} failed",
-                        cancelled_prefix(summary.is_cancelled),
-                        summary.imported,
-                        summary.skipped,
-                        summary.failed
-                    ),
-                    Err(error) => format!("{:#}", anyhow::Error::from(error)),
-                };
+                self.source_page.emit(source_page::Input::Finished(result));
             }
             CommandOutput::SyncEvent(event) => self.progress.apply_sync(event),
             CommandOutput::SyncFinished(result) => {
@@ -610,7 +615,11 @@ impl Component for App {
                 self.progress.status = match result {
                     Ok(summary) => format!(
                         "{}{} uploaded, {} skipped, {} failed",
-                        cancelled_prefix(summary.is_cancelled),
+                        if summary.is_cancelled {
+                            "Cancelled. "
+                        } else {
+                            ""
+                        },
                         summary.uploaded,
                         summary.skipped,
                         summary.failed
@@ -731,6 +740,7 @@ impl App {
             // The rows only hear about a new job later.
             source: self.open_source().map(|row| SourceRow {
                 job: self.job.clone(),
+                percent: self.import_percent,
                 ..row.clone()
             }),
             import_folder: self.import_folder.clone(),
@@ -750,6 +760,7 @@ impl App {
     fn show_sources(&mut self, mut rows: Vec<SourceRow>) {
         for row in &mut rows {
             row.job.clone_from(&self.job);
+            row.percent = self.import_percent;
         }
         // Replacing the rows would lose the keyboard focus, so it is only done after a change.
         if self.sources.iter().eq(&rows) {
@@ -801,6 +812,17 @@ impl App {
         self.preferences = Some(dialog);
     }
 
+    /// Why files failed in a sync, one per line.
+    fn failure_reasons(&self) -> String {
+        let reasons: Vec<_> = self
+            .progress
+            .failures
+            .iter()
+            .map(|failure| failure.reason.as_str())
+            .collect();
+        reasons.join("\n")
+    }
+
     fn can_sync(&self) -> bool {
         matches!(self.server, ServerState::Ready(_))
             && self.import_folder.is_some()
@@ -815,6 +837,7 @@ impl App {
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
         self.job = job;
+        self.import_percent = 0;
     }
 
     fn start_job(&mut self, job: Job) {
@@ -833,12 +856,13 @@ impl App {
             return;
         };
         self.start_job(Job::Import(source.folder.clone()));
+        self.source_page
+            .emit(source_page::Input::Started(source.folder.clone()));
 
         let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
             let result = run_import(&source.folder, &import_folder, &cancel, &output);
-            let name = source.name;
-            output.emit(CommandOutput::ImportFinished { name, result });
+            output.emit(CommandOutput::ImportFinished(result));
         });
     }
 
@@ -858,10 +882,6 @@ impl App {
                 .drop_on_shutdown()
         });
     }
-}
-
-fn cancelled_prefix(is_cancelled: bool) -> &'static str {
-    if is_cancelled { "Cancelled. " } else { "" }
 }
 
 fn run_import(

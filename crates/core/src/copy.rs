@@ -27,6 +27,15 @@ pub enum CopyError {
 }
 
 impl CopyError {
+    /// The original, or the name in the import folder if that is what was in the way.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Open { path, .. } | Self::Mismatch(path) | Self::Taken(path) => path,
+            Self::Copy { from, .. } => from,
+        }
+    }
+
     /// Returns a function that turns an I/O error into a failure to copy `from` to `to`.
     fn copying(from: &Path, to: &Path) -> impl Fn(io::Error) -> Self + Copy {
         move |source| Self::Copy {
