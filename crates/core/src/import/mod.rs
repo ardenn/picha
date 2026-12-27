@@ -14,13 +14,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     copy::{CopyError, import_file},
     database::{Database, DatabaseError},
-    hash::hash_file,
+    hash::{Checksum, hash_file},
     media::MediaKind,
     scan::{MediaFile, ScanError, scan},
 };
 
 pub use plan::PlanError;
-use plan::{check_overlap, plan, split_extension};
+use plan::{check_overlap, group_into_sets, plan_set};
 
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
@@ -94,8 +94,8 @@ pub struct Summary {
 
 /// Imports the files in `source` that were never imported before, one at a time. `now` decides the folder they go in.
 ///
-/// Cancelling stops it before the next photo or video. Files that belong together, such as a photo and its sidecar, are
-/// either all imported or all left for the next import.
+/// Files that belong together, such as a photo and its sidecar, form a set. Each set is checked and imported before the
+/// next one is read. Cancelling leaves the remaining sets for the next import, and never splits one.
 ///
 /// This reads every file in `source`, so it can take minutes and must not run on a thread that has to stay responsive.
 ///
@@ -123,7 +123,6 @@ pub fn import(
             source: error,
         });
     }
-    // Checked again by `plan`, but only after every file has been read.
     check_overlap(&source, import_folder)?;
     let mut progress = Progress {
         on_event,
@@ -132,34 +131,44 @@ pub fn import(
     };
 
     let files = find_files(&source, &mut progress);
-    let new = keep_new(database, files, &mut progress)?;
-    let mut current_set = None;
-    for copy in plan(&source, import_folder, now.date(), new)? {
-        let set = Some(split_extension(&copy.from).0);
-        if set != current_set {
-            if progress.should_stop() {
-                break;
-            }
-            current_set = set;
+    let mut checksums = HashSet::new();
+    for (stem, set) in group_into_sets(files) {
+        if progress.should_stop() {
+            break;
         }
-        let path = copy.from.clone();
-        progress.report(ImportEvent::Importing { path });
-        let event = match import_file(&copy.from, &copy.to) {
-            Ok(checksum) => {
-                if MediaKind::from_path(&copy.from) != Some(MediaKind::Sidecar) {
-                    let import_path = copy.to.strip_prefix(import_folder).unwrap_or(&copy.to);
-                    database.record_import(&checksum, &copy.from, import_path, now.timestamp())?;
+        let new = keep_new(database, set, &mut checksums, &mut progress)?;
+        if new.is_empty() {
+            continue;
+        }
+        // Checking a long video can take a while.
+        if progress.should_stop() {
+            break;
+        }
+        for copy in plan_set(&source, import_folder, now.date(), &stem, new)? {
+            let path = copy.from.clone();
+            progress.report(ImportEvent::Importing { path });
+            let event = match import_file(&copy.from, &copy.to) {
+                Ok(checksum) => {
+                    if MediaKind::from_path(&copy.from) != Some(MediaKind::Sidecar) {
+                        let import_path = copy.to.strip_prefix(import_folder).unwrap_or(&copy.to);
+                        database.record_import(
+                            &checksum,
+                            &copy.from,
+                            import_path,
+                            now.timestamp(),
+                        )?;
+                    }
+                    ImportEvent::Imported {
+                        from: copy.from,
+                        to: copy.to,
+                    }
                 }
-                ImportEvent::Imported {
-                    from: copy.from,
-                    to: copy.to,
-                }
-            }
-            Err(error) => ImportEvent::Failed {
-                error: error.into(),
-            },
-        };
-        progress.report(event);
+                Err(error) => ImportEvent::Failed {
+                    error: error.into(),
+                },
+            };
+            progress.report(event);
+        }
     }
     Ok(progress.summary)
 }
@@ -209,26 +218,23 @@ fn find_files(
     files
 }
 
-/// Leaves out the files that were imported before, and all but the first of any that are the same.
+/// Leaves out the files of a set that were imported before, or that are the same as one checked earlier in this import.
+/// `checksums` holds those of every file checked so far.
 ///
-/// A sidecar is kept if it belongs to a file that is kept. Its own contents don't matter, because the sidecars of two
-/// photos can be identical. If this is cancelled, nothing is kept.
+/// Sidecars are kept if any other file in the set is. Their own contents don't matter, because the sidecars of two
+/// photos can be identical.
 fn keep_new(
     database: &Database,
-    files: Vec<MediaFile>,
+    set: Vec<MediaFile>,
+    checksums: &mut HashSet<Checksum>,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Result<Vec<PathBuf>, DatabaseError> {
-    let (sidecars, media): (Vec<_>, Vec<_>) = files
+    let (sidecars, media): (Vec<_>, Vec<_>) = set
         .into_iter()
         .partition(|file| file.kind == MediaKind::Sidecar);
 
     let mut new = Vec::new();
-    let mut checksums = HashSet::new();
-    let mut stems = HashSet::new();
     for MediaFile { path, .. } in media {
-        if progress.should_stop() {
-            return Ok(Vec::new());
-        }
         progress.report(ImportEvent::Hashing { path: path.clone() });
         let checksum = match hash_file(&path) {
             Ok(checksum) => checksum,
@@ -238,20 +244,21 @@ fn keep_new(
                 continue;
             }
         };
-        if database.is_imported(&checksum)? {
-            let reason = SkipReason::AlreadyImported;
-            progress.report(ImportEvent::Skipped { path, reason });
-        } else if !checksums.insert(checksum) {
+        // Asked first, as the database already has the files imported a moment ago.
+        if !checksums.insert(checksum) {
             let reason = SkipReason::Duplicate;
             progress.report(ImportEvent::Skipped { path, reason });
+        } else if database.is_imported(&checksum)? {
+            let reason = SkipReason::AlreadyImported;
+            progress.report(ImportEvent::Skipped { path, reason });
         } else {
-            stems.insert(split_extension(&path).0);
             new.push(path);
         }
     }
 
+    let has_new_media = !new.is_empty();
     for MediaFile { path, .. } in sidecars {
-        if stems.contains(&split_extension(&path).0) {
+        if has_new_media {
             new.push(path);
         } else {
             let reason = SkipReason::SidecarAlone;
@@ -418,6 +425,43 @@ mod tests {
                 "imported photos/2026-12-26/100CANON/IMG_1.JPG",
             ]
         );
+    }
+
+    #[test]
+    fn imports_each_set_before_checking_the_next() {
+        let setup = Setup::new(&[("a.cr3", "raw"), ("a.jpg", "jpeg"), ("b.jpg", "b")]);
+        let (_, events) = setup.import("2026-12-26");
+        let position = |event: &str| events.iter().position(|e| e == event).unwrap();
+        let first_import = position("importing card/a.cr3").min(position("importing card/a.jpg"));
+        assert!(position("hashing card/a.cr3") < first_import);
+        assert!(position("hashing card/a.jpg") < first_import);
+        assert!(position("imported photos/2026-12-26/a.cr3") < position("hashing card/b.jpg"));
+        assert!(position("imported photos/2026-12-26/a.jpg") < position("hashing card/b.jpg"));
+    }
+
+    #[test]
+    fn cancelling_during_a_later_check_keeps_what_was_imported() {
+        let setup = Setup::new(&[("a.jpg", "a"), ("b.jpg", "b"), ("c.jpg", "c")]);
+        let now: ZonedDateTime = "2026-12-26T12:00[Africa/Nairobi]".parse().unwrap();
+        let cancel = CancellationToken::new();
+        let result = import(
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &now,
+            &cancel,
+            |event| {
+                if matches!(event, ImportEvent::Hashing { path } if path.ends_with("b.jpg")) {
+                    cancel.cancel();
+                }
+            },
+        );
+        let cancelled = Summary {
+            is_cancelled: true,
+            ..summary(1, 0, 0)
+        };
+        assert_eq!(result.unwrap(), cancelled);
+        assert_eq!(setup.import("2026-12-26").0, summary(2, 1, 0));
     }
 
     #[test]

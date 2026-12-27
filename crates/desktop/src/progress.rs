@@ -48,7 +48,7 @@ impl Progress {
                 if MediaKind::from_path(&path) == Some(MediaKind::Sidecar) {
                     self.checked += 1;
                 }
-                self.status = format!("Importing {}", name(&path));
+                self.status = format!("Importing {} of {}", self.finished + 1, self.files);
             }
             ImportEvent::Skipped { reason, .. } => {
                 if reason == import::SkipReason::SidecarAlone {
@@ -194,7 +194,7 @@ mod tests {
         ] {
             progress.apply_import(event);
         }
-        assert_eq!(progress.status, "Importing a.xmp");
+        assert_eq!(progress.status, "Importing 3 of 3");
         assert!(progress.fraction() < 1.0);
         progress.apply_import(imported("a.xmp"));
         assert!((progress.fraction() - 1.0).abs() < f64::EPSILON);

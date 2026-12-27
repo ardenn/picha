@@ -1,7 +1,7 @@
 //! Working out where imported files go.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
     io::{self, ErrorKind},
@@ -10,7 +10,7 @@ use std::{
 
 use jiff::civil::Date;
 
-use crate::media::MediaKind;
+use crate::{media::MediaKind, scan::MediaFile};
 
 /// The folder in which cameras keep their own folders.
 const CAMERA_ROOT: &str = "DCIM";
@@ -35,49 +35,51 @@ pub enum PlanError {
     Read { path: PathBuf, source: io::Error },
 }
 
-/// Works out where each file in `source` should be copied to, without copying anything.
+/// Groups files that differ only in their extension, such as a RAW file, its JPEG and their sidecars. Each group is
+/// keyed by the path its files share.
+pub(super) fn group_into_sets(
+    files: impl IntoIterator<Item = MediaFile>,
+) -> BTreeMap<PathBuf, Vec<MediaFile>> {
+    let mut sets: BTreeMap<PathBuf, Vec<MediaFile>> = BTreeMap::new();
+    for file in files {
+        let (stem, _) = split_extension(&file.path);
+        sets.entry(stem).or_default().push(file);
+    }
+    sets
+}
+
+/// Works out where the files of one set should be copied to, without copying anything. `stem` is the path they share.
 ///
-/// A file goes in a folder named after `date`, and keeps its path within `source`, apart from a leading `DCIM`. If its
-/// name is taken, a number is added. Files that differ only in their extension, such as a RAW file and its JPEG, get
-/// the same number.
+/// They go in a folder named after `date`, and keep their path within `source`, apart from a leading `DCIM`. If any of
+/// their names is taken, they all get the same number. Only files that are already there count as taken, so each set
+/// has to be copied before the next is planned.
 ///
 /// # Errors
 ///
-/// Returns an error if one folder is inside the other, if a file isn't in `source`, or if the import folder can't be
-/// read.
-pub(super) fn plan(
+/// Returns an error if the set isn't in `source`, or if the import folder can't be read.
+pub(super) fn plan_set(
     source: &Path,
     import_folder: &Path,
     date: Date,
-    files: impl IntoIterator<Item = PathBuf>,
+    stem: &Path,
+    files: Vec<PathBuf>,
 ) -> Result<Vec<PlannedCopy>, PlanError> {
-    check_overlap(source, import_folder)?;
-    let dated_folder = import_folder.join(date.to_string());
+    let Ok(relative) = stem.strip_prefix(source) else {
+        return Err(PlanError::OutsideSource(stem.to_owned()));
+    };
+    let target = import_folder
+        .join(date.to_string())
+        .join(relative.strip_prefix(CAMERA_ROOT).unwrap_or(relative));
+    let extensions: Vec<_> = files.iter().map(|file| split_extension(file).1).collect();
+    let target = free_name(&target, &extensions)?;
 
-    // Keyed by the path within `source`, without its extension.
-    let mut sets: BTreeMap<PathBuf, Vec<(PathBuf, OsString)>> = BTreeMap::new();
-    for file in files {
-        let Ok(relative) = file.strip_prefix(source) else {
-            return Err(PlanError::OutsideSource(file));
-        };
-        let (stem, extension) = split_extension(relative);
-        sets.entry(stem).or_default().push((file, extension));
-    }
-
-    let mut taken = HashSet::new();
-    let mut copies = Vec::new();
-    for (stem, members) in sets {
-        let target = dated_folder.join(stem.strip_prefix(CAMERA_ROOT).unwrap_or(&stem));
-        let extensions: Vec<_> = members.iter().map(|(_, extension)| extension).collect();
-        let target = free_name(&target, &extensions, &taken)?;
-
-        for (from, extension) in members {
-            let to = append(&target, &extension);
-            taken.insert(to.clone());
-            copies.push(PlannedCopy { from, to });
-        }
-    }
-    Ok(copies)
+    let copies = files.into_iter().zip(extensions);
+    Ok(copies
+        .map(|(from, extension)| PlannedCopy {
+            from,
+            to: append(&target, extension),
+        })
+        .collect())
 }
 
 /// Splits `IMG_1.JPG` into `IMG_1` and `.JPG`. A sidecar can be named after the whole file, so `IMG_1.JPG.xmp` becomes
@@ -106,28 +108,19 @@ fn append(path: &Path, suffix: impl AsRef<OsStr>) -> PathBuf {
 }
 
 /// Returns `target`, with a number added if any of its files would replace another.
-fn free_name(
-    target: &Path,
-    extensions: &[&OsString],
-    taken: &HashSet<PathBuf>,
-) -> Result<PathBuf, PlanError> {
+fn free_name(target: &Path, extensions: &[OsString]) -> Result<PathBuf, PlanError> {
     let mut candidate = target.to_owned();
     let mut number = 2;
-    while is_any_taken(&candidate, extensions, taken)? {
+    while is_any_taken(&candidate, extensions)? {
         candidate = append(target, format!("-{number}"));
         number += 1;
     }
     Ok(candidate)
 }
 
-fn is_any_taken(
-    target: &Path,
-    extensions: &[&OsString],
-    taken: &HashSet<PathBuf>,
-) -> Result<bool, PlanError> {
+fn is_any_taken(target: &Path, extensions: &[OsString]) -> Result<bool, PlanError> {
     for extension in extensions {
-        let path = append(target, extension);
-        if taken.contains(&path) || is_on_disk(&path)? {
+        if is_on_disk(&append(target, extension))? {
             return Ok(true);
         }
     }
@@ -182,6 +175,8 @@ fn real_path(path: &Path) -> Result<PathBuf, PlanError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use jiff::civil::date;
     use tempfile::TempDir;
 
@@ -214,7 +209,8 @@ mod tests {
             fs::write(path, "data").unwrap();
         }
 
-        /// Plans to import these files from the card, and returns where each goes within the dated folder.
+        /// Plans to import these files from the card, and returns where each goes within the dated folder. An empty
+        /// file is put there, as if it had been copied.
         fn plan(&self, files: &[&str]) -> Vec<(String, String)> {
             let card = self.card();
             let dated_folder = self.photos().join("2026-12-26");
@@ -222,12 +218,27 @@ mod tests {
                 let path = path.strip_prefix(folder).unwrap();
                 path.to_str().unwrap().to_owned()
             };
-            let paths = files.iter().map(|file| card.join(file));
-            plan(&card, &self.photos(), date(2026, 12, 26), paths)
-                .unwrap()
-                .iter()
-                .map(|copy| (text(&copy.from, &card), text(&copy.to, &dated_folder)))
-                .collect()
+            let mut planned = Vec::new();
+            for (stem, set) in group_into_sets(files.iter().map(|file| media_file(card.join(file))))
+            {
+                let paths = set.into_iter().map(|file| file.path).collect();
+                let day = date(2026, 12, 26);
+                for copy in plan_set(&card, &self.photos(), day, &stem, paths).unwrap() {
+                    let to = text(&copy.to, &dated_folder);
+                    self.already_imported(&to);
+                    planned.push((text(&copy.from, &card), to));
+                }
+            }
+            planned
+        }
+    }
+
+    fn media_file(path: PathBuf) -> MediaFile {
+        MediaFile {
+            kind: MediaKind::from_path(&path).unwrap(),
+            path,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -298,17 +309,16 @@ mod tests {
     fn refuses_folders_inside_one_another() {
         let folders = Folders::new();
         let card = folders.card();
-        let day = date(2026, 12, 26);
         for (source, import_folder) in [
             (card.clone(), card.clone()),
             (card.clone(), card.join("new/photos")),
             (card.clone(), folders.root.path().to_owned()),
         ] {
-            let error = plan(&source, &import_folder, day, []).unwrap_err();
+            let error = check_overlap(&source, &import_folder).unwrap_err();
             assert!(matches!(error, PlanError::Overlap { .. }), "{error}");
         }
         // Only the start of the name is the same.
-        plan(&card, &folders.root.path().join("card-copies"), day, []).unwrap();
+        check_overlap(&card, &folders.root.path().join("card-copies")).unwrap();
     }
 
     #[cfg(unix)]
@@ -318,24 +328,24 @@ mod tests {
         let link = folders.root.path().join("link");
         std::os::unix::fs::symlink(folders.card(), &link).unwrap();
         let import_folder = link.join("photos");
-        let error = plan(&folders.card(), &import_folder, date(2026, 12, 26), []).unwrap_err();
+        let error = check_overlap(&folders.card(), &import_folder).unwrap_err();
         assert!(matches!(error, PlanError::Overlap { .. }), "{error}");
     }
 
     #[test]
     fn refuses_a_file_from_elsewhere() {
         let folders = Folders::new();
-        let elsewhere = [PathBuf::from("/elsewhere/a.jpg")];
-        let error = plan(
+        let error = plan_set(
             &folders.card(),
             &folders.photos(),
             date(2026, 12, 26),
-            elsewhere,
+            Path::new("/elsewhere/a"),
+            vec!["/elsewhere/a.jpg".into()],
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "/elsewhere/a.jpg is not in the folder being imported"
+            "/elsewhere/a is not in the folder being imported"
         );
     }
 }
