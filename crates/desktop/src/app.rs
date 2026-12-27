@@ -27,6 +27,7 @@ use crate::{
     server_form::{self, ServerForm},
     source_page::{self, SourcePage},
     sources::{self, SourceRow},
+    toast,
     uploads_page::{self, UploadsPage},
 };
 
@@ -72,8 +73,10 @@ pub struct App {
     cancel: CancellationToken,
     /// How far the job that is running has got.
     percent: u8,
-    /// A message that isn't about a job. Empty if there is none.
-    status: String,
+    /// Shows messages that aren't about a job or the server.
+    toasts: adw::ToastOverlay,
+    /// Why the sources couldn't be read, if the last attempt failed.
+    sources_error: Option<String>,
 }
 
 /// What can be opened from the sidebar.
@@ -110,23 +113,41 @@ enum ServerState {
     /// No server has been added yet.
     NotSetUp,
     Ready(Server),
-    /// There is a server, but it can't be used. The reason is in the status text.
-    Failed,
+    /// There is a server, but it can't be used, for this reason.
+    Failed(String),
 }
 
 impl ServerState {
+    fn failed(error: impl Into<anyhow::Error>) -> Self {
+        Self::Failed(format!("{:#}", error.into()))
+    }
+
+    /// How many lines `detail` may take up, where 0 means as many as it needs.
+    fn detail_lines(&self) -> i32 {
+        match self {
+            Self::Failed(_) => 0,
+            Self::LookingUp | Self::NotSetUp | Self::Ready(_) => 1,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::LookingUp => "Connecting…",
             Self::Ready(server) => &server.name,
-            Self::NotSetUp | Self::Failed => "Not connected",
+            Self::NotSetUp | Self::Failed(_) => "Not connected",
         }
     }
 
-    fn address(&self) -> &str {
+    /// Its address, or what is wrong.
+    fn detail(&self) -> &str {
         match self {
             Self::Ready(server) => &server.address,
-            Self::LookingUp | Self::NotSetUp | Self::Failed => "",
+            Self::Failed(reason) => reason,
+            Self::LookingUp | Self::NotSetUp => "",
         }
     }
 }
@@ -207,238 +228,241 @@ impl Component for App {
                 }
             },
 
-            gtk::Box {
-                // Keeps bars fixed at the top or bottom, with the content between them.
-                adw::ToolbarView {
-                    set_hexpand: true,
-                    #[watch]
-                    set_visible: model.needs_setup(),
-
-                    // The title bar, with room for buttons at either end.
-                    add_top_bar = &adw::HeaderBar {
-                        // A button that opens a menu.
-                        pack_end = &gtk::MenuButton {
-                            set_icon_name: "open-menu-symbolic",
-                            set_tooltip_text: Some("Main Menu"),
-                            set_menu_model: Some(&menu),
-                        },
-                    },
-
-                    // A centred title and description that fill the window, with a widget below.
-                    adw::StatusPage {
-                        set_title: "Welcome to Picha",
-                        set_description: Some("Connect to your Immich server to get started."),
-                        set_vexpand: true,
-
-                        // Limits how wide its content gets, and centres it when there is more room.
-                        adw::Clamp {
-                            set_maximum_size: 420,
-
-                            #[local_ref]
-                            welcome_form -> gtk::Box {},
-                        },
-                    },
-                },
-
-                // A sidebar with the main content beside it.
-                adw::NavigationSplitView {
-                    set_hexpand: true,
-                    set_min_sidebar_width: 240.0,
-                    set_max_sidebar_width: 280.0,
-                    #[watch]
-                    set_visible: !model.needs_setup(),
-
-                    #[wrap(Some)]
-                    set_sidebar = &adw::NavigationPage {
-                        set_title: "Picha",
-
-                        #[wrap(Some)]
-                        set_child = &adw::ToolbarView {
-                            add_top_bar = &adw::HeaderBar {
-                                pack_end = &gtk::MenuButton {
-                                    set_icon_name: "open-menu-symbolic",
-                                    set_tooltip_text: Some("Main Menu"),
-                                    set_primary: true,
-                                    set_menu_model: Some(&menu),
-                                },
-                            },
-
-                            // Adds scroll bars when its content is too big. It isn't a window of its own.
-                            gtk::ScrolledWindow {
-                                set_hscrollbar_policy: gtk::PolicyType::Never,
-
-                                gtk::Box {
-                                    set_orientation: gtk::Orientation::Vertical,
-
-                                    gtk::Label {
-                                        set_label: "Sources",
-                                        set_xalign: 0.0,
-                                        set_margin_top: 6,
-                                        set_margin_start: 18,
-                                        add_css_class: "caption-heading",
-                                        add_css_class: "dim-label",
-                                    },
-
-                                    gtk::Label {
-                                        #[watch]
-                                        set_visible: model.sources.is_empty(),
-                                        set_label: "Add a camera card, or any other folder with photos and videos.",
-                                        set_wrap: true,
-                                        set_xalign: 0.0,
-                                        set_margin_top: 6,
-                                        set_margin_horizontal: 18,
-                                    },
-
-                                    #[local_ref]
-                                    sources_list -> gtk::ListBox {
-                                        // Draws the rows as places to go to.
-                                        add_css_class: "navigation-sidebar",
-                                        #[watch]
-                                        set_visible: !model.sources.is_empty(),
-                                        connect_row_selected[sender] => move |_, row| {
-                                            // `None` when the selection moves to the other list.
-                                            if let Some(row) = row {
-                                                sender.input(Input::ShowSource(row.index()));
-                                            }
-                                        },
-                                    },
-
-                                    gtk::Button {
-                                        set_margin_horizontal: 6,
-                                        add_css_class: "flat",
-                                        connect_clicked => Input::ChooseSource,
-
-                                        gtk::Box {
-                                            set_spacing: 12,
-                                            gtk::Image {
-                                                set_icon_name: Some("list-add-symbolic"),
-                                            },
-                                            gtk::Label {
-                                                set_label: "Add Source…",
-                                                add_css_class: "body",
-                                            },
-                                        },
-                                    },
-
-                                    gtk::Label {
-                                        set_label: "Prepare & Upload",
-                                        set_xalign: 0.0,
-                                        set_margin_top: 18,
-                                        set_margin_start: 18,
-                                        add_css_class: "caption-heading",
-                                        add_css_class: "dim-label",
-                                    },
-
-                                    #[local_ref]
-                                    pages_list -> gtk::ListBox {
-                                        add_css_class: "navigation-sidebar",
-                                        connect_row_selected[sender] => move |_, row| {
-                                            match row.map(ListBoxRowExt::index) {
-                                                Some(LIBRARY_ROW) => sender.input(Input::ShowLibrary),
-                                                Some(UPLOADS_ROW) => sender.input(Input::ShowUploads),
-                                                // `None` when the selection moves to the other list.
-                                                _ => {}
-                                            }
-                                        },
-
-                                        gtk::Box {
-                                            set_spacing: 12,
-                                            gtk::Image {
-                                                set_icon_name: Some("view-grid-symbolic"),
-                                            },
-                                            gtk::Label {
-                                                set_label: "Library",
-                                            },
-                                        },
-
-                                        gtk::Box {
-                                            set_spacing: 12,
-                                            gtk::Image {
-                                                set_icon_name: Some("document-send-symbolic"),
-                                            },
-                                            gtk::Label {
-                                                set_label: "Uploads",
-                                                set_xalign: 0.0,
-                                                set_hexpand: true,
-                                            },
-                                            gtk::Label {
-                                                add_css_class: "caption",
-                                                add_css_class: "dim-label",
-                                                add_css_class: "numeric",
-                                                #[watch]
-                                                set_label: &format!("{}%", model.percent),
-                                                #[watch]
-                                                set_visible: model.job == Some(Job::Sync),
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-
-                            add_bottom_bar = &gtk::Box {
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 12,
-                                set_margin_all: 12,
-
-                                gtk::Label {
-                                    set_wrap: true,
-                                    set_wrap_mode: gtk::pango::WrapMode::WordChar,
-                                    #[watch]
-                                    set_visible: !model.status.is_empty(),
-                                    #[watch]
-                                    set_label: &model.status,
-                                },
-
-                                // A titled list of rows, drawn as one rounded box.
-                                adw::PreferencesGroup {
-                                    // A list row with a title and subtitle, and room for widgets at either end.
-                                    adw::ActionRow {
-                                        // Otherwise an `&` in a name would be read as markup.
-                                        set_use_markup: false,
-                                        #[watch]
-                                        set_title: model.server.name(),
-                                        #[watch]
-                                        set_subtitle: model.server.address(),
-                                        set_subtitle_lines: 1,
-
-                                        add_prefix = &gtk::Image {
-                                            set_icon_name: Some("network-server-symbolic"),
-                                        },
-
-                                        // A button that opens a menu.
-                                        add_suffix = &gtk::MenuButton {
-                                            set_direction: gtk::ArrowType::Up,
-                                            set_tooltip_text: Some("Switch Server"),
-                                            set_valign: gtk::Align::Center,
-                                            add_css_class: "flat",
-                                            set_menu_model: Some(&model.server_menu),
-                                            #[watch]
-                                            set_visible: model.server_menu.n_items() > 1,
-                                            #[watch]
-                                            set_sensitive: model.job.is_none(),
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                    },
-
-                    #[wrap(Some)]
-                    set_content = &adw::NavigationPage {
+            // Shows short messages over its content.
+            #[local_ref]
+            toasts -> adw::ToastOverlay {
+                gtk::Box {
+                    // Keeps bars fixed at the top or bottom, with the content between them.
+                    adw::ToolbarView {
+                        set_hexpand: true,
                         #[watch]
-                        set_title: &model.page_title(),
+                        set_visible: model.needs_setup(),
 
-                        // Shows one of its children at a time.
+                        // The title bar, with room for buttons at either end.
+                        add_top_bar = &adw::HeaderBar {
+                            // A button that opens a menu.
+                            pack_end = &gtk::MenuButton {
+                                set_icon_name: "open-menu-symbolic",
+                                set_tooltip_text: Some("Main Menu"),
+                                set_menu_model: Some(&menu),
+                            },
+                        },
+
+                        // A centred title and description that fill the window, with a widget below.
+                        adw::StatusPage {
+                            set_title: "Welcome to Picha",
+                            set_description: Some("Connect to your Immich server to get started."),
+                            set_vexpand: true,
+
+                            // Limits how wide its content gets, and centres it when there is more room.
+                            adw::Clamp {
+                                set_maximum_size: 420,
+
+                                #[local_ref]
+                                welcome_form -> gtk::Box {},
+                            },
+                        },
+                    },
+
+                    // A sidebar with the main content beside it.
+                    adw::NavigationSplitView {
+                        set_hexpand: true,
+                        set_min_sidebar_width: 240.0,
+                        set_max_sidebar_width: 280.0,
+                        #[watch]
+                        set_visible: !model.needs_setup(),
+
                         #[wrap(Some)]
-                        set_child = &gtk::Stack {
-                            add_named: (model.library.widget(), Some("library")),
-                            add_named: (model.source_page.widget(), Some("source")),
-                            add_named: (model.uploads_page.widget(), Some("uploads")),
+                        set_sidebar = &adw::NavigationPage {
+                            set_title: "Picha",
+
+                            #[wrap(Some)]
+                            set_child = &adw::ToolbarView {
+                                add_top_bar = &adw::HeaderBar {
+                                    pack_end = &gtk::MenuButton {
+                                        set_icon_name: "open-menu-symbolic",
+                                        set_tooltip_text: Some("Main Menu"),
+                                        set_primary: true,
+                                        set_menu_model: Some(&menu),
+                                    },
+                                },
+
+                                // Adds scroll bars when its content is too big. It isn't a window of its own.
+                                gtk::ScrolledWindow {
+                                    set_hscrollbar_policy: gtk::PolicyType::Never,
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Vertical,
+
+                                        gtk::Label {
+                                            set_label: "Sources",
+                                            set_xalign: 0.0,
+                                            set_margin_top: 6,
+                                            set_margin_start: 18,
+                                            add_css_class: "caption-heading",
+                                            add_css_class: "dim-label",
+                                        },
+
+                                        gtk::Label {
+                                            #[watch]
+                                            set_visible: model.sources.is_empty(),
+                                            set_label: "Add a camera card, or any other folder with photos and videos.",
+                                            set_wrap: true,
+                                            set_xalign: 0.0,
+                                            set_margin_top: 6,
+                                            set_margin_horizontal: 18,
+                                        },
+
+                                        #[local_ref]
+                                        sources_list -> gtk::ListBox {
+                                            // Draws the rows as places to go to.
+                                            add_css_class: "navigation-sidebar",
+                                            #[watch]
+                                            set_visible: !model.sources.is_empty(),
+                                            connect_row_selected[sender] => move |_, row| {
+                                                // `None` when the selection moves to the other list.
+                                                if let Some(row) = row {
+                                                    sender.input(Input::ShowSource(row.index()));
+                                                }
+                                            },
+                                        },
+
+                                        gtk::Button {
+                                            set_margin_horizontal: 6,
+                                            add_css_class: "flat",
+                                            connect_clicked => Input::ChooseSource,
+
+                                            gtk::Box {
+                                                set_spacing: 12,
+                                                gtk::Image {
+                                                    set_icon_name: Some("list-add-symbolic"),
+                                                },
+                                                gtk::Label {
+                                                    set_label: "Add Source…",
+                                                    add_css_class: "body",
+                                                },
+                                            },
+                                        },
+
+                                        gtk::Label {
+                                            set_label: "Prepare & Upload",
+                                            set_xalign: 0.0,
+                                            set_margin_top: 18,
+                                            set_margin_start: 18,
+                                            add_css_class: "caption-heading",
+                                            add_css_class: "dim-label",
+                                        },
+
+                                        #[local_ref]
+                                        pages_list -> gtk::ListBox {
+                                            add_css_class: "navigation-sidebar",
+                                            connect_row_selected[sender] => move |_, row| {
+                                                match row.map(ListBoxRowExt::index) {
+                                                    Some(LIBRARY_ROW) => sender.input(Input::ShowLibrary),
+                                                    Some(UPLOADS_ROW) => sender.input(Input::ShowUploads),
+                                                    // `None` when the selection moves to the other list.
+                                                    _ => {}
+                                                }
+                                            },
+
+                                            gtk::Box {
+                                                set_spacing: 12,
+                                                gtk::Image {
+                                                    set_icon_name: Some("view-grid-symbolic"),
+                                                },
+                                                gtk::Label {
+                                                    set_label: "Library",
+                                                },
+                                            },
+
+                                            gtk::Box {
+                                                set_spacing: 12,
+                                                gtk::Image {
+                                                    set_icon_name: Some("document-send-symbolic"),
+                                                },
+                                                gtk::Label {
+                                                    set_label: "Uploads",
+                                                    set_xalign: 0.0,
+                                                    set_hexpand: true,
+                                                },
+                                                gtk::Label {
+                                                    add_css_class: "caption",
+                                                    add_css_class: "dim-label",
+                                                    add_css_class: "numeric",
+                                                    #[watch]
+                                                    set_label: &format!("{}%", model.percent),
+                                                    #[watch]
+                                                    set_visible: model.job == Some(Job::Sync),
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+
+                                add_bottom_bar = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 12,
+                                    set_margin_all: 12,
+
+                                    // A titled list of rows, drawn as one rounded box.
+                                    adw::PreferencesGroup {
+                                        // A list row with a title and subtitle, and room for widgets at either end.
+                                        adw::ActionRow {
+                                            // Otherwise an `&` in a name would be read as markup.
+                                            set_use_markup: false,
+                                            #[watch]
+                                            set_title: model.server.name(),
+                                            #[watch]
+                                            set_subtitle: model.server.detail(),
+                                            #[watch]
+                                            set_subtitle_lines: model.server.detail_lines(),
+
+                                            add_prefix = &gtk::Image {
+                                                #[watch]
+                                                set_icon_name: Some(if model.server.is_failed() {
+                                                    "dialog-warning-symbolic"
+                                                } else {
+                                                    "network-server-symbolic"
+                                                }),
+                                                #[watch]
+                                                set_class_active: ("error", model.server.is_failed()),
+                                            },
+
+                                            // A button that opens a menu.
+                                            add_suffix = &gtk::MenuButton {
+                                                set_direction: gtk::ArrowType::Up,
+                                                set_tooltip_text: Some("Switch Server"),
+                                                set_valign: gtk::Align::Center,
+                                                add_css_class: "flat",
+                                                set_menu_model: Some(&model.server_menu),
+                                                #[watch]
+                                                set_visible: model.server_menu.n_items() > 1,
+                                                #[watch]
+                                                set_sensitive: model.job.is_none(),
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+
+                        #[wrap(Some)]
+                        set_content = &adw::NavigationPage {
                             #[watch]
-                            set_visible_child_name: match model.page {
-                                Page::Library => "library",
-                                Page::Uploads => "uploads",
-                                Page::Source(_) => "source",
+                            set_title: &model.page_title(),
+
+                            // Shows one of its children at a time.
+                            #[wrap(Some)]
+                            set_child = &gtk::Stack {
+                                add_named: (model.library.widget(), Some("library")),
+                                add_named: (model.source_page.widget(), Some("source")),
+                                add_named: (model.uploads_page.widget(), Some("uploads")),
+                                #[watch]
+                                set_visible_child_name: match model.page {
+                                    Page::Library => "library",
+                                    Page::Uploads => "uploads",
+                                    Page::Source(_) => "source",
+                                },
                             },
                         },
                     },
@@ -456,11 +480,11 @@ impl Component for App {
             sender.input_sender(),
             |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
         );
-        let mut status = String::new();
+        let toasts = adw::ToastOverlay::new();
         let import_folder = match import_folder() {
             Ok(folder) => Some(folder),
             Err(error) => {
-                status = format!("{:#}", anyhow::Error::from(error));
+                toasts.add_toast(toast::error(error));
                 None
             }
         };
@@ -501,7 +525,8 @@ impl Component for App {
             job: None,
             cancel: CancellationToken::new(),
             percent: 0,
-            status,
+            toasts,
+            sources_error: None,
         };
         model.look_up_server(&sender);
         load_sources(&sender);
@@ -510,6 +535,7 @@ impl Component for App {
         menu.append(Some("Preferences"), Some("win.preferences"));
         let welcome_form = model.welcome_form.widget();
         let sources_list = model.sources.widget();
+        let toasts = &model.toasts;
         let pages_list = &model.pages_list;
         let widgets = view_output!();
         model.select_page();
@@ -525,8 +551,7 @@ impl Component for App {
             Input::SwitchServer(id) => {
                 if self.server_id.as_ref() != Some(&id) {
                     self.server_id = Some(id);
-                    // What they say is about the other server.
-                    self.status.clear();
+                    // What it says is about the other server.
                     self.uploads_page.emit(uploads_page::Input::Clear);
                     self.look_up_server(&sender);
                 }
@@ -600,19 +625,18 @@ impl Component for App {
                     self.update_server_menu();
                 }
                 Err(ConnectionError::NotSetUp) => self.server = ServerState::NotSetUp,
-                Err(error) => {
-                    self.server = ServerState::Failed;
-                    self.status = format!("{:#}", anyhow::Error::from(error));
-                }
+                Err(error) => self.server = ServerState::failed(error),
             },
-            CommandOutput::Sources(Ok(rows)) => self.show_sources(rows),
-            CommandOutput::Sources(Err(error)) => {
-                self.status = format!("{:#}", anyhow::Error::from(error));
+            CommandOutput::Sources(Ok(rows)) => {
+                self.sources_error = None;
+                self.show_sources(rows);
             }
+            CommandOutput::Sources(Err(error)) => self.show_sources_error(error),
             CommandOutput::NothingToSync => {
                 self.set_job(None);
                 self.uploads_page.emit(uploads_page::Input::Clear);
-                self.status = "Nothing has been imported yet".into();
+                self.toasts
+                    .add_toast(toast::message("Nothing has been imported yet"));
             }
             CommandOutput::ImportEvent(event) => {
                 self.source_page
@@ -655,10 +679,7 @@ impl App {
         self.server_id = Some(connection.id.clone());
         self.server = match Server::new(connection) {
             Ok(server) => ServerState::Ready(server),
-            Err(error) => {
-                self.status = format!("{:#}", anyhow::Error::from(error));
-                ServerState::Failed
-            }
+            Err(error) => ServerState::failed(error),
         };
     }
 
@@ -796,6 +817,15 @@ impl App {
         self.select_page();
     }
 
+    /// The sources are read each time the window comes to the front, so the same error is only shown once in a row.
+    fn show_sources_error(&mut self, error: DatabaseError) {
+        let text = Some(error.to_string());
+        if self.sources_error != text {
+            self.toasts.add_toast(toast::error(error));
+            self.sources_error = text;
+        }
+    }
+
     /// Asks what to call a folder, unless it is already in the list.
     fn name_source(
         &mut self,
@@ -804,7 +834,8 @@ impl App {
         window: &adw::ApplicationWindow,
     ) {
         if let Some(row) = self.sources.iter().find(|row| row.source.folder == folder) {
-            self.status = format!("That folder is already added, as {}", row.source.name);
+            let text = format!("That folder is already added, as {}", row.source.name);
+            self.toasts.add_toast(toast::message(&text));
             return;
         }
         let dialog = AddSource::builder()
@@ -851,7 +882,6 @@ impl App {
 
     fn start_job(&mut self, job: Job) {
         self.set_job(Some(job));
-        self.status.clear();
         self.cancel = CancellationToken::new();
     }
 

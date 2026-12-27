@@ -11,6 +11,7 @@ mod server_form;
 mod source_page;
 mod sources;
 mod thumbnails;
+mod toast;
 mod uploads_page;
 
 use adw::{

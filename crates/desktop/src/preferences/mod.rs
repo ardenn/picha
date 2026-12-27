@@ -26,6 +26,7 @@ use crate::{
     folder_chooser::choose_folder,
     server_form::{self, ServerForm},
     sources::open_database,
+    toast,
 };
 
 pub struct Preferences {
@@ -387,12 +388,7 @@ fn ask_to_remove(
 }
 
 fn show_error(dialog: &adw::PreferencesDialog, error: impl Into<anyhow::Error>) {
-    // A small message that appears at the bottom, and goes away by itself.
-    let toast = adw::Toast::builder()
-        .title(format!("{:#}", error.into()))
-        .use_markup(false)
-        .build();
-    dialog.add_toast(toast);
+    dialog.add_toast(toast::error(error));
 }
 
 /// Reads the settings again first, so that nothing changed since is lost.
