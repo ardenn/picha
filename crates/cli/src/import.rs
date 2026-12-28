@@ -60,6 +60,7 @@ pub fn run(source: &Path, is_dry_run: bool, is_verbose: bool) -> anyhow::Result<
 fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
     match event {
         ImportEvent::Found { files } => output.found(files),
+        ImportEvent::Remaining { files } => output.left(files),
         ImportEvent::Hashing { .. } => output.progress("Checking"),
         ImportEvent::Importing { .. } => output.progress("Importing"),
         ImportEvent::Imported { from, to } => {

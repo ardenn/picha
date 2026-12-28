@@ -33,8 +33,8 @@ pub struct Progress {
     skipped: usize,
     /// Files of the total that failed. `failures` also has those from the scan.
     failed: usize,
-    /// Whether a sync has got past checking files.
-    is_uploading: bool,
+    /// Whether the files that need nothing have been left out of the total.
+    is_total_known: bool,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
@@ -125,7 +125,7 @@ impl Progress {
                 // Those that couldn't be read stay part of the total.
                 self.files = to_upload + self.failed;
                 self.processed = self.failed;
-                self.is_uploading = true;
+                self.is_total_known = true;
             }
             SyncEvent::Uploading { path } => {
                 self.status = format!("Uploading {} of {}", self.processed + 1, self.files);
@@ -144,7 +144,7 @@ impl Progress {
             } => {
                 self.skipped += 1;
                 // Before that, they aren't part of the total.
-                self.processed += usize::from(self.is_uploading);
+                self.processed += usize::from(self.is_total_known);
             }
             SyncEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
             // Not part of the total.
@@ -158,6 +158,11 @@ impl Progress {
     pub fn apply_import(&mut self, event: ImportEvent) {
         match event {
             ImportEvent::Found { files } => self.found(files, IMPORT_CHECK_SHARE),
+            ImportEvent::Remaining { files } => {
+                self.to_check = files;
+                self.files = files;
+                self.is_total_known = true;
+            }
             ImportEvent::Hashing { path } => {
                 self.checked += 1;
                 self.importing(&path);
@@ -169,6 +174,8 @@ impl Progress {
                 }
                 self.importing(&path);
             }
+            // Before that, they aren't part of the total.
+            ImportEvent::Skipped { .. } if !self.is_total_known => self.skipped += 1,
             ImportEvent::Skipped { reason, .. } => {
                 if reason == import::SkipReason::SidecarAlone {
                     self.checked += 1;
@@ -406,7 +413,16 @@ mod tests {
             to: path(name),
         };
         for event in [
-            ImportEvent::Found { files: 3 },
+            ImportEvent::Found { files: 5 },
+            ImportEvent::Skipped {
+                path: path("old.jpg"),
+                reason: import::SkipReason::AlreadyImported,
+            },
+            ImportEvent::Skipped {
+                path: path("old.xmp"),
+                reason: import::SkipReason::SidecarAlone,
+            },
+            ImportEvent::Remaining { files: 3 },
             ImportEvent::Hashing {
                 path: path("a.jpg"),
             },

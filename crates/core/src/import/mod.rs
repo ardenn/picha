@@ -3,7 +3,7 @@
 mod plan;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{self, Path, PathBuf},
 };
@@ -27,6 +27,10 @@ use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set};
 pub enum ImportEvent {
     /// The scan finished, having found this many files. Each one ends up imported, skipped or failed.
     Found {
+        files: usize,
+    },
+    /// The files that are known to have been imported before have been skipped, and this many are left.
+    Remaining {
         files: usize,
     },
     /// A file is about to be checked. It is only read if it has changed since the last time.
@@ -203,9 +207,10 @@ fn run(
     };
 
     let files = find_files(&source, &mut progress);
+    let sets = skip_known(database, &source, group_into_sets(files), &mut progress)?;
     let mut checksums = HashSet::new();
     let mut names = HashSet::new();
-    for (stem, set) in group_into_sets(files) {
+    for (stem, set) in sets {
         if progress.should_stop() {
             break;
         }
@@ -276,6 +281,7 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             ImportEvent::Skipped { .. } => self.summary.skipped += 1,
             ImportEvent::Failed { .. } => self.summary.failed += 1,
             ImportEvent::Found { .. }
+            | ImportEvent::Remaining { .. }
             | ImportEvent::Hashing { .. }
             | ImportEvent::Importing { .. } => {}
         }
@@ -305,6 +311,50 @@ fn find_files(
     }
     progress.report(ImportEvent::Found { files: files.len() });
     files
+}
+
+/// Leaves out the files that are known to have been imported before, without reading any. The rest may still turn out to
+/// have been imported, such as from another card.
+///
+/// Sidecars are left out if no photo or video of their set remains.
+fn skip_known(
+    database: &Database,
+    source: &Path,
+    sets: BTreeMap<PathBuf, Vec<MediaFile>>,
+    progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
+) -> Result<Vec<(PathBuf, Vec<MediaFile>)>, DatabaseError> {
+    let mut remaining = Vec::new();
+    for (stem, set) in sets {
+        let mut unknown = Vec::new();
+        for file in set {
+            let is_known = file.kind != MediaKind::Sidecar
+                && match database.saved_checksum(source, &file)? {
+                    Some(checksum) => database.is_imported(&checksum)?,
+                    None => false,
+                };
+            if is_known {
+                progress.report(ImportEvent::Skipped {
+                    path: file.path,
+                    reason: SkipReason::AlreadyImported,
+                });
+            } else {
+                unknown.push(file);
+            }
+        }
+        if unknown.iter().any(|file| file.kind != MediaKind::Sidecar) {
+            remaining.push((stem, unknown));
+            continue;
+        }
+        for sidecar in unknown {
+            progress.report(ImportEvent::Skipped {
+                path: sidecar.path,
+                reason: SkipReason::SidecarAlone,
+            });
+        }
+    }
+    let files = remaining.iter().map(|(_, set)| set.len()).sum();
+    progress.report(ImportEvent::Remaining { files });
+    Ok(remaining)
 }
 
 /// Leaves out the files of a set that were imported before, or that are the same as one checked earlier in this import.
@@ -428,6 +478,7 @@ mod tests {
             };
             match event {
                 ImportEvent::Found { files } => format!("found {files}"),
+                ImportEvent::Remaining { files } => format!("{files} remaining"),
                 ImportEvent::Hashing { path } => format!("hashing {}", name(path)),
                 ImportEvent::Importing { path } => format!("importing {}", name(path)),
                 ImportEvent::Imported { to, .. } => format!("imported {}", name(to)),
@@ -516,6 +567,7 @@ mod tests {
             events,
             [
                 "found 1",
+                "1 remaining",
                 "hashing card/DCIM/100CANON/IMG_1.JPG",
                 "importing card/DCIM/100CANON/IMG_1.JPG",
                 "imported photos/2026-12-26/100CANON/IMG_1.JPG",
@@ -566,9 +618,17 @@ mod tests {
         setup.import("2026-12-26");
         setup.add("b.jpg", "two");
 
-        let (result, _) = setup.import("2026-12-27");
+        let (result, events) = setup.import("2026-12-27");
 
         assert_eq!(result, summary(1, 1, 0));
+        assert_eq!(
+            events[..3],
+            [
+                "found 2",
+                "skipped card/a.jpg: AlreadyImported",
+                "1 remaining"
+            ]
+        );
         assert!(!setup.photos().join("2026-12-27/a.jpg").exists());
         assert!(setup.photos().join("2026-12-27/b.jpg").exists());
     }
