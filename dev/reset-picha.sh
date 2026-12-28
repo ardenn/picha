@@ -29,7 +29,7 @@ with open(sys.argv[1], "rb") as file:
 server = config["default"]
 print(server)
 print(config["servers"][server]["url"])
-print(os.path.expanduser(config.get("import_folder", "~/Pictures/Picha")))
+print(os.path.expanduser(config.get("import", {}).get("folder") or "~/Pictures/Picha"))
 PYTHON
 )
 [[ $url == http://localhost:2283/ ]] || fail "The default server, $url, isn't the test server."
