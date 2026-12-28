@@ -5,17 +5,17 @@
 
 use std::{collections::HashMap, path::Path};
 
-use jiff::{
-    ToSpan,
-    civil::DateTime,
-    tz::{Offset, TimeZone},
-};
+use jiff::{Timestamp, ToSpan, civil::DateTime, tz::Offset};
 
 use crate::{
     immich::{Asset, Client, ImmichError},
     local_time::Recorded,
     scan::MediaFile,
 };
+
+/// How many seconds two times can be apart. Some videos by a GoPro have two times that are a second apart, and Immich may
+/// go by the other one.
+const TOLERANCE: u64 = 2;
 
 /// A file that is in Immich, probably with other contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +102,7 @@ fn name(path: &Path) -> String {
     name.to_string_lossy().to_lowercase()
 }
 
-/// Whether both were taken in the same second.
+/// Whether both were taken at the same time.
 ///
 /// Immich's local time is what the camera's clock said, except for a video with a location. There it takes the camera's
 /// time as UTC, unless the video says otherwise, and works out the local time from that.
@@ -110,16 +110,14 @@ fn is_same_time(recorded: &Recorded, asset: &Asset) -> bool {
     let Some(taken) = recorded.taken else {
         return false;
     };
+    let utc = Offset::UTC.to_timestamp(taken).ok();
     let moment = recorded
         .offset
         .and_then(|offset| offset.to_timestamp(taken).ok());
-    let created = asset.created.as_second();
-    let local = TimeZone::UTC.to_datetime(asset.local);
-    let created_utc = TimeZone::UTC.to_datetime(asset.created);
-    let second = |time: DateTime| time.with().subsec_nanosecond(0).build().ok();
-    second(local) == second(taken)
-        || second(created_utc) == second(taken)
-        || moment.is_some_and(|moment| moment.as_second() == created)
+    let is_close = |a: Option<Timestamp>, b: Timestamp| {
+        a.is_some_and(|a| a.as_second().abs_diff(b.as_second()) <= TOLERANCE)
+    };
+    is_close(utc, asset.local) || is_close(utc, asset.created) || is_close(moment, asset.created)
 }
 
 #[cfg(test)]
@@ -211,5 +209,7 @@ mod tests {
         assert!(!is_same_time(&recorded, &from_offset));
         recorded.offset = Offset::from_seconds(3 * 3600).ok();
         assert!(is_same_time(&recorded, &from_offset));
+        let (_, second_earlier) = file("a.mp4", "2026-10-11T23:42:16");
+        assert!(is_same_time(&second_earlier, &from_utc));
     }
 }
