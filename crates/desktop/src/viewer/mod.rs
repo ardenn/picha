@@ -2,11 +2,16 @@
 
 mod video;
 
-use std::{cell::Cell, collections::HashMap, path::Path, time::Duration};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use adw::{gdk, gio, glib, prelude::*};
-use jiff::ZonedDateTime;
-use picha_core::{media::MediaKind, scan::MediaFile, still::Still};
+use jiff::civil::DateTime;
+use picha_core::{local_time, media::MediaKind, scan::MediaFile, still::Still};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
     adw, gtk,
@@ -24,6 +29,8 @@ const REST: Duration = Duration::from_millis(2500);
 
 pub struct Viewer {
     files: Vec<MediaFile>,
+    /// When the files were taken, in local time, as far as that is known.
+    times: HashMap<PathBuf, DateTime>,
     /// The position in `files` of the one that is shown. There always is one.
     index: usize,
     /// The file that is shown and its neighbours, by position. `None` for one that can't be shown. Videos are
@@ -49,6 +56,7 @@ pub struct Viewer {
 pub struct Init {
     files: Vec<MediaFile>,
     index: usize,
+    times: HashMap<PathBuf, DateTime>,
 }
 
 impl Init {
@@ -58,7 +66,16 @@ impl Init {
             .filter(|file| file.kind != MediaKind::Sidecar)
             .collect();
         let index = files.iter().position(|file| file.path == path)?;
-        Some(Self { files, index })
+        Some(Self {
+            files,
+            index,
+            times: HashMap::new(),
+        })
+    }
+
+    /// Adds when the files were taken, in local time. For the others, it is when they were last modified.
+    pub fn with_times(self, times: HashMap<PathBuf, DateTime>) -> Self {
+        Self { times, ..self }
     }
 }
 
@@ -254,12 +271,17 @@ impl Component for Viewer {
     }
 
     fn init(
-        Init { files, index }: Init,
+        Init {
+            files,
+            index,
+            times,
+        }: Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let mut model = Viewer {
             files,
+            times,
             index,
             images: HashMap::new(),
             reading: None,
@@ -479,10 +501,11 @@ impl Viewer {
         if let Some(format) = &self.format {
             position = format!("{position} · {format}");
         }
-        match ZonedDateTime::try_from(self.file().modified) {
-            Ok(time) => format!("{position} · {}", time.strftime("%-d %b %Y")),
-            // Too far off to be real.
-            Err(_) => position,
+        let file = self.file();
+        let taken = self.times.get(&file.path).copied();
+        match taken.or_else(|| local_time::modified(file)) {
+            Some(time) => format!("{position} · {}", time.strftime("%-d %b %Y")),
+            None => position,
         }
     }
 }

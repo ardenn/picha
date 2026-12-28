@@ -9,14 +9,20 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use jiff::Timestamp;
+use jiff::{
+    Timestamp,
+    tz::{Offset, TimeZone},
+};
 use rusqlite::{
     Connection, OptionalExtension, ToSql,
     types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
-use crate::{ServerId, edit::TagChange, hash::Checksum, scan::MediaFile, special::Special};
+use crate::{
+    ServerId, edit::TagChange, hash::Checksum, local_time::Recorded, scan::MediaFile,
+    special::Special,
+};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
@@ -25,6 +31,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/2-locations.sql")),
     M::up(include_str!("migrations/3-edits.sql")),
     M::up(include_str!("migrations/4-specials.sql")),
+    M::up(include_str!("migrations/5-times.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -321,6 +328,69 @@ impl Database {
              ON CONFLICT DO UPDATE SET has_location = excluded.has_location",
         )?;
         statement.execute((look.path, look.size, look.modified_ns, has_location))?;
+        Ok(())
+    }
+
+    /// Returns what a file in `folder` recorded about when it was taken, if it was read before and still looks the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn saved_time(
+        &self,
+        folder: &Path,
+        file: &MediaFile,
+    ) -> Result<Option<Recorded>, DatabaseError> {
+        let Some(look) = Look::new(folder, file) else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT taken, utc_offset, time_zone FROM recorded_times
+             WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
+        )?;
+        let recorded = statement
+            .query_row((look.path, look.size, look.modified_ns), |row| {
+                let taken: Option<String> = row.get(0)?;
+                let offset: Option<i32> = row.get(1)?;
+                let zone: Option<String> = row.get(2)?;
+                Ok(Recorded {
+                    taken: taken.and_then(|taken| taken.parse().ok()),
+                    offset: offset.and_then(|offset| Offset::from_seconds(offset).ok()),
+                    zone: zone.and_then(|zone| TimeZone::get(&zone).ok()),
+                })
+            })
+            .optional()?;
+        Ok(recorded)
+    }
+
+    /// Saves what a file in `folder` records about when it was taken, for [`saved_time`](Self::saved_time) to find.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn save_time(
+        &self,
+        folder: &Path,
+        file: &MediaFile,
+        recorded: &Recorded,
+    ) -> Result<(), DatabaseError> {
+        let Some(look) = Look::new(folder, file) else {
+            return Ok(());
+        };
+        let mut statement = self.connection.prepare_cached(
+            "INSERT INTO recorded_times (path, size, modified_ns, taken, utc_offset, time_zone)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT DO UPDATE SET taken = excluded.taken, utc_offset = excluded.utc_offset,
+                 time_zone = excluded.time_zone",
+        )?;
+        statement.execute((
+            look.path,
+            look.size,
+            look.modified_ns,
+            recorded.taken.map(|taken| taken.to_string()),
+            recorded.offset.map(Offset::seconds),
+            recorded.zone.as_ref().and_then(TimeZone::iana_name),
+        ))?;
         Ok(())
     }
 

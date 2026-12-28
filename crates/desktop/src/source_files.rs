@@ -146,6 +146,8 @@ impl SourceFiles {
             is_done: listed.is_imported,
             // Only matters once it is in the library.
             is_unlocated: false,
+            // The list shows when each was modified.
+            taken: None,
         });
         // Replacing the rows would scroll back to the top, so it is only done after a change.
         if self.files.replace(listed) {

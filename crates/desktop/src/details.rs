@@ -9,7 +9,7 @@ use adw::{gdk, gio, glib, prelude::*};
 use jiff::tz::TimeZone;
 use picha_core::{
     exiftool::Exiftool,
-    local_time::{self, Clock, LocalTime},
+    local_time::{self, Clock, LocalTime, Recorded},
     media::MediaKind,
     metadata::{self, Metadata, Position},
     scan::MediaFile,
@@ -398,7 +398,7 @@ async fn read(exiftool: Exiftool, path: PathBuf, sender: ComponentSender<Details
         Ok(metadata) => {
             // Finding the time zone of a place can take a moment.
             let contents = gio::spawn_blocking(move || Contents {
-                taken: local_time::local_time(&metadata, &TimeZone::system()),
+                taken: Recorded::new(&metadata).local(&TimeZone::system()),
                 metadata,
             });
             contents.await.map_err(|_| Unreadable)

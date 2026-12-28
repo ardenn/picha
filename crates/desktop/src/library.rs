@@ -5,17 +5,21 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
-    time::SystemTime,
 };
 
 use adw::{gdk, glib, prelude::*};
-use jiff::{ZonedDateTime, civil::Date};
+use jiff::{
+    ZonedDateTime,
+    civil::{Date, DateTime},
+    tz::TimeZone,
+};
 use picha_core::{
     CancellationToken, ServerId,
     database::Database,
     edit::PlannedEdit,
     exiftool::Exiftool,
     library,
+    local_time::{self, LocalTimeError},
     location::{self, LocationError},
     media::MediaKind,
     scan::MediaFile,
@@ -31,7 +35,7 @@ use tracing::{debug, warn};
 
 use crate::{
     details::{self, Details, Labels, Locked, Selected, items},
-    file_set::{FileSet, Filter, Listed, Marks},
+    file_set::{FileSet, Filter, Listed, Marks, newest_first},
     kinds::Kinds,
     progress::Activity,
     shift_time::{self, ShiftTime},
@@ -175,6 +179,10 @@ pub enum CommandOutput {
     },
     /// What to write on these videos.
     Labelled(Labelled),
+    /// When these files were taken, in local time.
+    Timed(Vec<(PathBuf, DateTime)>),
+    /// All files that say when they were taken have been read.
+    AllTimed,
     /// There are no more photos to look at for now.
     Located(Result<(), LocationError>),
 }
@@ -514,7 +522,7 @@ impl Component for Library {
             move |items: &gtk::MultiSelection| {
                 let top = adjustment.value() / adjustment.upper();
                 if let Some(time) = time_at(items, position_at(top, items.n_items())) {
-                    label.set_label(&day(time, ZonedDateTime::now().date()));
+                    label.set_label(&day(time.date(), ZonedDateTime::now().date()));
                 }
             }
         };
@@ -619,7 +627,7 @@ impl Component for Library {
                 self.update_locked();
                 self.to_locate = contents.to_locate;
                 self.locate(&sender);
-                self.label(&folder, &sender);
+                self.describe(&folder, &sender);
                 self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
@@ -634,6 +642,22 @@ impl Component for Library {
             CommandOutput::Labelled(labelled) => {
                 for (path, label) in labelled {
                     self.files.set_label(&path, label);
+                }
+            }
+            CommandOutput::Timed(times) => {
+                for (path, taken) in times {
+                    self.files.set_taken(&path, taken);
+                }
+                // The day at the top is worked out again when the grid scrolls, so this pretends that it did.
+                if let Some(adjustment) = self.grid.view.vadjustment() {
+                    adjustment.emit_by_name::<()>("value-changed", &[]);
+                }
+            }
+            CommandOutput::AllTimed => {
+                if self.files.sort()
+                    && let Some(folder) = self.folder.clone()
+                {
+                    self.fill_grid(&folder);
                 }
             }
             CommandOutput::Located(result) => {
@@ -662,6 +686,11 @@ impl Library {
             return;
         }
         debug!("showing {} files in {}", self.files.len(), folder.display());
+        self.fill_grid(folder);
+    }
+
+    /// Makes the tiles again, in the order of the files. Keeps the selection.
+    fn fill_grid(&mut self, folder: &Path) {
         let selected: HashSet<PathBuf> = self
             .selected()
             .into_iter()
@@ -729,14 +758,30 @@ impl Library {
         });
     }
 
-    /// Finds out in the background what to write on the videos.
-    fn label(&mut self, folder: &Path, sender: &ComponentSender<Self>) {
+    /// Finds out in the background when the files were taken, and what to write on the videos.
+    fn describe(&mut self, folder: &Path, sender: &ComponentSender<Self>) {
         self.labelling.cancel();
         self.labelling = CancellationToken::new();
         let cancel = self.labelling.clone();
         let folder = folder.to_owned();
         let files: Vec<_> = self.files.iter().map(|(file, _)| file.clone()).collect();
         sender.spawn_command(move |output| {
+            let result = Database::open_default()
+                .map_err(LocalTimeError::from)
+                .and_then(|database| {
+                    local_time::find(&database, &folder, &files, &TimeZone::system(), |times| {
+                        !cancel.is_cancelled() && output.send(CommandOutput::Timed(times)).is_ok()
+                    })
+                });
+            if let Err(error) = result {
+                warn!(
+                    "could not look for when files were taken: {:#}",
+                    anyhow::Error::from(error)
+                );
+            }
+            if !cancel.is_cancelled() {
+                output.emit(CommandOutput::AllTimed);
+            }
             specials::find_labels(&folder, &files, &cancel, |labelled| {
                 output.send(CommandOutput::Labelled(labelled)).is_ok()
             });
@@ -905,7 +950,12 @@ impl Library {
         let files = (0..self.grid.selection_model.n_items())
             .filter_map(|position| self.grid.get_visible(position))
             .map(|tile| tile.borrow().file.clone());
+        let times = self.files.iter().filter_map(|(file, marks)| {
+            let taken = marks.taken.get()?;
+            Some((file.path.clone(), taken))
+        });
         if let Some(files) = viewer::Init::new(files, path) {
+            let files = files.with_times(times.collect());
             // Only fails if the window has been closed.
             let _ = sender.output(Output::View(files));
         }
@@ -1048,28 +1098,25 @@ fn counts(files: usize, new: usize, unlocated: usize) -> String {
 }
 
 /// When the photo at this position in the grid was taken.
-fn time_at(items: &gtk::MultiSelection, position: u32) -> Option<SystemTime> {
+fn time_at(items: &gtk::MultiSelection, position: u32) -> Option<DateTime> {
     // Relm4 wraps each tile in an object, as GTK's lists only take those.
     let item = items
         .item(position)?
         .downcast::<glib::BoxedAnyObject>()
         .ok()?;
     let tile = item.try_borrow::<Tile>().ok()?;
-    Some(tile.file.modified)
+    let taken = tile.marks.taken.get();
+    taken.or_else(|| local_time::modified(&tile.file))
 }
 
 /// Writes a day as in "Saturday 11 October", with the year if it isn't this one.
-fn day(time: SystemTime, today: Date) -> String {
-    let Ok(time) = ZonedDateTime::try_from(time) else {
-        // Too far off to be real.
-        return String::new();
-    };
-    let format = if time.date().year() == today.year() {
+fn day(day: Date, today: Date) -> String {
+    let format = if day.year() == today.year() {
         "%A %-d %B"
     } else {
         "%A %-d %B %Y"
     };
-    time.strftime(format).to_string()
+    day.strftime(format).to_string()
 }
 
 /// Lists what is in `folder`, and looks up which of it is in Immich, and which has no location.
@@ -1090,9 +1137,14 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
             .is_some_and(|database| database.is_uploaded_anywhere(folder, file).unwrap_or(false))
     };
 
+    let here = TimeZone::system();
     let mut to_locate = Vec::new();
     let mut uploaded = HashSet::new();
-    let files = library::list(folder)
+    let taken = |file: &MediaFile| {
+        let recorded = database.as_ref()?.saved_time(folder, file).ok()??;
+        Some(recorded.local(&here)?.time)
+    };
+    let mut files: Vec<_> = library::list(folder)
         .into_iter()
         .map(|file| {
             let is_done = is_in_immich(&file);
@@ -1107,12 +1159,14 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
                 }
             }
             Listed {
+                taken: taken(&file),
                 file,
                 is_done,
                 is_unlocated,
             }
         })
         .collect();
+    files.sort_by(|a, b| newest_first((&a.file, a.taken), (&b.file, b.taken)));
     Contents {
         files,
         to_locate,
@@ -1314,6 +1368,8 @@ impl RelmGridItem for Tile {
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::date;
+
     use super::*;
 
     #[test]
@@ -1333,13 +1389,9 @@ mod tests {
 
     #[test]
     fn only_gives_the_year_when_it_is_another() {
-        let time = SystemTime::now();
-        let taken = ZonedDateTime::try_from(time).unwrap();
-        let year = taken.date().year();
-        let this_year = day(time, taken.date());
-        assert!(!this_year.contains(&year.to_string()));
-        let later = jiff::civil::date(year + 1, 1, 1);
-        assert_eq!(day(time, later), format!("{this_year} {year}"));
+        let taken = date(2026, 11, 15);
+        assert_eq!(day(taken, date(2026, 12, 28)), "Sunday 15 November");
+        assert_eq!(day(taken, date(2027, 1, 1)), "Sunday 15 November 2026");
     }
 
     #[test]
@@ -1348,7 +1400,7 @@ mod tests {
             path: path.into(),
             kind,
             size: 1,
-            modified: SystemTime::UNIX_EPOCH,
+            modified: std::time::UNIX_EPOCH,
         };
         let raw = file("/a/1.RAF", MediaKind::Raw);
         let jpeg = file("/a/1.JPG", MediaKind::Photo);

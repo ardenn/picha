@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::{
     exiftool::{Exiftool, ExiftoolError},
+    local_time::Recorded,
     preview::{self, PreviewError},
     special::{self, Special, Traits},
 };
@@ -125,6 +126,24 @@ pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, Me
     Ok(files
         .iter()
         .filter_map(|tags| Some((tags.text("SourceFile")?, tags.position().is_some())))
+        .collect())
+}
+
+/// Finds out what these files record about when they were taken, in one go. Any that can't be opened are left out.
+pub(crate) fn times(files: &[&Path]) -> Result<HashMap<String, Recorded>, MetadataError> {
+    let tags = [
+        "-DateTimeOriginal",
+        "-OffsetTimeOriginal",
+        "-CreationDate",
+        "-CreateDate",
+        "-GoPro:TimeZone#",
+        "-GPSLatitude#",
+        "-GPSLongitude#",
+    ];
+    let files = read_together(files, &tags)?;
+    Ok(files
+        .iter()
+        .filter_map(|tags| Some((tags.text("SourceFile")?, Recorded::new(&tags.metadata()))))
         .collect())
 }
 

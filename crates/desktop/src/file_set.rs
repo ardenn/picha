@@ -4,12 +4,14 @@
 
 use std::{
     cell::Cell,
+    cmp::Ordering,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
-use picha_core::scan::MediaFile;
+use jiff::civil::DateTime;
+use picha_core::{local_time, scan::MediaFile};
 use relm4::binding::{BoolBinding, StringBinding};
 
 /// Which files a page shows.
@@ -57,6 +59,8 @@ pub struct Marks {
     pub is_unlocated: BoolBinding,
     /// What stands out about a video, or nothing.
     pub label: StringBinding,
+    /// When it was taken, in local time. `None` if it isn't known, or not yet.
+    pub taken: Rc<Cell<Option<DateTime>>>,
 }
 
 /// A file to show.
@@ -66,6 +70,8 @@ pub struct Listed {
     pub is_done: bool,
     /// Whether it is a photo without a location. That no longer matters once it is done.
     pub is_unlocated: bool,
+    /// When it was taken, in local time, if that is known.
+    pub taken: Option<DateTime>,
 }
 
 pub struct FileSet {
@@ -139,6 +145,7 @@ impl FileSet {
             let kept: Marks = self.marks.remove(&listed.file.path).unwrap_or_default();
             kept.is_done.set_value(listed.is_done);
             kept.is_unlocated.set_value(is_unlocated);
+            kept.taken.set(listed.taken);
             marks.insert(listed.file.path.clone(), kept);
             self.new += usize::from(!listed.is_done);
             self.unlocated += usize::from(is_unlocated);
@@ -155,6 +162,27 @@ impl FileSet {
         self.files
             .iter()
             .map(|file| (file, &self.marks[&file.path]))
+    }
+
+    /// Says when a file was taken. It keeps its place until [`sort`](Self::sort) is called.
+    pub fn set_taken(&self, path: &Path, taken: DateTime) {
+        if let Some(marks) = self.marks.get(path) {
+            marks.taken.set(Some(taken));
+        }
+    }
+
+    /// Puts the files in order again, newest first. Returns whether that moved any.
+    pub fn sort(&mut self) -> bool {
+        let marks = &self.marks;
+        let order = |a: &MediaFile, b: &MediaFile| {
+            let taken = |file: &MediaFile| marks[&file.path].taken.get();
+            newest_first((a, taken(a)), (b, taken(b)))
+        };
+        let is_sorted = self.files.is_sorted_by(|a, b| order(a, b).is_le());
+        if !is_sorted {
+            self.files.sort_by(order);
+        }
+        !is_sorted
     }
 
     /// Says what stands out about a video.
@@ -190,6 +218,22 @@ impl FileSet {
     }
 }
 
+/// Says which of two files comes first, given when they were taken.
+pub fn newest_first(
+    a: (&MediaFile, Option<DateTime>),
+    b: (&MediaFile, Option<DateTime>),
+) -> Ordering {
+    let time = |(file, taken): (&MediaFile, Option<DateTime>)| {
+        taken.or_else(|| local_time::modified(file))
+    };
+    // Those within the same second go by when they were modified, which can be more exact, and then by name, which
+    // cameras number.
+    time(b)
+        .cmp(&time(a))
+        .then_with(|| b.0.modified.cmp(&a.0.modified))
+        .then_with(|| b.0.path.cmp(&a.0.path))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::UNIX_EPOCH;
@@ -212,7 +256,21 @@ mod tests {
             file: file(name),
             is_done,
             is_unlocated: false,
+            taken: None,
         }
+    }
+
+    #[test]
+    fn sorts_by_when_files_were_taken() {
+        let mut set = FileSet::new();
+        set.replace(["c", "b", "a"].map(|name| listed(name, false)));
+        assert!(!set.sort());
+        let new_year = jiff::civil::date(2026, 1, 1);
+        set.set_taken(Path::new("a"), new_year.at(12, 0, 0, 0));
+        set.set_taken(Path::new("b"), new_year.at(9, 0, 0, 0));
+        assert!(set.sort());
+        let names: Vec<_> = set.iter().map(|(file, _)| file.path.clone()).collect();
+        assert_eq!(names, ["a", "b", "c"].map(PathBuf::from));
     }
 
     #[test]
