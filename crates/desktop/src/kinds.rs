@@ -1,6 +1,6 @@
-//! Showing only the photos or only the videos in the library.
+//! Showing only the photos, the videos, or the frames saved from videos in the library.
 
-use picha_core::media::MediaKind;
+use picha_core::{media::MediaKind, scan::MediaFile, still};
 
 /// Which kinds of file are shown. Goes together with [`Filter`](crate::file_set::Filter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +8,8 @@ pub enum Kinds {
     All,
     Photos,
     Videos,
+    /// Photos that were saved from a video. They count as photos too.
+    Frames,
 }
 
 impl Kinds {
@@ -17,20 +19,22 @@ impl Kinds {
             Self::All => "all",
             Self::Photos => "photos",
             Self::Videos => "videos",
+            Self::Frames => "frames",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::All, Self::Photos, Self::Videos]
+        [Self::All, Self::Photos, Self::Videos, Self::Frames]
             .into_iter()
             .find(|kinds| kinds.name() == name)
     }
 
-    pub fn shows(self, kind: MediaKind) -> bool {
+    pub fn shows(self, file: &MediaFile) -> bool {
         match self {
             Self::All => true,
-            Self::Photos => matches!(kind, MediaKind::Photo | MediaKind::Raw),
-            Self::Videos => kind == MediaKind::Video,
+            Self::Photos => matches!(file.kind, MediaKind::Photo | MediaKind::Raw),
+            Self::Videos => file.kind == MediaKind::Video,
+            Self::Frames => still::is_still(&file.path),
         }
     }
 }
@@ -40,18 +44,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_photos_are_photos() {
+    fn shows_the_files_of_its_kind() {
+        let files = [
+            ("a.jpg", MediaKind::Photo),
+            ("a.raf", MediaKind::Raw),
+            ("a.mp4", MediaKind::Video),
+            ("a_frame12.png", MediaKind::Photo),
+        ];
         let shows = |kinds: Kinds| {
-            [MediaKind::Photo, MediaKind::Raw, MediaKind::Video].map(|kind| kinds.shows(kind))
+            files.map(|(path, kind)| {
+                kinds.shows(&MediaFile {
+                    path: path.into(),
+                    kind,
+                    size: 1,
+                    modified: std::time::UNIX_EPOCH,
+                })
+            })
         };
-        assert_eq!(shows(Kinds::All), [true, true, true]);
-        assert_eq!(shows(Kinds::Photos), [true, true, false]);
-        assert_eq!(shows(Kinds::Videos), [false, false, true]);
+        assert_eq!(shows(Kinds::All), [true, true, true, true]);
+        assert_eq!(shows(Kinds::Photos), [true, true, false, true]);
+        assert_eq!(shows(Kinds::Videos), [false, false, true, false]);
+        assert_eq!(shows(Kinds::Frames), [false, false, false, true]);
     }
 
     #[test]
     fn finds_kinds_by_their_name() {
-        for kinds in [Kinds::All, Kinds::Photos, Kinds::Videos] {
+        for kinds in [Kinds::All, Kinds::Photos, Kinds::Videos, Kinds::Frames] {
             assert_eq!(Kinds::from_name(kinds.name()), Some(kinds));
         }
     }

@@ -313,9 +313,10 @@ impl Component for SourcePage {
             |output| match output {
                 details::Output::View => Input::ViewSelected,
                 // It has no buttons for the others.
-                details::Output::Close | details::Output::ShiftTime | details::Output::Geotag => {
-                    Input::Unselect
-                }
+                details::Output::Close
+                | details::Output::ShiftTime
+                | details::Output::Geotag
+                | details::Output::Trash => Input::Unselect,
             },
         );
         // The item in the menu finds the action by its name, with the name of the group in front.

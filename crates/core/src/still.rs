@@ -28,6 +28,9 @@ use crate::{
 /// How long opening a video or finding a frame can take before something must be wrong.
 const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(20);
 
+/// Comes between the name of the video and the number of the frame.
+const MARK: &str = "_frame";
+
 /// Why a frame wasn't saved.
 #[derive(Debug, thiserror::Error)]
 pub enum StillError {
@@ -114,6 +117,19 @@ pub async fn save(
     }
 }
 
+/// Whether this is a photo that [`save`] made, going by its name.
+#[must_use]
+pub fn is_still(path: &Path) -> bool {
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    let parts = stem.and_then(|stem| stem.rsplit_once(MARK));
+    path.extension().is_some_and(|extension| extension == "png")
+        && parts.is_some_and(|(video, frame)| {
+            !video.is_empty()
+                && !frame.is_empty()
+                && frame.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 /// Where the photo goes, such as `2026-12-28/GX010171_frame170.png`.
 fn path_for(import_folder: &Path, still: &Still, today: Date) -> PathBuf {
     let video = &still.video;
@@ -122,7 +138,7 @@ fn path_for(import_folder: &Path, still: &Still, today: Date) -> PathBuf {
         _ => import_folder.join(today.to_string()),
     };
     let mut name = video.path.file_stem().unwrap_or_default().to_owned();
-    name.push(format!("_frame{}.png", still.frame));
+    name.push(format!("{MARK}{}.png", still.frame));
     folder.join(name)
 }
 
@@ -533,6 +549,20 @@ mod tests {
         let tags = tags(&video, Duration::from_millis(1418));
         assert!(tags.contains(&"-ExifIFD:DateTimeOriginal=2026:11:15 20:36:00".to_owned()));
         assert!(tags.contains(&"-ExifIFD:SubSecTimeOriginal=418".to_owned()));
+    }
+
+    #[test]
+    fn recognises_a_saved_frame_by_its_name() {
+        assert!(is_still(Path::new("/photos/a/GX010171_frame170.png")));
+        for other in [
+            "GX010171.MP4",
+            "GX010171_frame170.jpg",
+            "GX010171_frame.png",
+            "_frame170.png",
+            "GX010171_frame170-edited.png",
+        ] {
+            assert!(!is_still(Path::new(other)), "{other}");
+        }
     }
 
     #[test]

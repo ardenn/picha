@@ -19,6 +19,7 @@ use picha_core::{
     location::{self, LocationError},
     media::MediaKind,
     scan::MediaFile,
+    still,
     sync::Unlocated,
 };
 use relm4::{
@@ -37,7 +38,7 @@ use crate::{
     source_page::After,
     specials::{self, Labelled},
     thumbnails::Thumbnails,
-    viewer,
+    toast, viewer,
 };
 
 /// The least width and height of a photo, in pixels before any scaling of the screen. They grow to fill the row.
@@ -110,6 +111,8 @@ pub enum Input {
     ViewSelected,
     /// Select this file and scroll to it, as the viewer showed it last.
     Reveal(PathBuf),
+    /// Move the selected files to the trash, if they were all saved from videos.
+    Trash,
     /// Close the details.
     Unselect,
     /// A filter was chosen.
@@ -138,6 +141,8 @@ pub enum Output {
     Geotag(Geotag),
     /// Open the viewer.
     View(viewer::Init),
+    /// Move these photos, which were saved from videos, to the trash.
+    TrashFrames(Vec<PathBuf>),
     /// Stop the job that is running.
     Cancel,
     /// This many photos have no location, so nothing was uploaded.
@@ -356,6 +361,11 @@ impl Component for Library {
                                         set_name: Some(Kinds::Videos.name()),
                                         set_label: Some("Videos"),
                                     },
+                                    add = adw::Toggle {
+                                        set_name: Some(Kinds::Frames.name()),
+                                        set_label: Some("Frames"),
+                                        set_tooltip: "Photos Saved from Videos",
+                                    },
                                     #[watch]
                                     #[block_signal(kinds_chosen)]
                                     set_active_name: Some(model.kinds.get().name()),
@@ -418,13 +428,25 @@ impl Component for Library {
         let kinds = Rc::new(Cell::new(Kinds::All));
         grid.add_filter({
             let kinds = Rc::clone(&kinds);
-            move |tile| kinds.get().shows(tile.file.kind)
+            move |tile| kinds.get().shows(&tile.file)
         });
         // Sent by a double click or Enter.
         grid.view.connect_activate({
             let sender = sender.clone();
             move |_, position| sender.input(Input::View(position))
         });
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed({
+            let sender = sender.clone();
+            move |_, key, _, _| {
+                if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+                    sender.input(Input::Trash);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        grid.view.add_controller(keys);
         // Drag from a gap between the photos to select those in a rectangle.
         grid.view.set_enable_rubberband(true);
         grid.selection_model.connect_selection_changed({
@@ -449,6 +471,7 @@ impl Component for Library {
                 details::Output::ShiftTime => Input::ShiftTime,
                 details::Output::Geotag => Input::LocateSelected,
                 details::Output::View => Input::ViewSelected,
+                details::Output::Trash => Input::Trash,
             });
         let model = Library {
             folder: None,
@@ -568,6 +591,12 @@ impl Component for Library {
                 self.select(&HashSet::from([path]));
                 self.grid.view.grab_focus();
             }
+            Input::Trash if self.shown.is_empty() => {}
+            Input::Trash if self.are_frames_selected() => {
+                let photos = self.shown.iter().map(|file| file.path.clone()).collect();
+                let _ = sender.output(Output::TrashFrames(photos));
+            }
+            Input::Trash => toast::show("Only frames saved from videos can be moved to the trash"),
             Input::Unselect => _ = self.grid.selection_model.unselect_all(),
         }
     }
@@ -773,6 +802,11 @@ impl Library {
         self.grid.notify_filter_changed(KINDS_FILTER);
     }
 
+    /// Whether files are selected that were all saved from videos.
+    fn are_frames_selected(&self) -> bool {
+        !self.shown.is_empty() && self.shown.iter().all(|file| still::is_still(&file.path))
+    }
+
     fn has_selection(&self) -> bool {
         !self.grid.selection_model.selection().is_empty()
     }
@@ -821,6 +855,7 @@ impl Library {
         self.details.emit(details::Input::Locked(Locked {
             uploaded: self.shown.iter().filter(is_uploaded).count(),
             is_busy: self.activity != Activity::Idle,
+            are_frames: self.are_frames_selected(),
         }));
     }
 
@@ -900,6 +935,7 @@ impl Library {
                 icon: "edit-find-symbolic",
                 title: match self.kinds.get() {
                     Kinds::Videos => "No Videos",
+                    Kinds::Frames => "No Saved Frames",
                     Kinds::Photos | Kinds::All => "No Photos",
                 },
                 text: "None match the filter above.",

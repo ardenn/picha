@@ -293,6 +293,8 @@ pub enum Input {
     CloseViewer,
     /// Save a frame of a video in the library.
     SaveStill(Still),
+    /// Move these photos, which were saved from videos, to the trash.
+    TrashFrames(Vec<PathBuf>),
     /// Whether the window fills the screen has changed.
     Fullscreen(bool),
     /// Undo a change to metadata. The description is that of the change.
@@ -328,6 +330,8 @@ pub enum CommandOutput {
         /// What was done, if it wasn't itself to undo something.
         description: Option<String>,
     },
+    /// These photos are in the trash now.
+    FramesTrashed(Vec<PathBuf>),
     /// A frame of a video was saved as this photo.
     StillSaved(Result<PathBuf, StillError>),
 }
@@ -646,6 +650,7 @@ impl Component for App {
                     }
                     library::Output::Geotag(photos) => Input::Geotag(photos),
                     library::Output::View(files) => Input::View(files),
+                    library::Output::TrashFrames(photos) => Input::TrashFrames(photos),
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
@@ -798,6 +803,7 @@ impl Component for App {
             Input::CloseGeotag => self.close_geotag(),
             Input::View(files) => self.open_viewer(files, &sender),
             Input::SaveStill(still) => self.save_still(still, &sender),
+            Input::TrashFrames(photos) => self.trash_frames(photos, &sender),
             Input::CloseViewer => self.go_back_from_viewer(),
             Input::Fullscreen(is_fullscreen) => self.set_fullscreen(is_fullscreen),
             Input::Undo { batch, description } => {
@@ -882,9 +888,14 @@ impl Component for App {
                 }
                 self.end_job(Outcome::from(result), has_failures);
             }
+            CommandOutput::FramesTrashed(photos) if photos.is_empty() => {}
+            CommandOutput::FramesTrashed(photos) => {
+                toast::show(trashed_message(&photos));
+                self.load_library();
+            }
             CommandOutput::StillSaved(Ok(path)) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                toast::show(format!("Saved {name} to the library"));
+                toast::show_saved_frame(format!("Saved {name} to the library"), path.clone());
                 self.load_library();
             }
             CommandOutput::StillSaved(Err(StillError::Exists(_))) => {
@@ -1200,6 +1211,29 @@ impl App {
         let exiftool = self.exiftool.clone();
         sender.oneshot_command(async move {
             CommandOutput::StillSaved(still::save(&exiftool, &folder, still).await)
+        });
+    }
+
+    /// Moves photos that were saved from videos to the trash. Leaves anything else alone.
+    fn trash_frames(&self, mut photos: Vec<PathBuf>, sender: &ComponentSender<Self>) {
+        // It could be uploading them, or changing their metadata.
+        if self.job.is_some() {
+            toast::show("Wait until the other job is done, then try again");
+            return;
+        }
+        photos.retain(|photo| still::is_still(photo));
+        sender.spawn_oneshot_command(move || {
+            photos.retain(
+                |photo| match gio::File::for_path(photo).trash(gio::Cancellable::NONE) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        let problem = format!("could not move {} to the trash", photo.display());
+                        toast::show_error(anyhow::Error::from(error).context(problem));
+                        false
+                    }
+                },
+            );
+            CommandOutput::FramesTrashed(photos)
         });
     }
 
@@ -1655,4 +1689,13 @@ fn load_sources(sender: &ComponentSender<App>) {
 /// Reads which folder files are imported into, which is the one to sync.
 fn import_folder() -> Result<PathBuf, ConfigError> {
     Config::load(&config::default_path()?)?.import_folder()
+}
+fn trashed_message(photos: &[PathBuf]) -> String {
+    match photos {
+        [photo] => {
+            let name = photo.file_name().unwrap_or_default();
+            format!("Moved {} to the trash", name.to_string_lossy())
+        }
+        _ => format!("Moved {} frames to the trash", photos.len()),
+    }
 }

@@ -1,5 +1,7 @@
 //! Short messages that appear at the bottom of the window. Any component can show one, on any thread.
 
+use std::path::PathBuf;
+
 use relm4::{MessageBroker, adw};
 use tracing::error;
 
@@ -23,6 +25,8 @@ enum Button {
     Review,
     /// Undo this batch of changes to metadata.
     Undo { batch: i64, description: String },
+    /// Move this photo, which was saved from a video, to the trash.
+    TrashFrame(PathBuf),
 }
 
 /// Shows a message that goes away by itself.
@@ -49,6 +53,15 @@ pub fn show_with_undo(text: impl Into<String>, batch: i64, description: String) 
         text: text.into(),
         is_persistent: false,
         button: Some(Button::Undo { batch, description }),
+    });
+}
+
+/// Shows a message about a frame that was saved as this photo, with a button that undoes it.
+pub fn show_saved_frame(text: impl Into<String>, photo: PathBuf) {
+    send(Message {
+        text: text.into(),
+        is_persistent: false,
+        button: Some(Button::TrashFrame(photo)),
     });
 }
 
@@ -96,6 +109,13 @@ impl Message {
                 toast.connect_button_clicked(move |_| {
                     let description = description.clone();
                     WINDOW.sender().emit(Input::Undo { batch, description });
+                });
+            }
+            Some(Button::TrashFrame(photo)) => {
+                toast.set_button_label(Some("Undo"));
+                toast.connect_button_clicked(move |_| {
+                    let photos = vec![photo.clone()];
+                    WINDOW.sender().emit(Input::TrashFrames(photos));
                 });
             }
         }

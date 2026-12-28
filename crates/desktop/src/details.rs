@@ -66,6 +66,8 @@ pub struct Locked {
     pub uploaded: usize,
     /// Whether a job is running.
     pub is_busy: bool,
+    /// Whether all of them were saved from videos, and so can be moved to the trash.
+    pub are_frames: bool,
 }
 
 /// The file to show, and whether it is done.
@@ -102,6 +104,8 @@ pub enum Output {
     Geotag,
     /// Open the selected file in the viewer.
     View,
+    /// Move the selected files to the trash.
+    Trash,
 }
 
 #[relm4::component(pub)]
@@ -277,6 +281,20 @@ impl Component for Details {
                         #[watch]
                         set_visible: model.several.is_none(),
                         connect_clicked => Input::ShowAllTags,
+                    },
+                },
+
+                gtk::Button {
+                    set_label: "Move to Trash",
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.locked.are_frames,
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    #[watch]
+                    set_tooltip_text: (model.locked.uploaded > 0).then_some("The copy in Immich stays"),
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::Trash);
                     },
                 },
 
