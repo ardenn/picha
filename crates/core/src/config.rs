@@ -8,10 +8,11 @@ use std::{
 };
 
 use directories::{ProjectDirs, UserDirs};
+use jiff::{SignedDuration, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::ServerId;
+use crate::{ServerId, geotag::MatchOptions};
 
 /// The contents of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +24,8 @@ pub struct Config {
     pub servers: BTreeMap<ServerId, ServerConfig>,
     #[serde(skip_serializing_if = "ImportConfig::is_default")]
     pub import: ImportConfig,
+    #[serde(skip_serializing_if = "GeotagConfig::is_default")]
+    pub geotag: GeotagConfig,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cameras: Vec<CameraConfig>,
 }
@@ -47,6 +50,57 @@ pub struct ImportConfig {
 impl ImportConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// How to find out where photos were taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeotagConfig {
+    /// Folders with GPX files, as written in the file. [`Config::track_folders`] returns the real ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gpx_dirs: Vec<PathBuf>,
+    /// See [`MatchOptions::exact_window`].
+    pub exact_window_secs: u32,
+    /// See [`MatchOptions::max_gap`].
+    pub max_interpolation_secs: u32,
+    /// Where cameras that don't record a time zone are, such as `Africa/Nairobi`. Unless it is set, that is the time
+    /// zone of this computer.
+    pub default_timezone: Option<String>,
+}
+
+impl Default for GeotagConfig {
+    fn default() -> Self {
+        Self {
+            gpx_dirs: Vec::new(),
+            exact_window_secs: 10,
+            max_interpolation_secs: 120,
+            default_timezone: None,
+        }
+    }
+}
+
+impl GeotagConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    #[must_use]
+    pub fn match_options(&self) -> MatchOptions {
+        MatchOptions {
+            exact_window: SignedDuration::from_secs(self.exact_window_secs.into()),
+            max_gap: SignedDuration::from_secs(self.max_interpolation_secs.into()),
+            ..MatchOptions::default()
+        }
+    }
+
+    /// The time zone to use when a camera doesn't record one. One that doesn't exist counts as not set.
+    #[must_use]
+    pub fn time_zone(&self) -> TimeZone {
+        self.default_timezone
+            .as_ref()
+            .and_then(|name| TimeZone::get(name).ok())
+            .unwrap_or_else(TimeZone::system)
     }
 }
 
@@ -166,6 +220,17 @@ impl Config {
         Ok(folder)
     }
 
+    /// Returns the folders to look for GPX files in, some of which may not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user has no home folder.
+    pub fn track_folders(&self) -> Result<Vec<PathBuf>, ConfigError> {
+        let folders = UserDirs::new().ok_or(ConfigError::NoHomeFolder)?;
+        let expand = |folder: &PathBuf| expand_home(folder, folders.home_dir());
+        Ok(self.geotag.gpx_dirs.iter().map(expand).collect())
+    }
+
     /// Makes an ID from a new server's name, adding a number if it is taken.
     #[must_use]
     pub fn suggest_id(&self, name: &str) -> ServerId {
@@ -241,6 +306,7 @@ mod tests {
             default: Some(home.clone()),
             servers: BTreeMap::from([(home, server)]),
             import: ImportConfig::default(),
+            geotag: GeotagConfig::default(),
             cameras: Vec::new(),
         }
     }
@@ -250,6 +316,28 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let config = Config::load(&folder.path().join("config.toml")).unwrap();
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn settings_for_geotagging_can_be_left_out() {
+        let (_folder, path) =
+            config_file("[geotag]\ngpx_dirs = ['~/Tracks']\ndefault_timezone = 'Africa/Nairobi'\n");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.geotag.match_options(), MatchOptions::default());
+        assert_eq!(
+            config.geotag.time_zone().iana_name(),
+            Some("Africa/Nairobi")
+        );
+        let folders = config.track_folders().unwrap();
+        assert!(folders[0].is_absolute() && folders[0].ends_with("Tracks"));
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+
+        let wrong = GeotagConfig {
+            default_timezone: Some("Nowhere".to_owned()),
+            ..GeotagConfig::default()
+        };
+        assert_eq!(wrong.time_zone(), TimeZone::system());
     }
 
     #[test]
