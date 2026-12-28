@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
-use directories::ProjectDirs;
+use picha_core::folders;
 use tracing::{Level, warn};
 use tracing_subscriber::{
     filter::Targets, fmt, fmt::writer::MakeWriterExt, layer::SubscriberExt, util::SubscriberInitExt,
@@ -46,8 +46,7 @@ fn filter(debug: bool) -> Targets {
 
 /// Opens the log of the user, usually `~/.local/state/picha/picha.log`.
 fn open_default() -> anyhow::Result<File> {
-    let folders =
-        ProjectDirs::from("dev", "makalila", "picha").context("there is no home folder")?;
+    let folders = folders::project().context("there is no home folder")?;
     let folder = folders
         .state_dir()
         .context("there is no folder for logs on this system")?;

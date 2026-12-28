@@ -4,6 +4,7 @@ pub mod copy;
 pub mod database;
 pub mod edit;
 pub mod exiftool;
+pub mod folders;
 pub mod frame;
 pub mod geotag;
 pub mod gopro;

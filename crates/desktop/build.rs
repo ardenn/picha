@@ -2,7 +2,7 @@
 
 fn main() {
     glib_build_tools::compile_resources(
-        &["resources"],
+        &["resources", "../../packaging/icons"],
         "resources/picha.gresource.xml",
         "picha.gresource",
     );

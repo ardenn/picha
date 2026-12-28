@@ -2188,7 +2188,6 @@ dependencies = [
  "clap",
  "clapper-player",
  "clapper-player-gtk",
- "directories",
  "glib-build-tools",
  "image",
  "jiff",

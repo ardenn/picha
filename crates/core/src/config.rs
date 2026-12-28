@@ -8,12 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use directories::{ProjectDirs, UserDirs};
+use directories::UserDirs;
 use jiff::{SignedDuration, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{ServerId, geotag::MatchOptions};
+use crate::{ServerId, folders, geotag::MatchOptions};
 
 /// The contents of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +180,7 @@ pub struct UnknownServer {
 ///
 /// Returns an error if the user has no home folder.
 pub fn default_path() -> Result<PathBuf, ConfigError> {
-    let folders = ProjectDirs::from("dev", "makalila", "picha").ok_or(ConfigError::NoHomeFolder)?;
+    let folders = folders::project().ok_or(ConfigError::NoHomeFolder)?;
     Ok(folders.config_dir().join("config.toml"))
 }
 
@@ -236,7 +236,7 @@ impl Config {
     }
 
     /// Returns the folder that files are imported into, which may not exist yet. Unless it is set, this is `Picha` in
-    /// the user's pictures folder.
+    /// the user's pictures folder, or `Picha Dev/Picha` in debug builds.
     ///
     /// # Errors
     ///
@@ -248,7 +248,7 @@ impl Config {
             let pictures = folders
                 .picture_dir()
                 .map_or_else(|| home.join("Pictures"), Path::to_owned);
-            return Ok(pictures.join("Picha"));
+            return Ok(pictures.join(folders::IMPORTS));
         };
         let folder = expand_home(folder, home);
         if folder.is_relative() {
@@ -443,7 +443,7 @@ mod tests {
             };
             config.import_folder()
         };
-        assert!(import_folder(None).unwrap().ends_with("Picha"));
+        assert!(import_folder(None).unwrap().ends_with(folders::IMPORTS));
         assert_eq!(
             import_folder(Some("/photos")).unwrap(),
             Path::new("/photos")

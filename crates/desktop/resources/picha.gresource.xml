@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
-  <!-- GTK looks for icons here because it matches the application's ID. -->
+  <!-- GTK looks for icons here because `main.rs` sets it as the base path. -->
   <gresource prefix="/dev/makalila/Picha/icons/scalable/actions">
     <file>cloud-tick-symbolic.svg</file>
+  </gresource>
+  <!-- For the About dialog when Picha isn't installed. -->
+  <gresource prefix="/dev/makalila/Picha/icons/scalable/apps">
+    <file>dev.makalila.Picha.svg</file>
   </gresource>
 </gresources>

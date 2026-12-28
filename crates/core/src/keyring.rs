@@ -4,7 +4,7 @@ use std::fmt;
 
 use oo7::{Keyring, dbus};
 
-use crate::ServerId;
+use crate::{ServerId, folders};
 
 /// An Immich API key. It is left out of debug output, so that it can't end up in a log.
 #[derive(Clone, PartialEq, Eq)]
@@ -108,7 +108,7 @@ async fn open() -> Result<Keyring, KeyringError> {
 /// What the keyring files a key under. These are not encrypted.
 fn attributes(id: &ServerId) -> [(&'static str, String); 2] {
     [
-        ("application", "dev.makalila.Picha".to_owned()),
+        ("application", folders::APP_ID.to_owned()),
         ("server", id.to_string()),
     ]
 }

@@ -12,6 +12,7 @@ mod job_row;
 mod kinds;
 mod library;
 mod log;
+mod menu;
 mod preferences;
 mod progress;
 mod review_changes;
@@ -33,12 +34,13 @@ use adw::{
     prelude::*,
 };
 use clap::Parser;
-use picha_core::ServerId;
+use picha_core::{ServerId, folders::APP_ID};
 use relm4::{RelmApp, adw};
 
 use crate::app::{App, Start};
 
-const APP_ID: &str = "dev.makalila.Picha";
+/// Where the icons in `picha.gresource.xml` are.
+const RESOURCES: &str = "/dev/makalila/Picha";
 
 /// The Picha GUI.
 #[derive(Parser)]
@@ -70,6 +72,8 @@ fn main() {
     clapper_player::init().expect("GStreamer should start");
     gio::resources_register_include!("picha.gresource").expect("the resources should be valid");
     let app = adw::Application::new(Some(APP_ID), flags);
+    // GTK would guess it from the ID, which is another one in debug builds.
+    app.set_resource_base_path(Some(RESOURCES));
     // Sent when Picha is opened again.
     app.connect_activate(|app| {
         if let Some(window) = app.active_window() {

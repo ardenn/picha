@@ -8,7 +8,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use directories::ProjectDirs;
 use jiff::{
     Timestamp,
     tz::{Offset, TimeZone},
@@ -20,7 +19,7 @@ use rusqlite::{
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
 use crate::{
-    ServerId, edit::TagChange, hash::Checksum, local_time::Recorded, scan::MediaFile,
+    ServerId, edit::TagChange, folders, hash::Checksum, local_time::Recorded, scan::MediaFile,
     special::Special,
 };
 
@@ -92,8 +91,7 @@ pub enum DatabaseError {
 ///
 /// Returns an error if the user has no home folder.
 pub fn default_path() -> Result<PathBuf, DatabaseError> {
-    let folders =
-        ProjectDirs::from("dev", "makalila", "picha").ok_or(DatabaseError::NoHomeFolder)?;
+    let folders = folders::project().ok_or(DatabaseError::NoHomeFolder)?;
     Ok(folders.data_local_dir().join("state.db"))
 }
 

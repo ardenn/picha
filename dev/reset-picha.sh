@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Start testing from scratch: empty Picha's database, the import folder and the test Immich server, and put the test
+# Start testing from scratch: empty the database of debug builds, the import folder and the test Immich server, and put the test
 # files back as they were. The settings are kept. Lists what will be deleted, and asks first.
 #
-# The test files are in ~/Pictures/Picha Test, with untouched copies in its hidden folder `.originals`.
+# The test files are in ~/Pictures/Picha Dev, with untouched copies in its hidden folder `.originals`.
 set -euo pipefail
 
 dev=$(cd "$(dirname "$0")" && pwd)
-data=${XDG_DATA_HOME:-$HOME/.local/share}/picha
-config=${XDG_CONFIG_HOME:-$HOME/.config}/picha/config.toml
-tests="$HOME/Pictures/Picha Test"
-app=dev.makalila.Picha
+data=${XDG_DATA_HOME:-$HOME/.local/share}/picha-dev
+config=${XDG_CONFIG_HOME:-$HOME/.config}/picha-dev/config.toml
+tests="$HOME/Pictures/Picha Dev"
+app=dev.makalila.Picha.Devel
 
 fail() {
   echo "$1" >&2
@@ -29,7 +29,7 @@ with open(sys.argv[1], "rb") as file:
 server = config["default"]
 print(server)
 print(config["servers"][server]["url"])
-print(os.path.expanduser(config.get("import", {}).get("folder") or "~/Pictures/Picha"))
+print(os.path.expanduser(config.get("import", {}).get("folder") or "~/Pictures/Picha Dev/Picha"))
 PYTHON
 )
 [[ $url == http://localhost:2283/ ]] || fail "The default server, $url, isn't the test server."
@@ -39,7 +39,7 @@ case $imports in
 esac
 
 echo 'This deletes:'
-echo "  - Picha's database, with its sources and history: $data/state.db"
+echo "  - The database of debug builds, with its sources and history: $data/state.db"
 if [[ -d $imports ]]; then
   files=$(find "$imports" -type f | wc -l)
   copies=$(find "$imports" -type f -links 1 | wc -l)

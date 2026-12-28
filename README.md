@@ -64,13 +64,14 @@ With the Flatpak, start each with `flatpak run --command=picha dev.makalila.Pich
 
 ## Files
 
-| What | Installed as a Flatpak | Built with Cargo |
+| What | Installed as a Flatpak | Built with `cargo build --release` |
 |---|---|---|
 | Settings | `~/.var/app/dev.makalila.Picha/config/picha/` | `~/.config/picha/` |
 | Database | `~/.var/app/dev.makalila.Picha/data/picha/` | `~/.local/share/picha/` |
 | Log | `~/.var/app/dev.makalila.Picha/.local/state/picha/` | `~/.local/state/picha/` |
 
-The two don't share anything, API keys included.
+The two don't share anything, API keys included. Neither do debug builds, such as from `cargo run`, which have
+`picha-dev` for the last part of each path and import into `~/Pictures/Picha Dev/Picha`. Their title bar is striped.
 
 ## Develop
 

@@ -15,6 +15,7 @@ use picha_core::{
     database::{Database, DatabaseError, Source},
     edit::{self, EditError, EditEvent, PlannedEdit},
     exiftool::Exiftool,
+    folders,
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
     overlay::{self, Overlay, OverlayError},
@@ -36,6 +37,7 @@ use crate::{
     history::{self, History},
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
+    menu,
     preferences::{self, Preferences, Settings},
     progress::{self, Activity, FIRST_STATUS, capitalised},
     server_form::{self, ServerForm},
@@ -759,8 +761,10 @@ impl Component for App {
         load_sources(&sender);
         model.load_library();
         model.open_tracks(tracks);
-        let menu = gio::Menu::new();
-        menu.append(Some("Preferences"), Some("win.preferences"));
+        menu::add_actions(&root);
+        // Stripes the title bar, to tell a debug build from an installed Picha.
+        root.set_class_active("devel", folders::IS_DEV);
+        let menu = menu::main_menu();
         let welcome_form = model.welcome_form.widget();
         let sources_list = model.sources.widget();
         let toasts = &model.toasts;

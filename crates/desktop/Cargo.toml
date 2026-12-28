@@ -10,7 +10,6 @@ anyhow.workspace = true
 clap.workspace = true
 clapper-player.workspace = true
 clapper-player-gtk.workspace = true
-directories.workspace = true
 image.workspace = true
 jiff.workspace = true
 picha-core.workspace = true

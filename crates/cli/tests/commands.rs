@@ -6,6 +6,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use picha_core::folders::NAME;
 use tempfile::TempDir;
 
 /// Nothing listens at this address, so anything that reaches for the server fails.
@@ -29,7 +30,7 @@ fn home_with_card() -> TempDir {
     fs::write(card.join("a.xmp"), "sidecar").unwrap();
     fs::write(card.join("b.jpg"), "photo").unwrap();
 
-    let settings = home.path().join("config/picha/config.toml");
+    let settings = home.path().join("config").join(NAME).join("config.toml");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(settings, SETTINGS).unwrap();
     home

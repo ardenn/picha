@@ -6,12 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use directories::ProjectDirs;
 use image::{DynamicImage, codecs::jpeg::JpegEncoder};
 use tempfile::NamedTempFile;
 
 use crate::{
     database::{Database, DatabaseError},
+    folders,
     hash::{Checksum, hash_file},
     preview::{self, Preview, PreviewError},
     scan::MediaFile,
@@ -37,7 +37,7 @@ pub enum ThumbnailError {
 /// Where thumbnails are kept, usually `~/.cache/picha/thumbs`. `None` if the user has no home folder.
 #[must_use]
 pub fn default_folder() -> Option<PathBuf> {
-    let folders = ProjectDirs::from("dev", "makalila", "picha")?;
+    let folders = folders::project()?;
     Some(folders.cache_dir().join("thumbs"))
 }
 
