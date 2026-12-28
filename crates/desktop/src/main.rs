@@ -7,6 +7,7 @@ mod details;
 mod file_set;
 mod folder_chooser;
 mod geotag;
+mod history;
 mod job_row;
 mod kinds;
 mod library;

@@ -1,4 +1,4 @@
-//! A change to metadata in the preferences, which can be undone.
+//! A change to metadata in the history, which can be undone.
 
 use adw::prelude::*;
 use jiff::ZonedDateTime;
@@ -40,7 +40,7 @@ impl FactoryComponent for HistoryEntry {
                 set_valign: gtk::Align::Center,
                 set_sensitive: self.batch.state == EditState::InPlace,
                 connect_clicked[sender, batch = self.batch.clone()] => move |_| {
-                    // Only fails if the dialog has been closed.
+                    // Only fails if the window has been closed.
                     let _ = sender.output(Output::Undo(batch.clone()));
                 },
             },

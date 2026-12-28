@@ -27,6 +27,7 @@ use crate::{
     details::items,
     folder_chooser::choose_folder,
     geotag::{self, Geotag},
+    history::{self, History},
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
     preferences::{self, Preferences, Settings},
@@ -39,6 +40,8 @@ use crate::{
 
 /// The position of the library's row in `App::pages_list`.
 const LIBRARY_ROW: i32 = 0;
+/// As with `LIBRARY_ROW`.
+const HISTORY_ROW: i32 = 1;
 
 pub struct App {
     /// On the welcome screen, which is shown instead of the rest while there is no server set up.
@@ -59,9 +62,10 @@ pub struct App {
     source_page: Controller<SourcePage>,
     /// The page to add locations, which takes the place of the library while it is open.
     geotag: Option<Controller<Geotag>>,
+    history: Controller<History>,
     /// Holds the pages.
     pages: gtk::Stack,
-    /// The row for the library. A list of its own, as the sources can be replaced.
+    /// The rows for the library and the history. A list of its own, as the sources can be replaced.
     pages_list: gtk::ListBox,
     /// The page that is open.
     page: Page,
@@ -105,6 +109,8 @@ enum Page {
     Library,
     /// The source with this folder.
     Source(PathBuf),
+    /// The changes to metadata.
+    History,
 }
 
 /// What the pages have to know about the rest of the window.
@@ -116,6 +122,7 @@ struct PageState {
     source: Option<SourceRow>,
     source_activity: Activity,
     import_folder: Option<PathBuf>,
+    is_busy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +252,8 @@ pub enum Input {
     SwitchServer(ServerId),
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
-    ShowLibrary,
+    /// The row at this position in `App::pages_list` was selected.
+    ShowPage(i32),
     /// Shows what is new in the library.
     Review,
     /// Shows what is new, as this many photos have no location and so nothing was uploaded.
@@ -449,8 +457,8 @@ impl Component for App {
                                             add_css_class: "navigation-sidebar",
                                             connect_row_selected[sender] => move |_, row| {
                                                 // `None` when the selection moves to the other list.
-                                                if row.is_some() {
-                                                    sender.input(Input::ShowLibrary);
+                                                if let Some(row) = row {
+                                                    sender.input(Input::ShowPage(row.index()));
                                                 }
                                             },
 
@@ -473,6 +481,17 @@ impl Component for App {
                                                     set_label: &model.not_uploaded.to_string(),
                                                     #[watch]
                                                     set_visible: model.not_uploaded > 0,
+                                                },
+                                            },
+
+                                            gtk::Box {
+                                                set_spacing: 12,
+                                                gtk::Image {
+                                                    set_icon_name: Some("document-open-recent-symbolic"),
+                                                },
+                                                gtk::Label {
+                                                    set_label: "History",
+                                                    set_xalign: 0.0,
                                                 },
                                             },
                                         },
@@ -545,11 +564,13 @@ impl Component for App {
                             set_child = pages -> gtk::Stack {
                                 add_named: (model.library.widget(), Some("library")),
                                 add_named: (model.source_page.widget(), Some("source")),
+                                add_named: (model.history.widget(), Some("history")),
                                 #[watch]
                                 set_visible_child_name: match model.page {
                                     Page::Library if model.geotag.is_some() => "geotag",
                                     Page::Library => "library",
                                     Page::Source(_) => "source",
+                                    Page::History => "history",
                                 },
                             },
                         },
@@ -611,6 +632,10 @@ impl Component for App {
                 },
             ),
             geotag: None,
+            history: History::builder().launch(()).forward(
+                sender.input_sender(),
+                |history::Output::Undo { batch, description }| Input::Undo { batch, description },
+            ),
             pages: gtk::Stack::default(),
             pages_list: gtk::ListBox::default(),
             page: Page::Library,
@@ -666,7 +691,8 @@ impl Component for App {
                 self.source_page.emit(source_page::Input::Reload);
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
-            Input::ShowLibrary => self.show_page(Page::Library),
+            Input::ShowPage(HISTORY_ROW) => self.show_page(Page::History),
+            Input::ShowPage(_) => self.show_page(Page::Library),
             Input::Review => self.show_new_files(),
             Input::NeedsReview(photos) => {
                 self.show_new_files();
@@ -739,8 +765,7 @@ impl Component for App {
             }
             Input::Geotag(photos) => self.open_geotag(photos, &sender),
             Input::CloseGeotag => self.close_geotag(),
-            Input::Undo { batch, description }
-            | Input::PreferencesChanged(preferences::Output::Undo { batch, description }) => {
+            Input::Undo { batch, description } => {
                 let title = edit::undo_description(&description);
                 self.start_edit(EditWork::Undo(batch), title, &sender);
             }
@@ -812,6 +837,8 @@ impl Component for App {
             CommandOutput::SyncEnded(result) => {
                 // Files can also have been deleted from Immich.
                 self.load_library();
+                // The changes to uploaded files can't be undone any more.
+                self.history.emit(history::Input::Reload);
                 let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
                 if let Ok(summary) = &result
                     && !has_failures
@@ -906,6 +933,7 @@ impl App {
             match page {
                 Page::Library => self.library.emit(library::Input::Opening),
                 Page::Source(_) => self.source_page.emit(source_page::Input::Opening),
+                Page::History => self.history.emit(history::Input::Reload),
             }
             self.page = page;
             self.select_page();
@@ -922,6 +950,7 @@ impl App {
         let (list, other_list, index) = match &self.page {
             Page::Library => (pages, sources, Some(LIBRARY_ROW)),
             Page::Source(folder) => (sources, pages, self.source_index(folder)),
+            Page::History => (pages, sources, Some(HISTORY_ROW)),
         };
         other_list.unselect_all();
         let row = index.and_then(|index| list.row_at_index(index));
@@ -944,6 +973,7 @@ impl App {
                 .open_source()
                 .map(|row| row.source.name.clone())
                 .unwrap_or_default(),
+            Page::History => "History".to_owned(),
         }
     }
 
@@ -966,6 +996,7 @@ impl App {
                 matches!((job, &self.page), (Job::Import(from), Page::Source(open)) if from == open)
             }),
             import_folder: self.import_folder.clone(),
+            is_busy: self.job.is_some(),
         };
         if state == self.page_state {
             return;
@@ -982,6 +1013,7 @@ impl App {
                 activity: state.source_activity.clone(),
             });
         }
+        self.history.emit(history::Input::Busy(state.is_busy));
         self.page_state = state;
     }
 
@@ -1206,6 +1238,7 @@ impl App {
         sender: &ComponentSender<Self>,
     ) {
         self.load_library();
+        self.history.emit(history::Input::Reload);
         // An original that is linked to an imported file was changed too.
         self.source_page.emit(source_page::Input::Reload);
         self.count_new_files(sender);
