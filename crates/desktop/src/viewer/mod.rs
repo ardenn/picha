@@ -1,6 +1,7 @@
 //! The page that shows one photo or video at a time, in place of the page it was opened from.
 
 mod chart;
+mod follow;
 mod telemetry;
 mod track_map;
 mod video;

@@ -127,6 +127,12 @@ toggle-group.filters > toggle {
   border-radius: 12px;
 }
 
+/* The button on that map, while the map follows the camera. */
+.follow:checked {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+
 /* A value on top of a video, so it looks the same in both styles. */
 .chip {
   border-radius: 8px;

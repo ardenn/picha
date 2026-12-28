@@ -6,12 +6,12 @@ use std::{
 };
 
 use adw::{gdk, glib};
-use picha_core::metadata::Position;
 use picha_telemetry::GpsPoint;
 use relm4::{adw, gtk};
 use shumate::prelude::*;
 
-use crate::geotag::map::{BUILDINGS, fit, is_click, new_map};
+use super::follow::{Follow, position};
+use crate::geotag::map::{is_click, new_map};
 
 /// The most points of the track to draw.
 const MAX_NODES: usize = 1500;
@@ -28,6 +28,7 @@ pub struct TrackMap {
     marker: shumate::Marker,
     /// Says so if there is no track.
     empty: gtk::Label,
+    follow: Follow,
     points: Rc<RefCell<Vec<GpsPoint>>>,
     /// The points that are drawn, each with its time in the video, in seconds.
     nodes: Vec<(f64, shumate::Coordinate)>,
@@ -71,6 +72,8 @@ impl TrackMap {
             .width_request(260)
             .build();
         widget.add_overlay(&empty);
+        let follow = Follow::new(&map, &viewport);
+        widget.add_overlay(&follow.button);
         let points = Rc::default();
         follow_clicks(&map, &viewport, &points, on_seek);
         Self {
@@ -81,6 +84,7 @@ impl TrackMap {
             markers,
             marker,
             empty,
+            follow,
             points,
             nodes: Vec::new(),
             count: Cell::new(0),
@@ -105,14 +109,14 @@ impl TrackMap {
         for (_, place) in &self.nodes {
             self.whole.add_node(place);
         }
-        let positions: Vec<_> = points.iter().map(position).collect();
+        self.follow.stop();
+        let (follow, shown) = (self.follow.clone(), Rc::clone(&self.points));
         // The map has no size until it is first shown, and how far to zoom in depends on that.
         self.map.add_tick_callback(move |map, _| {
             if map.width() == 0 {
                 return glib::ControlFlow::Continue;
             }
-            // Many videos stay within a few metres.
-            fit(map, &positions, BUILDINGS);
+            follow.start(&shown.borrow());
             glib::ControlFlow::Break
         });
         if !points.is_empty() {
@@ -128,6 +132,7 @@ impl TrackMap {
         let after = points.partition_point(|point| point.video_time.as_secs_f64() < time);
         if let Some(point) = points.get(after).or(points.last()) {
             self.marker.set_location(point.latitude, point.longitude);
+            self.follow.move_to(position(point));
         }
         let count = self.nodes.partition_point(|(other, _)| *other <= time);
         // Points can only be added at the end, so going back starts again.
@@ -139,13 +144,6 @@ impl TrackMap {
             self.played.add_node(place);
         }
         self.count.set(count);
-    }
-}
-
-fn position(point: &GpsPoint) -> Position {
-    Position {
-        latitude: point.latitude,
-        longitude: point.longitude,
     }
 }
 
@@ -183,4 +181,63 @@ fn follow_clicks(
         }
     });
     map.add_controller(gesture);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::viewer::follow::tests::ride;
+
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn follows_a_long_ride_until_the_user_moves_the_map() {
+        adw::init().unwrap();
+        let mut map = TrackMap::new(|_| ());
+        let window = adw::Window::builder().content(&map.widget).build();
+        window.set_default_size(400, 500);
+        window.present();
+        let wait = || {
+            let start = Instant::now();
+            while start.elapsed().as_millis() < 300 {
+                glib::MainContext::default().iteration(false);
+            }
+        };
+        let viewport = map.map.viewport().unwrap();
+        let away = |map: &TrackMap| {
+            let across = viewport.longitude() - map.marker.longitude();
+            (viewport.latitude() - map.marker.latitude()).hypot(across)
+        };
+        let button = map.follow.button.clone();
+
+        map.show(ride(3000), true);
+        wait();
+        assert!(button.is_visible() && button.is_active());
+        let close = viewport.zoom_level();
+        map.set_position(1000.0);
+        assert!(away(&map) < 1e-6, "{}", away(&map));
+
+        // As a drag does.
+        viewport.set_location(viewport.latitude() + 0.01, 36.0);
+        map.set_position(1001.0);
+        assert!(!button.is_active() && away(&map) > 0.009);
+        button.emit_clicked();
+        assert!(button.is_active() && away(&map) < 1e-6);
+        // As the scroll wheel does, away from the middle.
+        viewport.set_zoom_level(close - 1.0);
+        viewport.set_location(viewport.latitude() + 0.001, 36.0);
+        map.set_position(1002.0);
+        assert!(button.is_active() && away(&map) < 1e-6);
+
+        button.emit_clicked();
+        assert!(!button.is_active() && viewport.zoom_level() < close - 2.0);
+        map.set_position(1003.0);
+        assert!(away(&map) > 0.009);
+
+        // This one is visible as a whole.
+        map.show(ride(3), true);
+        wait();
+        assert!(!button.is_visible() && !button.is_active());
+    }
 }
