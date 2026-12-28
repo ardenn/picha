@@ -1,5 +1,6 @@
 //! The preferences dialog. Each change is saved as soon as it is made.
 
+mod geotagging;
 mod history_entry;
 mod server_entry;
 mod source_entry;
@@ -20,6 +21,7 @@ use relm4::{
 };
 
 use self::{
+    geotagging::Geotagging,
     history_entry::HistoryEntry,
     server_entry::{Others, ServerEntry},
     source_entry::SourceEntry,
@@ -40,6 +42,8 @@ pub struct Preferences {
     sources: FactoryVecDeque<SourceEntry>,
     servers: FactoryVecDeque<ServerEntry>,
     default_server: Option<ServerId>,
+    /// Two of the tabs. They stop working if this is dropped.
+    geotagging: Controller<Geotagging>,
     /// The form that was opened last. It stops working if this is dropped.
     server_form: Option<Controller<ServerForm>>,
 }
@@ -63,6 +67,8 @@ pub enum Input {
     Server(server_entry::Output),
     RemoveServer(ServerId),
     Undo(EditBatch),
+    /// A change in one of the tabs with a component of their own couldn't be saved.
+    NotSaved(ConfigError),
 }
 
 #[derive(Debug)]
@@ -164,6 +170,9 @@ impl Component for Preferences {
                 },
             },
 
+            add: model.geotagging.widget(),
+            add: &cameras_page,
+
             add = &adw::PreferencesPage {
                 set_title: "History",
                 set_icon_name: Some("document-open-recent-symbolic"),
@@ -205,18 +214,23 @@ impl Component for Preferences {
                 |history_entry::Output::Undo(batch)| Input::Undo(batch),
             );
         sender.spawn_oneshot_command(|| CommandOutput::History(load_history()));
+        let config = config::default_path().and_then(|path| Config::load(&path));
         let mut model = Preferences {
             import_folder: settings.import_folder,
             history,
             sources,
             servers,
             default_server: None,
+            geotagging: Geotagging::builder()
+                .launch(config.as_ref().cloned().unwrap_or_default())
+                .forward(sender.input_sender(), Input::NotSaved),
             server_form: None,
         };
-        match config::default_path().and_then(|path| Config::load(&path)) {
+        match config {
             Ok(config) => model.show_servers(config),
             Err(error) => show_error(&root, error),
         }
+        let cameras_page = model.geotagging.model().cameras_page().clone();
         let servers_group = model.servers.widget();
         let sources_group = model.sources.widget();
         let history_group = model.history.widget();
@@ -276,6 +290,7 @@ impl Component for Preferences {
                 let _ = sender.output(Output::Servers);
             }
             Input::Server(output) => self.change_server(output, &sender, root),
+            Input::NotSaved(error) => show_error(root, error),
             Input::Undo(batch) => {
                 let _ = sender.output(Output::Undo {
                     batch: batch.id,
@@ -503,6 +518,25 @@ mod tests {
         save_import_folder(&path, Path::new("/photos")).unwrap();
 
         assert_eq!(Config::load(&path).unwrap(), expected);
+    }
+
+    /// Makes the dialog without opening it.
+    #[test]
+    #[ignore = "needs a desktop, and reads the settings and the database"]
+    fn has_the_tabs_about_geotagging() {
+        adw::init().unwrap();
+        let dialog = Preferences::builder()
+            .launch(Settings {
+                import_folder: None,
+                sources: Vec::new(),
+            })
+            .detach();
+        let model = dialog.model();
+        let geotagging = &model.geotagging;
+        for page in [geotagging.widget(), geotagging.model().cameras_page()] {
+            dialog.widget().set_visible_page(page);
+            assert_eq!(dialog.widget().visible_page().as_ref(), Some(page));
+        }
     }
 
     #[test]
