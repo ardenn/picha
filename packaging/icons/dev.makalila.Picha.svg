@@ -2,23 +2,15 @@
   <!-- Five petals around a P, whose hole is a lens in the exact middle of the flower. -->
   <defs>
     <path id="petal" d="M64 63.6 L90.97 26.48 A28 28 0 0 0 37.03 26.48Z"/>
-    <g id="p">
-      <circle cx="64" cy="67" r="18.5"/>
-      <path d="M45.5 67 C45.5 89 51 101 60.5 111 A3.6 3.6 0 0 0 66.5 109 C67.5 103 59.5 97 59.5 80.5Z"/>
-    </g>
-    <!-- Keeps a gap between the petals and the P. -->
-    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
-      <rect width="128" height="128" fill="#fff"/>
-      <use href="#p" fill="#000" stroke="#000" stroke-width="7"/>
-    </mask>
   </defs>
-  <g mask="url(#gap)">
-    <use href="#petal" fill="#fa5a50"/>
-    <use href="#petal" fill="#ffb52e" transform="rotate(72 64 67)"/>
-    <use href="#petal" fill="#2fbf6b" transform="rotate(144 64 67)"/>
-    <use href="#petal" fill="#3b8bfa" transform="rotate(216 64 67)"/>
-    <use href="#petal" fill="#f07ab8" transform="rotate(288 64 67)"/>
+  <use href="#petal" fill="#fa5a50"/>
+  <use href="#petal" fill="#ffb52e" transform="rotate(72 64 67)"/>
+  <use href="#petal" fill="#2fbf6b" transform="rotate(144 64 67)"/>
+  <use href="#petal" fill="#3b8bfa" transform="rotate(216 64 67)"/>
+  <use href="#petal" fill="#f07ab8" transform="rotate(288 64 67)"/>
+  <g fill="#fff">
+    <circle cx="64" cy="67" r="21"/>
+    <path d="M43 67 C43 86 52 101 63.8 113 A4.1 4.1 0 0 0 70.6 109.2 C66.6 101.5 65.8 95 66.8 87 L64 67Z"/>
   </g>
-  <use href="#p" fill="#fff"/>
-  <circle cx="64" cy="67" r="9" fill="#26324d"/>
+  <circle cx="64" cy="67" r="10.2" fill="#26324d"/>
 </svg>
