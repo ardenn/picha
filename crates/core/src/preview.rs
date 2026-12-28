@@ -121,7 +121,7 @@ fn raw_orientation(file: &Path) -> Result<Orientation, PreviewError> {
 }
 
 /// Runs `exiftool` on `file`, and returns what it prints.
-pub(crate) fn exiftool(options: &[&str], file: &Path) -> Result<Vec<u8>, PreviewError> {
+fn exiftool(options: &[&str], file: &Path) -> Result<Vec<u8>, PreviewError> {
     let mut command = Command::new("exiftool");
     // Nothing after `--` is taken for an option.
     command.args(options).arg("--").arg(file);

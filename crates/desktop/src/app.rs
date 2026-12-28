@@ -9,6 +9,7 @@ use picha_core::{
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
     database::{Database, DatabaseError, Source},
+    exiftool::Exiftool,
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
     sync::{self, Records, SyncError, SyncEvent, Unlocated, sync},
@@ -533,6 +534,8 @@ impl Component for App {
                 None
             }
         };
+        let (exiftool, serve_exiftool) = Exiftool::new();
+        relm4::spawn(serve_exiftool);
         let mut model = App {
             welcome_form,
             server_id: id,
@@ -543,15 +546,16 @@ impl Component for App {
             sources: FactoryVecDeque::builder()
                 .launch(gtk::ListBox::default())
                 .detach(),
-            library: Library::builder()
-                .launch(())
-                .forward(sender.input_sender(), |output| match output {
+            library: Library::builder().launch(exiftool.clone()).forward(
+                sender.input_sender(),
+                |output| match output {
                     library::Output::Sync(unlocated) => Input::Sync(unlocated),
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
-                }),
-            source_page: SourcePage::builder().launch(()).forward(
+                },
+            ),
+            source_page: SourcePage::builder().launch(exiftool).forward(
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source, after) => Input::Import(source, after),

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use adw::{gio, glib, prelude::*};
 use picha_core::{
     database::{Database, DatabaseError, Source},
+    exiftool::Exiftool,
     source::{self, SourceFile},
 };
 use relm4::{
@@ -94,7 +95,7 @@ pub enum CommandOutput {
 
 #[relm4::component(pub)]
 impl Component for SourcePage {
-    type Init = ();
+    type Init = Exiftool;
     type Input = Input;
     type Output = Output;
     type CommandOutput = CommandOutput;
@@ -268,7 +269,7 @@ impl Component for SourcePage {
     }
 
     fn init(
-        (): Self::Init,
+        exiftool: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -283,7 +284,7 @@ impl Component for SourcePage {
             not_done: "Not imported yet",
         };
         let details = Details::builder()
-            .launch(labels)
+            .launch((labels, exiftool))
             .forward(sender.input_sender(), |details::Output::Close| {
                 Input::Unselect
             });

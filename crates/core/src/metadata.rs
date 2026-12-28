@@ -2,20 +2,27 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use jiff::{civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset};
 use serde_json::Value;
 
-use crate::preview::{self, PreviewError, exiftool};
+use crate::{
+    exiftool::{Exiftool, ExiftoolError},
+    preview::{self, PreviewError},
+};
 
 /// Why the metadata of a file can't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum MetadataError {
     #[error(transparent)]
-    Exiftool(#[from] PreviewError),
+    Exiftool(#[from] ExiftoolError),
+    #[error(transparent)]
+    Program(#[from] PreviewError),
+    #[error("`exiftool` could not read {}: {message}", path.display())]
+    Read { path: PathBuf, message: String },
     #[error("could not understand the output of `exiftool`")]
     Parse(#[from] serde_json::Error),
 }
@@ -68,16 +75,22 @@ const TAGS: [&str; 15] = [
     "-VideoFrameRate#",
 ];
 
-/// Reads the metadata of a file. This starts a program, so it must not run on a thread that has to stay responsive.
+/// Reads the metadata of a file.
 ///
 /// # Errors
 ///
 /// Returns an error if `exiftool` isn't installed or can't read the file.
-pub fn read(file: &Path) -> Result<Metadata, MetadataError> {
+pub async fn read(exiftool: &Exiftool, file: &Path) -> Result<Metadata, MetadataError> {
     let mut options = vec!["-json"];
     options.extend(TAGS);
-    let json = exiftool(&options, file)?;
-    parse(&json)
+    let answer = exiftool.run(&options, &[file]).await?;
+    if !answer.is_ok {
+        return Err(MetadataError::Read {
+            path: file.to_owned(),
+            message: answer.messages,
+        });
+    }
+    parse(&answer.output)
 }
 
 /// Finds out which of these files say where they were taken, in one go. Any that can't be opened are left out.
@@ -222,12 +235,19 @@ mod tests {
         parse(format!("[{{{tags}}}]").as_bytes()).unwrap()
     }
 
-    #[test]
-    fn reads_a_photo() {
+    fn exiftool() -> Exiftool {
+        let (exiftool, task) = Exiftool::new();
+        tokio::spawn(task);
+        exiftool
+    }
+
+    #[tokio::test]
+    async fn reads_a_photo() {
+        let exiftool = exiftool();
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("a.jpg");
         RgbImage::new(6, 4).save(&file).unwrap();
-        assert_eq!(read(&file).unwrap(), Metadata::default());
+        assert_eq!(read(&exiftool, &file).await.unwrap(), Metadata::default());
 
         let written = Command::new("exiftool")
             .args(["-q", "-overwrite_original"])
@@ -257,12 +277,13 @@ mod tests {
             duration: None,
             frame_rate: None,
         };
-        assert_eq!(read(&file).unwrap(), expected);
+        assert_eq!(read(&exiftool, &file).await.unwrap(), expected);
     }
 
-    #[test]
-    fn a_missing_file_is_an_error() {
-        assert!(read(Path::new("/nowhere/a.jpg")).is_err());
+    #[tokio::test]
+    async fn a_missing_file_is_an_error() {
+        let missing = Path::new("/nowhere/a.jpg");
+        assert!(read(&exiftool(), missing).await.is_err());
     }
 
     #[test]

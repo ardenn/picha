@@ -7,6 +7,7 @@ use std::{
 
 use adw::{gdk, gio, glib, prelude::*};
 use picha_core::{
+    exiftool::Exiftool,
     media::MediaKind,
     metadata::{self, Metadata, Position},
     scan::MediaFile,
@@ -26,6 +27,7 @@ const NARROW: f64 = 680.0;
 
 pub struct Details {
     labels: Labels,
+    exiftool: Exiftool,
     selected: Option<Selected>,
     preview: Option<gdk::Texture>,
     /// `None` until the file has been read.
@@ -70,7 +72,7 @@ pub enum Output {
 
 #[relm4::component(pub)]
 impl Component for Details {
-    type Init = Labels;
+    type Init = (Labels, Exiftool);
     type Input = Input;
     type Output = Output;
     type CommandOutput = ();
@@ -196,12 +198,13 @@ impl Component for Details {
     }
 
     fn init(
-        labels: Labels,
+        (labels, exiftool): Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = Details {
             labels,
+            exiftool,
             selected: None,
             preview: None,
             metadata: None,
@@ -220,7 +223,8 @@ impl Component for Details {
                 self.preview = None;
                 self.metadata = None;
                 self.reading = selected.as_ref().map(|selected| {
-                    glib::spawn_future_local(read(selected.file.path.clone(), sender))
+                    let path = selected.file.path.clone();
+                    glib::spawn_future_local(read(self.exiftool.clone(), path, sender))
                 });
                 self.selected = selected;
             }
@@ -233,23 +237,19 @@ impl Component for Details {
 }
 
 /// Reads a file in the background, and sends what it finds as soon as it is there.
-async fn read(path: PathBuf, sender: ComponentSender<Details>) {
+async fn read(exiftool: Exiftool, path: PathBuf, sender: ComponentSender<Details>) {
     glib::timeout_future(DELAY).await;
-    // Both start now, on threads of their own.
-    let metadata = gio::spawn_blocking({
-        let path = path.clone();
-        move || {
-            metadata::read(&path)
-                .map_err(|error| warn!("no metadata: {:#}", anyhow::Error::from(error)))
-        }
-    });
+    // Starts now, on a thread of its own.
     let preview = gio::spawn_blocking({
         let path = path.clone();
         move || load_preview(&path)
     });
-    // The outer result is an error if the thread panicked.
-    let metadata = metadata.await.unwrap_or(Err(())).map_err(|()| Unreadable);
+    let metadata = metadata::read(&exiftool, &path).await.map_err(|error| {
+        warn!("no metadata: {:#}", anyhow::Error::from(error));
+        Unreadable
+    });
     sender.input(Input::Metadata(path.clone(), metadata));
+    // The outer result is an error if the thread panicked.
     if let Ok(Some(preview)) = preview.await {
         sender.input(Input::Preview(path, preview));
     }
