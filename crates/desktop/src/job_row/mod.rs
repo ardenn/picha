@@ -174,8 +174,6 @@ pub enum Input {
     CanRetry(bool),
     /// Pause an upload, or carry on.
     TogglePause,
-    /// Cut off the files that an upload still finishes before it pauses.
-    PauseNow,
     /// Try this file again.
     RetryFile(PathBuf),
     /// A second has passed.
@@ -448,16 +446,6 @@ impl Component for JobRow {
                             },
 
                             gtk::Button {
-                                set_label: "Stop Now",
-                                set_tooltip_text: Some("Files that are being sent start again from the beginning when you resume"),
-                                #[watch]
-                                set_visible: model.is_active() && model.progress.is_pausing(),
-                                #[watch]
-                                set_sensitive: model.state == State::Running,
-                                connect_clicked => Input::PauseNow,
-                            },
-
-                            gtk::Button {
                                 #[watch]
                                 set_visible: model.is_active(),
                                 #[watch]
@@ -599,12 +587,6 @@ impl Component for JobRow {
                     } else {
                         sync::Command::Resume
                     }));
-                }
-            }
-            Input::PauseNow => {
-                // It may have been resumed just before the click arrived.
-                if self.state == State::Running && self.progress.is_paused() {
-                    let _ = sender.output(Output::Steer(sync::Command::PauseNow));
                 }
             }
             Input::RetryFile(path) => self.retry_file(path, &sender),

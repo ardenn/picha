@@ -83,10 +83,6 @@ pub enum SyncEvent {
     Uploaded {
         path: PathBuf,
     },
-    /// The upload of a file was cut off by [`Command::PauseNow`]. It starts from the beginning after the pause.
-    Interrupted {
-        path: PathBuf,
-    },
     /// A file that failed will be uploaded once more after all, so it no longer counts as failed.
     Requeued {
         path: PathBuf,
@@ -134,8 +130,6 @@ pub struct Options {
 pub enum Command {
     /// Start nothing new. Files that are being sent are finished, as the server can't continue half a file later.
     Pause,
-    /// Start nothing new, and cut off the files that are being sent.
-    PauseNow,
     Resume,
     /// Upload this file now, if it waits for another attempt, or once more, if that failed.
     Retry(PathBuf),
@@ -363,8 +357,8 @@ async fn upload_all(
     let events = progress.events.clone();
     let (paused_sender, paused) = watch::channel(false);
     let mut waiting = VecDeque::from(files);
-    // The files in `uploads`, oldest first. The last part wakes up the upload, in case it waits for another attempt.
-    let mut active: Vec<(MediaFile, Checksum, Arc<Notify>)> = Vec::new();
+    // Wakes up each upload in progress, in case it waits for another attempt.
+    let mut wakers: HashMap<PathBuf, Arc<Notify>> = HashMap::new();
     let mut failed: HashMap<PathBuf, (MediaFile, Checksum)> = HashMap::new();
     // Holds the uploads in progress, which only move on while this is awaited. Dropping it ends them.
     let mut uploads = FuturesUnordered::new();
@@ -375,7 +369,7 @@ async fn upload_all(
             && let Some((file, checksum)) = waiting.pop_front()
         {
             let waker = Arc::new(Notify::new());
-            active.push((file.clone(), checksum, Arc::clone(&waker)));
+            wakers.insert(file.path.clone(), Arc::clone(&waker));
             let attempts = Attempts {
                 retry_delays,
                 waker,
@@ -397,20 +391,9 @@ async fn upload_all(
             Some(command) = commands.recv() => {
                 match command {
                     Command::Pause => _ = paused_sender.send_replace(true),
-                    Command::PauseNow => {
-                        paused_sender.send_replace(true);
-                        // Dropping them also closes their connections.
-                        uploads.clear();
-                        for (file, checksum, _) in active.drain(..).rev() {
-                            let path = file.path.clone();
-                            waiting.push_front((file, checksum));
-                            progress.report(SyncEvent::Interrupted { path }).await;
-                        }
-                    }
                     Command::Resume => _ = paused_sender.send_replace(false),
                     Command::Retry(path) => {
-                        let upload = active.iter().find(|(file, ..)| file.path == path);
-                        if let Some((_, _, waker)) = upload {
+                        if let Some(waker) = wakers.get(&path) {
                             waker.notify_waiters();
                         } else if let Some((file, checksum)) = failed.remove(&path) {
                             let size = file.size;
@@ -422,7 +405,7 @@ async fn upload_all(
                 continue;
             }
         };
-        active.retain(|(other, ..)| other.path != file.path);
+        wakers.remove(&file.path);
         let path = file.path.clone();
         let event = match outcome {
             Outcome::Done(upload) => {
@@ -473,7 +456,6 @@ impl Progress<'_> {
             | SyncEvent::Checked { .. }
             | SyncEvent::Uploading { .. }
             | SyncEvent::Sending { .. }
-            | SyncEvent::Interrupted { .. }
             | SyncEvent::Retrying { .. } => {}
         }
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
@@ -721,8 +703,6 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
-
     use serde_json::json;
     use tempfile::TempDir;
     use wiremock::{
@@ -844,7 +824,6 @@ mod tests {
                 format!("retrying {}: {reason}", name(path))
             }
             SyncEvent::Sending { path, sent } => format!("sent {sent} of {}", name(path)),
-            SyncEvent::Interrupted { path } => format!("interrupted {}", name(path)),
             SyncEvent::Requeued { path, .. } => format!("requeued {}", name(path)),
             SyncEvent::Uploaded { path } => format!("uploaded {}", name(path)),
             SyncEvent::Skipped { path, reason } => format!("skipped {}: {reason:?}", name(path)),
@@ -1378,44 +1357,5 @@ mod tests {
                 .position(|event| *event == format!("uploaded {name}"))
         };
         assert!(started > done("a.jpg") && started > done("b.jpg"));
-    }
-
-    #[tokio::test]
-    async fn pausing_now_cuts_off_the_uploads_in_progress() {
-        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b"), ("c.jpg", "c")]);
-        let server = server_with(&[]).await;
-        // Would outlast the test if it weren't cut off.
-        let stuck = uploaded_as("created").set_delay(Duration::from_hours(1));
-        Mock::given(path("/api/assets"))
-            .respond_with(stuck)
-            .up_to_n_times(2)
-            .mount(&server)
-            .await;
-        answer_upload(&server, ".jpg", uploaded_as("created")).await;
-
-        let mut is_first = true;
-        let (summary, events) = run_steered(&server, &folder, 2, |event| match event {
-            "uploading b.jpg" if mem::take(&mut is_first) => Some(Command::PauseNow),
-            "interrupted a.jpg" => Some(Command::Resume),
-            _ => None,
-        })
-        .await;
-        assert_eq!((summary.uploaded, summary.failed), (3, 0));
-        let started: Vec<_> = events
-            .iter()
-            .filter(|event| event.starts_with("uploading") || event.starts_with("interrupted"))
-            .collect();
-        assert_eq!(
-            started,
-            [
-                "uploading a.jpg",
-                "uploading b.jpg",
-                "interrupted b.jpg",
-                "interrupted a.jpg",
-                "uploading a.jpg",
-                "uploading b.jpg",
-                "uploading c.jpg",
-            ]
-        );
     }
 }

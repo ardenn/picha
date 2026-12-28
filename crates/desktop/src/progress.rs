@@ -164,7 +164,7 @@ impl Progress {
                 self.is_total_known = true;
             }
             // Counted by `transfer`.
-            SyncEvent::Sending { .. } | SyncEvent::Interrupted { .. } => {}
+            SyncEvent::Sending { .. } => {}
             SyncEvent::Uploading { path, .. } => {
                 self.file = name(&path);
             }
@@ -423,7 +423,6 @@ fn attempted(event: &SyncEvent) -> Option<&Path> {
     match event {
         SyncEvent::Uploading { path, .. }
         | SyncEvent::Uploaded { path }
-        | SyncEvent::Interrupted { path }
         | SyncEvent::Skipped { path, .. } => Some(path),
         SyncEvent::Failed { error } => error.path(),
         _ => None,
@@ -599,16 +598,6 @@ mod tests {
         progress.apply_sync(SyncEvent::Uploaded { path: path() });
         assert_eq!(progress.status, "Paused");
         assert!(!progress.is_pausing());
-    }
-
-    #[test]
-    fn a_file_that_was_cut_off_is_still_to_do() {
-        let mut progress = uploading();
-        progress.set_paused(true);
-        progress.apply_sync(SyncEvent::Interrupted { path: path() });
-        assert_eq!(progress.status, "Paused");
-        assert_eq!(progress.done_of_total(), "0 of 2");
-        assert_fraction(&progress, 0.0);
     }
 
     #[test]

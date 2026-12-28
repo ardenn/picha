@@ -96,8 +96,8 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 ));
                 output.progress("Retrying");
             }
-            // Only happen on request.
-            SyncEvent::Interrupted { .. } | SyncEvent::Requeued { .. } => {}
+            // Only happens on request.
+            SyncEvent::Requeued { .. } => {}
             SyncEvent::Uploaded { path } => {
                 output.detail(format_args!("Uploaded {}", path.display()));
                 output.file_finished();

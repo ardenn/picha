@@ -79,7 +79,6 @@ impl Transfer {
                     self.finish(path);
                 }
             }
-            SyncEvent::Interrupted { path } => self.active.retain(|upload| upload.path != *path),
             // It was part of `finished`.
             SyncEvent::Requeued { size, .. } => {
                 self.finished = self.finished.saturating_sub(*size);
@@ -285,11 +284,11 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_was_cut_off_is_not_done() {
+    fn tells_how_long_the_files_in_progress_will_take() {
         let start = Instant::now();
         let later = start + Duration::from_secs(4);
         let mut transfer = Transfer::default();
-        for event in [checked(1000), uploading("a", 600), uploading("b", 400)] {
+        for event in [checked(5000), uploading("a", 600), uploading("b", 400)] {
             transfer.apply(&event, start);
         }
         transfer.apply(&sending("a", 400), later);
@@ -298,9 +297,6 @@ mod tests {
             transfer.active_time_left(later),
             Some(Duration::from_secs(6))
         );
-        let path = "a".into();
-        transfer.apply(&SyncEvent::Interrupted { path }, later);
-        assert_eq!((transfer.done(), transfer.active().len()), (0, 1));
     }
 
     #[test]
