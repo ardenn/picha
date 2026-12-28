@@ -92,7 +92,7 @@ fn about() -> adw::AboutDialog {
     } else {
         version.to_owned()
     };
-    adw::AboutDialog::builder()
+    let dialog = adw::AboutDialog::builder()
         .application_name("Picha")
         // The same for debug builds, which don't have an icon of their own.
         .application_icon("dev.makalila.Picha")
@@ -104,5 +104,15 @@ fn about() -> adw::AboutDialog {
         .license_type(gtk::License::Gpl30)
         .website(WEBSITE)
         .issue_url(format!("{WEBSITE}/issues"))
-        .build()
+        .build();
+    dialog.add_legal_section(
+        "Maps and Time Zones",
+        Some("© OpenStreetMap contributors"),
+        gtk::License::Custom,
+        Some(
+            "The data is available under the \
+             <a href=\"https://www.openstreetmap.org/copyright\">Open Database License</a>.",
+        ),
+    );
+    dialog
 }
