@@ -11,6 +11,7 @@ pub mod immich;
 pub mod import;
 pub mod keyring;
 pub mod library;
+pub mod local_time;
 pub mod location;
 pub mod media;
 pub mod metadata;

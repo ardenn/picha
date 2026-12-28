@@ -6,8 +6,10 @@ use std::{
 };
 
 use adw::{gdk, gio, glib, prelude::*};
+use jiff::tz::TimeZone;
 use picha_core::{
     exiftool::Exiftool,
+    local_time::{self, Clock, LocalTime},
     media::MediaKind,
     metadata::{self, Metadata, Position},
     scan::MediaFile,
@@ -37,13 +39,21 @@ pub struct Details {
     locked: Locked,
     preview: Option<gdk::Texture>,
     /// `None` until the file has been read.
-    metadata: Option<Result<Metadata, Unreadable>>,
+    contents: Option<Result<Contents, Unreadable>>,
     /// The rows about what is special about a video.
     specials: gtk::ListBox,
     /// Reads the file that is selected.
     reading: Option<glib::JoinHandle<()>>,
     /// Waits for its thumbnail.
     waiting: Option<glib::JoinHandle<()>>,
+}
+
+/// What was read from a file.
+#[derive(Debug)]
+pub struct Contents {
+    metadata: Metadata,
+    /// When it was taken, if it says so.
+    taken: Option<LocalTime>,
 }
 
 /// The file has no metadata that can be read. The log says why.
@@ -88,7 +98,7 @@ pub enum Input {
     Locked(Locked),
     /// Whether the file is done may have changed.
     Refresh,
-    Metadata(PathBuf, Result<Metadata, Unreadable>),
+    Contents(PathBuf, Result<Contents, Unreadable>),
     Preview(PathBuf, gdk::Texture),
     Thumbnail(PathBuf, gdk::Texture),
     ShowAllTags,
@@ -233,12 +243,8 @@ impl Component for Details {
                         add_css_class: "property",
                         #[watch]
                         set_subtitle: &model.taken(),
-                    },
-                    adw::ActionRow {
-                        set_title: "Time Zone",
-                        add_css_class: "property",
                         #[watch]
-                        set_subtitle: &model.time_zone(),
+                        set_tooltip_text: model.camera_time().as_deref(),
                     },
                     adw::ActionRow {
                         set_title: "Location",
@@ -323,7 +329,7 @@ impl Component for Details {
             several: None,
             locked: Locked::default(),
             preview: None,
-            metadata: None,
+            contents: None,
             specials: gtk::ListBox::new(),
             reading: None,
             waiting: None,
@@ -366,8 +372,8 @@ impl Component for Details {
             }
             Input::Locked(locked) => self.locked = locked,
             // Another file can have been selected while these were on their way.
-            Input::Metadata(path, metadata) if self.shows(&path) => {
-                self.metadata = Some(metadata);
+            Input::Contents(path, contents) if self.shows(&path) => {
+                self.contents = Some(contents);
                 self.list_specials(&sender);
             }
             Input::Preview(path, preview) if self.shows(&path) => self.preview = Some(preview),
@@ -375,7 +381,7 @@ impl Component for Details {
                 // The preview is sharper, and can be the first to arrive if the thumbnail has yet to be made.
                 self.preview.get_or_insert(thumbnail);
             }
-            Input::Refresh | Input::Metadata(..) | Input::Preview(..) | Input::Thumbnail(..) => {}
+            Input::Refresh | Input::Contents(..) | Input::Preview(..) | Input::Thumbnail(..) => {}
         }
     }
 }
@@ -388,11 +394,21 @@ async fn read(exiftool: Exiftool, path: PathBuf, sender: ComponentSender<Details
         let path = path.clone();
         move || load_preview(&path, PREVIEW_SIDE)
     });
-    let metadata = metadata::read(&exiftool, &path).await.map_err(|error| {
-        warn!("no metadata: {:#}", anyhow::Error::from(error));
-        Unreadable
-    });
-    sender.input(Input::Metadata(path.clone(), metadata));
+    let contents = match metadata::read(&exiftool, &path).await {
+        Ok(metadata) => {
+            // Finding the time zone of a place can take a moment.
+            let contents = gio::spawn_blocking(move || Contents {
+                taken: local_time::local_time(&metadata, &TimeZone::system()),
+                metadata,
+            });
+            contents.await.map_err(|_| Unreadable)
+        }
+        Err(error) => {
+            warn!("no metadata: {:#}", anyhow::Error::from(error));
+            Err(Unreadable)
+        }
+    };
+    sender.input(Input::Contents(path.clone(), contents));
     // The outer result is an error if the thread panicked.
     if let Ok(Some(preview)) = preview.await {
         sender.input(Input::Preview(path, preview));
@@ -426,7 +442,7 @@ impl Details {
             task.abort();
         }
         self.preview = None;
-        self.metadata = None;
+        self.contents = None;
         self.several = None;
         self.specials.remove_all();
     }
@@ -494,20 +510,21 @@ impl Details {
     }
 
     fn metadata(&self) -> Option<&Metadata> {
-        self.metadata.as_ref()?.as_ref().ok()
+        let contents = self.contents.as_ref()?.as_ref().ok()?;
+        Some(&contents.metadata)
     }
 
-    /// Writes a value from the metadata, or says why there is none.
+    /// Writes a value from the file, or says why there is none.
     fn value<T>(
         &self,
-        get: impl Fn(&Metadata) -> Option<T>,
+        get: impl Fn(&Contents) -> Option<T>,
         write: impl Fn(T) -> String,
         missing: &str,
     ) -> String {
-        match &self.metadata {
+        match &self.contents {
             None => "…".to_owned(),
             Some(Err(Unreadable)) => "Could not be read".to_owned(),
-            Some(Ok(metadata)) => get(metadata).map_or_else(|| missing.to_owned(), write),
+            Some(Ok(contents)) => get(contents).map_or_else(|| missing.to_owned(), write),
         }
     }
 
@@ -578,22 +595,35 @@ impl Details {
 
     fn taken(&self) -> String {
         self.value(
-            |metadata| metadata.taken,
-            |taken| taken.strftime("%-d %b %Y, %H:%M:%S").to_string(),
+            |contents| contents.taken.clone(),
+            |taken| {
+                format!(
+                    "{}\n{}",
+                    taken.time.strftime("%-d %b %Y, %H:%M"),
+                    clock(&taken)
+                )
+            },
             "Not recorded",
         )
     }
 
-    fn time_zone(&self) -> String {
-        self.value(
-            |metadata| metadata.offset,
+    /// What the camera recorded, to the second.
+    fn camera_time(&self) -> Option<String> {
+        let metadata = self.metadata()?;
+        let time = metadata.taken?.strftime("%-d %b %Y, %H:%M:%S");
+        let zone = metadata.offset.map_or_else(
+            || "no time zone".to_owned(),
             |offset| utc_offset(offset.seconds()),
-            "Not recorded",
-        )
+        );
+        Some(format!("Camera’s clock: {time}, {zone}"))
     }
 
     fn location(&self) -> String {
-        self.value(|metadata| metadata.position, coordinates, "Missing")
+        self.value(
+            |contents| contents.metadata.position,
+            coordinates,
+            "Missing",
+        )
     }
 
     fn status(&self) -> &'static str {
@@ -665,6 +695,20 @@ pub fn items(count: usize) -> String {
     }
 }
 
+/// Says which clock a time is by, as in "Barbados time".
+fn clock(taken: &LocalTime) -> String {
+    match &taken.clock {
+        Clock::Camera => "Camera’s time, zone not recorded".to_owned(),
+        Clock::There(zone) | Clock::Here(zone) => match local_time::place(zone) {
+            Some(place) => format!("{place} time"),
+            None => zone
+                .to_timestamp(taken.time)
+                .map(|moment| utc_offset(zone.to_offset(moment).seconds()))
+                .unwrap_or_default(),
+        },
+    }
+}
+
 pub fn utc_offset(seconds: i32) -> String {
     let sign = if seconds < 0 { '-' } else { '+' };
     let minutes = seconds.abs() / 60;
@@ -704,6 +748,21 @@ mod tests {
         metadata.iso = None;
         assert_eq!(exposure(&metadata), "2.5 s · f/2.8");
         assert_eq!(exposure(&Metadata::default()), "");
+    }
+
+    #[test]
+    fn says_which_clock_a_time_is_by() {
+        let by = |clock| {
+            super::clock(&LocalTime {
+                time: jiff::civil::date(2026, 11, 15).at(15, 35, 50, 0),
+                clock,
+            })
+        };
+        let zone = |name| TimeZone::get(name).unwrap();
+        assert_eq!(by(Clock::There(zone("America/Barbados"))), "Barbados time");
+        assert_eq!(by(Clock::Here(zone("Europe/London"))), "London time");
+        assert_eq!(by(Clock::There(zone("Etc/GMT+3"))), "UTC-03:00");
+        assert_eq!(by(Clock::Camera), "Camera’s time, zone not recorded");
     }
 
     #[test]
