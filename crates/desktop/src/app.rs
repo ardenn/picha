@@ -1458,7 +1458,7 @@ impl App {
             job_row::Output::Steer(command) => {
                 match command {
                     // It may stay paused for days.
-                    sync::Command::Pause => self.stay_awake(false),
+                    sync::Command::Pause | sync::Command::PauseNow => self.stay_awake(false),
                     sync::Command::Resume => self.stay_awake(self.keep_awake),
                     sync::Command::Retry(_) => {}
                 }

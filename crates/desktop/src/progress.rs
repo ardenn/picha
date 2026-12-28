@@ -164,7 +164,7 @@ impl Progress {
                 self.is_total_known = true;
             }
             // Counted by `transfer`.
-            SyncEvent::Sending { .. } => {}
+            SyncEvent::Sending { .. } | SyncEvent::Interrupted { .. } => {}
             SyncEvent::Uploading { path, .. } => {
                 self.file = name(&path);
             }
@@ -216,9 +216,10 @@ impl Progress {
             return;
         };
         let active = transfer.active().len();
-        let is_sending = active > self.waiting.len();
-        self.status = match (self.is_paused, is_sending) {
-            (true, true) => "Pausing…".to_owned(),
+        let sending = active.saturating_sub(self.waiting.len());
+        self.status = match (self.is_paused, sending > 0) {
+            (true, true) if sending == 1 => "Pausing after 1 file".to_owned(),
+            (true, true) => format!("Pausing after {sending} files"),
             (true, false) => "Paused".to_owned(),
             (false, false) if active > 0 => "Lost contact, trying again…".to_owned(),
             (false, true) => format!("Uploading {} of {}", self.processed + 1, self.files),
@@ -232,9 +233,15 @@ impl Progress {
         self.is_paused
     }
 
+    /// Whether it is paused, other than for files that are still being sent.
+    pub fn is_pausing(&self) -> bool {
+        self.is_paused && self.sending().next().is_some()
+    }
+
     pub fn set_paused(&mut self, is_paused: bool) {
         self.is_paused = is_paused;
-        if let Some(transfer) = &mut self.transfer {
+        // The speed is still needed while the last files are being sent.
+        if !is_paused && let Some(transfer) = &mut self.transfer {
             transfer.restart_clock(Instant::now());
         }
         self.update_sync_status();
@@ -416,6 +423,7 @@ fn attempted(event: &SyncEvent) -> Option<&Path> {
     match event {
         SyncEvent::Uploading { path, .. }
         | SyncEvent::Uploaded { path }
+        | SyncEvent::Interrupted { path }
         | SyncEvent::Skipped { path, .. } => Some(path),
         SyncEvent::Failed { error } => error.path(),
         _ => None,
@@ -586,9 +594,21 @@ mod tests {
     fn pausing_waits_for_what_is_being_sent() {
         let mut progress = uploading();
         progress.set_paused(true);
-        assert_eq!(progress.status, "Pausing…");
+        assert_eq!(progress.status, "Pausing after 1 file");
+        assert!(progress.is_pausing());
         progress.apply_sync(SyncEvent::Uploaded { path: path() });
         assert_eq!(progress.status, "Paused");
+        assert!(!progress.is_pausing());
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_is_still_to_do() {
+        let mut progress = uploading();
+        progress.set_paused(true);
+        progress.apply_sync(SyncEvent::Interrupted { path: path() });
+        assert_eq!(progress.status, "Paused");
+        assert_eq!(progress.done_of_total(), "0 of 2");
+        assert_fraction(&progress, 0.0);
     }
 
     #[test]

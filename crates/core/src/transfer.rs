@@ -79,6 +79,7 @@ impl Transfer {
                     self.finish(path);
                 }
             }
+            SyncEvent::Interrupted { path } => self.active.retain(|upload| upload.path != *path),
             // It was part of `finished`.
             SyncEvent::Requeued { size, .. } => {
                 self.finished = self.finished.saturating_sub(*size);
@@ -87,7 +88,7 @@ impl Transfer {
         }
     }
 
-    /// Forgets the speed. To be called when a pause starts or ends, as the pause would count as slow.
+    /// Forgets the speed. To be called when a pause ends, as the pause would count as slow.
     pub fn restart_clock(&mut self, now: Instant) {
         self.samples.clear();
         self.samples.push_back((now, self.sent));
@@ -165,6 +166,18 @@ impl Transfer {
         Some(Duration::from_secs(
             (self.total - self.done()).div_ceil(speed),
         ))
+    }
+
+    /// How long the files in progress will take at the current speed, if that is known.
+    #[must_use]
+    pub fn active_time_left(&self, now: Instant) -> Option<Duration> {
+        let speed = self.speed(now)?;
+        let left: u64 = self
+            .active
+            .iter()
+            .map(|upload| upload.size.saturating_sub(upload.sent))
+            .sum();
+        Some(Duration::from_secs(left.div_ceil(speed)))
     }
 }
 
@@ -269,6 +282,25 @@ mod tests {
         let path = "a".into();
         transfer.apply(&SyncEvent::Requeued { path, size: 60 }, now);
         assert_eq!(transfer.done(), 0);
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_is_not_done() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(4);
+        let mut transfer = Transfer::default();
+        for event in [checked(1000), uploading("a", 600), uploading("b", 400)] {
+            transfer.apply(&event, start);
+        }
+        transfer.apply(&sending("a", 400), later);
+        // At 100 bytes a second.
+        assert_eq!(
+            transfer.active_time_left(later),
+            Some(Duration::from_secs(6))
+        );
+        let path = "a".into();
+        transfer.apply(&SyncEvent::Interrupted { path }, later);
+        assert_eq!((transfer.done(), transfer.active().len()), (0, 1));
     }
 
     #[test]
