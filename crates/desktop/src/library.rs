@@ -238,6 +238,7 @@ impl Component for Library {
                 },
 
                 // A row of buttons of which one is always chosen.
+                #[name = "filters"]
                 pack_start = &adw::ToggleGroup {
                     add_css_class: "filters",
                     #[watch]
@@ -443,6 +444,25 @@ impl Component for Library {
                     },
                 },
             },
+        }
+    }
+
+    /// Runs at the end of each update of the widgets. The last filter is only there while it is of use, as there is little
+    /// room beside the title.
+    fn post_view() {
+        let name = Filter::LeftOut.name();
+        let is_needed = model.files.withheld_files() > 0 || model.files.filter() == Filter::LeftOut;
+        match widgets.filters.toggle_by_name(name) {
+            Some(toggle) if !is_needed => widgets.filters.remove(&toggle),
+            None if is_needed => {
+                let toggle = adw::Toggle::builder()
+                    .name(name)
+                    .label("Left Out")
+                    .tooltip("Files that aren’t uploaded unless you select them")
+                    .build();
+                widgets.filters.add(toggle);
+            }
+            _ => {}
         }
     }
 
@@ -1045,7 +1065,12 @@ impl Library {
             Filter::New | Filter::All if self.files.withheld_files() > 0 => Message {
                 icon: "object-select-symbolic",
                 title: "Nothing New to Upload",
-                text: "Some files were deleted from Immich or changed after their upload. They are under All.",
+                text: "Some files are left out of uploads. They are under Left Out.",
+            },
+            Filter::LeftOut => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing Left Out",
+                text: "Every file here is uploaded with the rest.",
             },
             Filter::New | Filter::All => Message {
                 icon: "object-select-symbolic",

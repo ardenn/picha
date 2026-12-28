@@ -3,6 +3,7 @@
 mod add_source;
 mod all_tags;
 mod app;
+mod compare;
 mod details;
 mod file_set;
 mod folder_chooser;

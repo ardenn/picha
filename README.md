@@ -38,6 +38,7 @@ and sources.
    |---|---|
    | `user.read` | Checking the key, and showing whose it is |
    | `asset.upload` | Asking which files Immich has, and uploading |
+   | `asset.read` | Finding photos that were uploaded before you used Picha, before an import |
 
 2. Open Picha, and enter the address of the server and the key. The key is kept in your keyring, not in a file.
 

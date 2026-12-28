@@ -31,6 +31,8 @@ pub struct SourcePage {
     import_folder: Option<PathBuf>,
     /// Offers to upload after the import. Only enabled while a sync could be started.
     import_and_upload: gio::SimpleAction,
+    /// Looks for files that are in Immich already.
+    compare: gio::SimpleAction,
     activity: Activity,
     files: SourceFiles,
     /// The panel about the selected file.
@@ -76,6 +78,8 @@ pub enum Input {
     Filter(Filter),
     /// The button was clicked, or the item in its menu.
     Import(After),
+    /// Look for files that are in Immich already.
+    Compare,
 }
 
 /// What to do once an import has ended.
@@ -90,6 +94,8 @@ pub enum After {
 pub enum Output {
     /// Import from this source.
     Import(Source, After),
+    /// Show which of the new files in this source are in Immich already.
+    Compare(Source),
     /// Stop the import that is running.
     Cancel,
     /// Show the new files in the library.
@@ -290,6 +296,11 @@ impl Component for SourcePage {
         }
     }
 
+    /// Runs at the end of each update of the widgets.
+    fn post_view() {
+        model.compare.set_enabled(model.can_import());
+    }
+
     fn init(
         exiftool: Self::Init,
         root: Self::Root,
@@ -329,14 +340,22 @@ impl Component for SourcePage {
             let sender = sender.clone();
             move |_, _| sender.input(Input::Import(After::Upload))
         });
+        let compare = gio::SimpleAction::new("compare", None);
+        compare.connect_activate({
+            let sender = sender.clone();
+            move |_, _| sender.input(Input::Compare)
+        });
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&import_and_upload);
+        actions.add_action(&compare);
         root.insert_action_group("source", Some(&actions));
         let import_menu = gio::Menu::new();
         import_menu.append(Some("Import and Upload"), Some("source.import-and-upload"));
+        import_menu.append(Some("Compare with Immich…"), Some("source.compare"));
 
         let model = SourcePage {
             import_and_upload,
+            compare,
             row: None,
             import_folder: None,
             activity: Activity::Idle,
@@ -401,6 +420,12 @@ impl Component for SourcePage {
                 if let Some(row) = &self.row {
                     // Only fails if the window has been closed.
                     let _ = sender.output(Output::Import(row.source.clone(), after));
+                }
+            }
+            Input::Compare => {
+                if let Some(row) = &self.row {
+                    // Only fails if the window has been closed.
+                    let _ = sender.output(Output::Compare(row.source.clone()));
                 }
             }
         }
@@ -549,7 +574,7 @@ impl SourcePage {
                 title: "Nothing Imported Yet",
                 text: "Files get here once you import them.",
             },
-            Filter::New | Filter::NoLocation | Filter::All => Message {
+            Filter::New | Filter::NoLocation | Filter::LeftOut | Filter::All => Message {
                 icon: "object-select-symbolic",
                 title: "Nothing New to Import",
                 text: "Everything here has been imported.",

@@ -17,7 +17,7 @@ use picha_core::{
     exiftool::Exiftool,
     folders,
     immich::{Client, ImmichError},
-    import::{self, ImportError, ImportEvent, import},
+    import::{self, Compared, ImportError, ImportEvent, import_compared},
     overlay::{self, Overlay, OverlayError},
     still::{self, Still, StillError},
     sync::{self, Controls, Records, SyncError, SyncEvent, Unlocated, sync},
@@ -31,6 +31,7 @@ use tracing::{debug, warn};
 
 use crate::{
     add_source::{self, AddSource},
+    compare::{self, Compare},
     details::items,
     folder_chooser::choose_folder,
     geotag::{self, Geotag},
@@ -93,6 +94,8 @@ pub struct App {
     after_import: After,
     /// The dialog that was opened last. It stops working if this is dropped.
     add_source: Option<Controller<AddSource>>,
+    /// Looks through a source before an import from it, and becomes a dialog if there is something to ask.
+    compare: Option<Controller<Compare>>,
     /// As with `add_source`.
     preferences: Option<Controller<Preferences>>,
     /// The menu item that opens the preferences.
@@ -327,6 +330,10 @@ pub enum Input {
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source, After),
+    /// Show which of the new files in this source are in Immich already.
+    Compare(Source),
+    /// The comparison is over, and an import may follow.
+    Compared(compare::Output),
     /// Sent by the row of the job with this ID.
     JobRow(usize, job_row::Output),
     /// Show a message. Sent by `toast::show` and `toast::show_error`.
@@ -719,13 +726,7 @@ impl Component for App {
             sender.input_sender(),
             |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
         );
-        let import_folder = match import_folder() {
-            Ok(folder) => Some(folder),
-            Err(error) => {
-                toast::show_error(error);
-                None
-            }
-        };
+        let import_folder = import_folder().map_err(toast::show_error).ok();
         let (exiftool, serve_exiftool) = Exiftool::new();
         relm4::spawn(serve_exiftool);
         let mut model = App {
@@ -758,6 +759,7 @@ impl Component for App {
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source, after) => Input::Import(source, after),
+                    source_page::Output::Compare(source) => Input::Compare(source),
                     source_page::Output::Cancel => Input::Cancel,
                     source_page::Output::Review => Input::Review,
                     source_page::Output::View(files) => Input::View(files),
@@ -777,6 +779,7 @@ impl Component for App {
             not_uploaded: 0,
             after_import: After::Nothing,
             add_source: None,
+            compare: None,
             preferences: None,
             preferences_action: add_preferences_action(&root, &sender),
             import_folder,
@@ -862,13 +865,9 @@ impl Component for App {
                 }
             }
             Input::ChooseSource => {
-                choose_folder(
-                    "Choose a Folder to Import From",
-                    Some(root.upcast_ref()),
-                    move |folder| {
-                        sender.input(Input::SourceChosen(folder));
-                    },
-                );
+                let on_chosen = move |folder| sender.input(Input::SourceChosen(folder));
+                let title = "Choose a Folder to Import From";
+                choose_folder(title, Some(root.upcast_ref()), on_chosen);
             }
             Input::SourceChosen(folder) => self.name_source(folder, &sender, root),
             Input::SourceNamed(source) => {
@@ -890,7 +889,9 @@ impl Component for App {
                 }
                 self.update_server_menu();
             }
-            Input::Import(source, after) => self.start_import(source, after, &sender),
+            Input::Import(source, after) => self.compare(source, after, false, &sender, root),
+            Input::Compare(source) => self.compare(source, After::Nothing, true, &sender, root),
+            Input::Compared(output) => self.compared(output, &sender),
             Input::Sync { unlocated, only } => self.start_sync(unlocated, only, &sender),
             Input::Edit { description, edits } => {
                 // Otherwise it isn't started, and can be tried again from there.
@@ -959,18 +960,7 @@ impl Component for App {
                 self.end_job(Outcome::Completed, false);
                 toast::show("Nothing has been imported yet");
             }
-            CommandOutput::ImportEvent(event) => {
-                if let ImportEvent::Imported { from: path, .. }
-                | ImportEvent::Skipped {
-                    path,
-                    reason: import::SkipReason::AlreadyImported | import::SkipReason::Duplicate,
-                } = &event
-                {
-                    self.source_page
-                        .emit(source_page::Input::Imported(path.clone()));
-                }
-                self.tell_running_job(job_row::Input::Import(event));
-            }
+            CommandOutput::ImportEvent(event) => self.follow_import(event),
             CommandOutput::ImportEnded(result) => {
                 self.import_ended(result, &sender);
             }
@@ -1537,6 +1527,22 @@ impl App {
         }
     }
 
+    fn follow_import(&self, event: ImportEvent) {
+        if let ImportEvent::Imported { from: path, .. }
+        | ImportEvent::Skipped {
+            path,
+            reason:
+                import::SkipReason::AlreadyImported
+                | import::SkipReason::Duplicate
+                | import::SkipReason::InImmich,
+        } = &event
+        {
+            self.source_page
+                .emit(source_page::Input::Imported(path.clone()));
+        }
+        self.tell_running_job(job_row::Input::Import(event));
+    }
+
     fn import_ended(
         &mut self,
         result: Result<import::Summary, ImportError>,
@@ -1690,7 +1696,7 @@ impl App {
             Job::Import(folder) => {
                 let row = self.sources.iter().find(|row| row.source.folder == folder);
                 if let Some(source) = row.map(|row| row.source.clone()) {
-                    self.start_import(source, After::Nothing, sender);
+                    sender.input(Input::Import(source, After::Nothing));
                 }
             }
             Job::Sync {
@@ -1712,8 +1718,50 @@ impl App {
         }
     }
 
+    /// Finds out which files of a source are in Immich already. Unless there is something to ask, an import follows.
+    fn compare(
+        &mut self,
+        source: Source,
+        after: After,
+        is_asked_for: bool,
+        sender: &ComponentSender<Self>,
+        window: &adw::ApplicationWindow,
+    ) {
+        // A second click can arrive while it is still looking.
+        if self.job.is_some() || self.compare.is_some() {
+            return;
+        }
+        let client = match &self.server {
+            ServerState::Ready(server) => Some(server.client.clone()),
+            _ => None,
+        };
+        let dialog = Compare::builder()
+            .launch(compare::Init {
+                source,
+                after,
+                is_asked_for,
+                client,
+                window: window.clone(),
+            })
+            .forward(sender.input_sender(), Input::Compared);
+        self.compare = Some(dialog);
+    }
+
+    fn compared(&mut self, output: compare::Output, sender: &ComponentSender<Self>) {
+        self.compare = None;
+        if let compare::Output::Import(source, after, compared) = output {
+            self.start_import(source, after, compared, sender);
+        }
+    }
+
     /// Runs an import in the background, which reports back through `update_cmd`.
-    fn start_import(&mut self, source: Source, after: After, sender: &ComponentSender<Self>) {
+    fn start_import(
+        &mut self,
+        source: Source,
+        after: After,
+        compared: Compared,
+        sender: &ComponentSender<Self>,
+    ) {
         // A second click can arrive before the buttons are disabled.
         if self.job.is_some() {
             return;
@@ -1730,7 +1778,7 @@ impl App {
 
         let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
-            let result = run_import(&source.folder, &import_folder, &cancel, &output);
+            let result = run_import(&compared, &source.folder, &import_folder, &cancel, &output);
             output.emit(CommandOutput::ImportEnded(result));
         });
     }
@@ -1830,6 +1878,7 @@ impl App {
 }
 
 fn run_import(
+    compared: &Compared,
     source: &Path,
     import_folder: &Path,
     cancel: &CancellationToken,
@@ -1837,9 +1886,16 @@ fn run_import(
 ) -> Result<import::Summary, ImportError> {
     let database = Database::open_default()?;
     let now = ZonedDateTime::now();
-    import(&database, source, import_folder, &now, cancel, |event| {
-        output.emit(CommandOutput::ImportEvent(event));
-    })
+    let on_event = |event| output.emit(CommandOutput::ImportEvent(event));
+    import_compared(
+        compared,
+        &database,
+        source,
+        import_folder,
+        &now,
+        cancel,
+        on_event,
+    )
 }
 
 async fn run_sync(
