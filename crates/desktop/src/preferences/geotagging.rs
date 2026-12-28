@@ -244,18 +244,18 @@ fn camera_row(camera: &CameraConfig, sender: &ComponentSender<Geotagging>) -> ad
     row
 }
 
-/// The value of a spin row, which only has whole numbers of 0 or more here.
+/// The value of a spin row, which only has whole numbers of 0 or more in this dialog.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the rows have limits"
 )]
-fn whole(value: f64) -> u32 {
+pub(super) fn whole(value: f64) -> u32 {
     value.round() as u32
 }
 
 /// Reads the settings again first, so that nothing changed since is lost. Returns them with the change.
-fn save(path: &Path, change: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
+pub(super) fn save(path: &Path, change: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
     let mut config = Config::load(path)?;
     change(&mut config);
     config.save(path)?;

@@ -8,7 +8,7 @@ use picha_core::{
     connection::find_connection,
     database::Database,
     immich::Client,
-    sync::{Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
+    sync::{Options, Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
     transfer::Transfer,
 };
 use tokio::sync::mpsc::{self, Receiver};
@@ -22,10 +22,11 @@ pub async fn run(
     is_verbose: bool,
 ) -> anyhow::Result<Summary> {
     let mut output = Output::new(is_verbose);
+    let config = Config::load(&config::default_path()?)?;
     let folder = if let Some(folder) = folder {
         folder
     } else {
-        let folder = Config::load(&config::default_path()?)?.import_folder()?;
+        let folder = config.import_folder()?;
         // Any other problem with the folder is reported by the sync.
         if matches!(folder.try_exists(), Ok(false)) {
             output.line(format_args!("Nothing has been imported yet"));
@@ -42,6 +43,10 @@ pub async fn run(
         server: connection.id,
     };
 
+    let options = Options {
+        unlocated: Unlocated::Upload,
+        concurrency: config.upload.concurrency(),
+    };
     // Ctrl+C stops the whole program instead.
     let never_cancelled = CancellationToken::new();
     let (sender, receiver) = mpsc::channel(100);
@@ -50,7 +55,7 @@ pub async fn run(
             &client,
             records,
             &folder,
-            Unlocated::Upload,
+            &options,
             &never_cancelled,
             sender
         ),

@@ -6,7 +6,7 @@ use adw::{gio, glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     CancellationToken, ServerId,
-    config::{self, Config, ConfigError},
+    config::{self, Config, ConfigError, UploadConfig},
     connection::{Connection, ConnectionError, find_connection},
     database::{Database, DatabaseError, Source},
     edit::{self, EditError, EditEvent, PlannedEdit},
@@ -1510,12 +1510,16 @@ impl App {
             server: id.clone(),
             unlocated,
         };
+        let options = sync::Options {
+            unlocated,
+            concurrency: upload_config().concurrency(),
+        };
         self.start_job(job, kind, sender);
 
         let cancel = self.cancel.clone();
         sender.command(move |output, shutdown| {
             shutdown
-                .register(run_sync(client, id, folder, unlocated, cancel, output))
+                .register(run_sync(client, id, folder, options, cancel, output))
                 .drop_on_shutdown()
         });
     }
@@ -1557,7 +1561,7 @@ async fn run_sync(
     client: Client,
     server: ServerId,
     folder: PathBuf,
-    unlocated: Unlocated,
+    options: sync::Options,
     cancel: CancellationToken,
     output: Sender<CommandOutput>,
 ) {
@@ -1580,7 +1584,7 @@ async fn run_sync(
         }
     };
     let (result, ()) = tokio::join!(
-        sync(&client, records, &folder, unlocated, &cancel, events),
+        sync(&client, records, &folder, &options, &cancel, events),
         forward
     );
     output.emit(CommandOutput::SyncEnded(result));
@@ -1684,6 +1688,14 @@ fn add_server_action(
 
 fn load_sources(sender: &ComponentSender<App>) {
     sender.spawn_oneshot_command(|| CommandOutput::Sources(sources::load()));
+}
+
+/// Reads how to upload files. If the settings can't be read, which is reported elsewhere, these are the defaults.
+fn upload_config() -> UploadConfig {
+    config::default_path()
+        .and_then(|path| Config::load(&path))
+        .map(|config| config.upload)
+        .unwrap_or_default()
 }
 
 /// Reads which folder files are imported into, which is the one to sync.

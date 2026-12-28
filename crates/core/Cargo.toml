@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 directories.workspace = true
+futures-util.workspace = true
 gst.workspace = true
 gst-app.workspace = true
 image.workspace = true

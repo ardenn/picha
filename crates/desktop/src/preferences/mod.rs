@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use adw::prelude::*;
 use picha_core::{
     ServerId,
-    config::{self, Config, ConfigError, ServerConfig},
+    config::{self, Config, ConfigError, ServerConfig, UploadConfig},
     connection::Connection,
     database::{Database, DatabaseError, Source},
     servers::{ServerError, remove_server, rename_server, set_default_server},
@@ -20,7 +20,7 @@ use relm4::{
 };
 
 use self::{
-    geotagging::Geotagging,
+    geotagging::{Geotagging, save, whole},
     server_entry::{Others, ServerEntry},
     source_entry::SourceEntry,
 };
@@ -32,6 +32,7 @@ use crate::{
 
 pub struct Preferences {
     import_folder: Option<PathBuf>,
+    upload: UploadConfig,
     sources: FactoryVecDeque<SourceEntry>,
     servers: FactoryVecDeque<ServerEntry>,
     default_server: Option<ServerId>,
@@ -59,6 +60,8 @@ pub enum Input {
     ServerAdded(Connection),
     Server(server_entry::Output),
     RemoveServer(ServerId),
+    /// How many files to upload at once.
+    Concurrency(u32),
     /// A change in one of the tabs with a component of their own couldn't be saved.
     NotSaved(ConfigError),
 }
@@ -127,6 +130,22 @@ impl Component for Preferences {
                 },
 
                 adw::PreferencesGroup {
+                    set_title: "Uploads",
+
+                    // A row with a number, and buttons to change it.
+                    adw::SpinRow::with_range(1.0, f64::from(config::MAX_CONCURRENCY), 1.0) {
+                        set_title: "Simultaneous Uploads",
+                        set_subtitle: "More can be quicker with many small photos",
+                        #[watch]
+                        #[block_signal(concurrency_changed)]
+                        set_value: f64::from(model.upload.concurrency),
+                        connect_value_notify[sender] => move |row| {
+                            sender.input(Input::Concurrency(whole(row.value())));
+                        } @concurrency_changed,
+                    },
+                },
+
+                adw::PreferencesGroup {
                     set_title: "Import Folder",
                     set_description: Some(
                         "Sync uploads everything in this folder. If you change it, files that are already imported \
@@ -179,6 +198,9 @@ impl Component for Preferences {
         let config = config::default_path().and_then(|path| Config::load(&path));
         let mut model = Preferences {
             import_folder: settings.import_folder,
+            upload: config
+                .as_ref()
+                .map_or_else(|_| UploadConfig::default(), |config| config.upload.clone()),
             sources,
             servers,
             default_server: None,
@@ -250,6 +272,10 @@ impl Component for Preferences {
                 let _ = sender.output(Output::Servers);
             }
             Input::Server(output) => self.change_server(output, &sender, root),
+            Input::Concurrency(concurrency) => {
+                let concurrency = u8::try_from(concurrency).unwrap_or(config::MAX_CONCURRENCY);
+                self.change_uploads(root, |upload| upload.concurrency = concurrency);
+            }
             Input::NotSaved(error) => show_error(root, error),
             Input::RemoveServer(id) => sender.oneshot_command(async move {
                 let result = remove_server(&id).await;
@@ -295,6 +321,20 @@ impl Preferences {
         match &self.import_folder {
             Some(folder) => folder.display().to_string(),
             None => "Not available".to_owned(),
+        }
+    }
+
+    /// Changes how files are uploaded, and saves that.
+    fn change_uploads(
+        &mut self,
+        root: &adw::PreferencesDialog,
+        change: impl FnOnce(&mut UploadConfig),
+    ) {
+        let saved = config::default_path()
+            .and_then(|path| save(&path, |config| change(&mut config.upload)));
+        match saved {
+            Ok(config) => self.upload = config.upload,
+            Err(error) => show_error(root, error),
         }
     }
 

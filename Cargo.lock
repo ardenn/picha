@@ -2156,6 +2156,7 @@ name = "picha-core"
 version = "0.0.1"
 dependencies = [
  "directories",
+ "futures-util",
  "gstreamer",
  "gstreamer-app",
  "image",

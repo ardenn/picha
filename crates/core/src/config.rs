@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, ErrorKind, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
@@ -22,6 +23,8 @@ pub struct Config {
     /// The server to use unless another is asked for. The first server added becomes the default.
     pub default: Option<ServerId>,
     pub servers: BTreeMap<ServerId, ServerConfig>,
+    #[serde(skip_serializing_if = "UploadConfig::is_default")]
+    pub upload: UploadConfig,
     #[serde(skip_serializing_if = "ImportConfig::is_default")]
     pub import: ImportConfig,
     #[serde(skip_serializing_if = "GeotagConfig::is_default")]
@@ -50,6 +53,35 @@ pub struct ImportConfig {
 impl ImportConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// The most files that can be uploaded at once.
+pub const MAX_CONCURRENCY: u8 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UploadConfig {
+    /// How many files to upload at once, as written in the file. [`Self::concurrency`] keeps it within limits.
+    pub concurrency: u8,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self { concurrency: 3 }
+    }
+}
+
+impl UploadConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// How many files to upload at once, from 1 to [`MAX_CONCURRENCY`].
+    #[must_use]
+    pub fn concurrency(&self) -> NonZeroUsize {
+        let concurrency = self.concurrency.min(MAX_CONCURRENCY);
+        NonZeroUsize::new(concurrency.into()).unwrap_or(NonZeroUsize::MIN)
     }
 }
 
@@ -305,6 +337,7 @@ mod tests {
         Config {
             default: Some(home.clone()),
             servers: BTreeMap::from([(home, server)]),
+            upload: UploadConfig::default(),
             import: ImportConfig::default(),
             geotag: GeotagConfig::default(),
             cameras: Vec::new(),
@@ -375,6 +408,16 @@ mod tests {
         let (_folder, path) = config_file("");
         Config::default().save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn keeps_the_number_of_uploads_within_limits() {
+        for (written, expected) in [(0, 1), (4, 4), (200, 10)] {
+            let (_folder, path) = config_file(&format!("[upload]\nconcurrency = {written}\n"));
+            let upload = Config::load(&path).unwrap().upload;
+            assert_eq!(upload.concurrency().get(), expected);
+        }
+        assert_eq!(UploadConfig::default().concurrency().get(), 3);
     }
 
     #[test]

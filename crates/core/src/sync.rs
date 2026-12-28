@@ -1,14 +1,17 @@
 //! Uploading everything new in a folder.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     convert::Infallible,
     future::pending,
-    io, panic,
+    io,
+    num::NonZeroUsize,
+    panic,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 use tokio::{
     fs,
@@ -101,6 +104,14 @@ pub enum Unlocated {
     Upload,
 }
 
+/// How to go about a sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub unlocated: Unlocated,
+    /// How many files to upload at once.
+    pub concurrency: NonZeroUsize,
+}
+
 /// Why one file could not be synced.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -171,15 +182,15 @@ pub struct Records {
     pub server: ServerId,
 }
 
-/// Uploads the files in `folder` that Immich doesn't have yet, one at a time.
+/// Uploads the files in `folder` that Immich doesn't have yet.
 ///
 /// What the server has is saved in `records`, along with the checksum of each file, so that a file that still looks the
 /// same isn't read again by the next sync.
 ///
-/// New photos without a location are skipped if `unlocated` says so.
+/// New photos without a location are skipped if `options` say so.
 ///
-/// Cancelling stops it straight away, even during an upload. That file is left for the next sync, which skips it if the
-/// server got all of it after all.
+/// Cancelling stops it straight away, even during uploads. Those files are left for the next sync, which skips any that
+/// the server got all of after all.
 ///
 /// An upload that fails because of the network or a busy server is tried again a few times. If the server then can't be
 /// reached at all, the whole sync stops.
@@ -195,7 +206,7 @@ pub async fn sync(
     client: &Client,
     records: Records,
     folder: &Path,
-    unlocated: Unlocated,
+    options: &Options,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
@@ -203,7 +214,7 @@ pub async fn sync(
         client,
         records,
         folder,
-        unlocated,
+        options,
         cancel,
         events,
         &RETRY_DELAYS,
@@ -215,7 +226,7 @@ async fn sync_with_retry_delays(
     client: &Client,
     records: Records,
     folder: &Path,
-    unlocated: Unlocated,
+    options: &Options,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
     retry_delays: &[Duration],
@@ -243,7 +254,7 @@ async fn sync_with_retry_delays(
     let Records { database, server } = &progress.records;
     database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
-    let held_back = match unlocated {
+    let held_back = match options.unlocated {
         Unlocated::HoldBack => {
             let new = hashed
                 .iter()
@@ -275,24 +286,65 @@ async fn sync_with_retry_delays(
     };
     progress.report(event).await;
 
-    for (file, checksum) in to_upload {
-        if progress.should_stop() {
-            break;
+    upload_all(client, to_upload, options, retry_delays, &mut progress).await?;
+    Ok(progress.summary)
+}
+
+/// Uploads these files, a few at once.
+///
+/// The uploads only talk to the server. What comes of them is recorded and counted here, one after the other.
+async fn upload_all(
+    client: &Client,
+    files: Vec<(MediaFile, Checksum)>,
+    options: &Options,
+    retry_delays: &[Duration],
+    progress: &mut Progress<'_>,
+) -> Result<(), SyncError> {
+    let cancel = progress.cancel;
+    let events = progress.events.clone();
+    let mut waiting = VecDeque::from(files);
+    // Holds the uploads in progress, which only move on while this is awaited. Dropping it ends them.
+    let mut uploads = FuturesUnordered::new();
+    loop {
+        while uploads.len() < options.concurrency.get()
+            && !cancel.is_cancelled()
+            && let Some((file, checksum)) = waiting.pop_front()
+        {
+            uploads.push(sync_file(client, file, checksum, retry_delays, &events));
         }
-        let outcome = tokio::select! {
-            // Checked first, as an upload that has just finished should still be counted.
+        if uploads.is_empty() && waiting.is_empty() {
+            return Ok(());
+        }
+        let (checksum, outcome) = tokio::select! {
+            // Checked in this order, as an upload that has just finished should still be counted.
             biased;
-            outcome = sync_file(client, &file, checksum, retry_delays, &mut progress) => {
-                outcome?
-            }
+            Some(finished) = uploads.next() => finished,
             () = cancel.cancelled() => {
                 progress.summary.is_cancelled = true;
-                break;
+                return Ok(());
             }
         };
-        progress.report(outcome).await;
+        let event = match outcome {
+            Outcome::Done(path, upload) => {
+                let Records { database, server } = &progress.records;
+                database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
+                match upload.status {
+                    UploadStatus::Created => SyncEvent::Uploaded { path },
+                    // Happens when the folder holds two copies of the same new file.
+                    UploadStatus::Duplicate => SyncEvent::Skipped {
+                        path,
+                        reason: SkipReason::AlreadyInImmich,
+                    },
+                }
+            }
+            Outcome::Failed(error) => SyncEvent::Failed { error },
+            Outcome::Lost(source) => {
+                let uploaded = progress.summary.uploaded;
+                return Err(SyncError::Lost { uploaded, source });
+            }
+        };
+        progress.report(event).await;
     }
-    Ok(progress.summary)
 }
 
 /// Sends events and keeps count of the outcomes.
@@ -424,46 +476,34 @@ async fn find_unlocated(
     Ok(unlocated)
 }
 
-/// Uploads a file, and returns the event that says how it went.
-///
-/// # Errors
-///
-/// Returns an error only if there is no point in going on to the next file: if the server is lost, or the database fails.
+/// How the upload of one file ended.
+enum Outcome {
+    Done(PathBuf, Upload),
+    Failed(FileError),
+    /// The server can't be reached any more, so there is no point in going on to the next file.
+    Lost(ImmichError),
+}
+
+/// Uploads a file. Its checksum is returned as well, to tell which one this was.
 async fn sync_file(
     client: &Client,
-    file: &MediaFile,
+    file: MediaFile,
     checksum: Checksum,
     retry_delays: &[Duration],
-    progress: &mut Progress<'_>,
-) -> Result<SyncEvent, SyncError> {
-    let path = file.path.clone();
-    match upload_with_retries(client, file, checksum, retry_delays, progress).await {
-        Ok(upload) => {
-            let Records { database, server } = &progress.records;
-            database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
-            Ok(match upload.status {
-                UploadStatus::Created => SyncEvent::Uploaded { path },
-                // Happens when the folder holds two copies of the same new file.
-                UploadStatus::Duplicate => SyncEvent::Skipped {
-                    path,
-                    reason: SkipReason::AlreadyInImmich,
-                },
-            })
-        }
-        Err(error) => {
-            if error.is_temporary() {
-                // Any request will do, to tell a problem with this file from one that every other file would have too.
-                client
-                    .find_existing(&[checksum])
-                    .await
-                    .map_err(|source| SyncError::Lost {
-                        uploaded: progress.summary.uploaded,
-                        source,
-                    })?;
+    events: &Sender<SyncEvent>,
+) -> (Checksum, Outcome) {
+    let outcome = match upload_with_retries(client, &file, checksum, retry_delays, events).await {
+        Ok(upload) => Outcome::Done(file.path, upload),
+        Err(error) if error.is_temporary() => {
+            // Any request will do, to tell a problem with this file from one that every other file would have too.
+            match client.find_existing(&[checksum]).await {
+                Ok(_) => Outcome::Failed(error),
+                Err(source) => Outcome::Lost(source),
             }
-            Ok(SyncEvent::Failed { error })
         }
-    }
+        Err(error) => Outcome::Failed(error),
+    };
+    (checksum, outcome)
 }
 
 /// Uploads a file. If that fails for a reason that may pass, tries again after each of `retry_delays`.
@@ -472,14 +512,15 @@ async fn upload_with_retries(
     file: &MediaFile,
     checksum: Checksum,
     retry_delays: &[Duration],
-    progress: &mut Progress<'_>,
+    events: &Sender<SyncEvent>,
 ) -> Result<Upload, FileError> {
+    // Fails only if nobody is listening any more, which is no reason to stop uploading.
+    let report = async |event| _ = events.send(event).await;
     let mut retry_delays = retry_delays.iter();
     loop {
-        let path = file.path.clone();
-        let size = file.size;
-        progress.report(SyncEvent::Uploading { path, size }).await;
-        let result = upload(client, file, checksum, &progress.events).await;
+        let (path, size) = (file.path.clone(), file.size);
+        report(SyncEvent::Uploading { path, size }).await;
+        let result = upload(client, file, checksum, events).await;
 
         let Some(&wait) = retry_delays.next() else {
             return result;
@@ -487,9 +528,7 @@ async fn upload_with_retries(
         match result {
             Err(FileError::Upload { path, source }) if source.is_temporary() => {
                 let reason = source;
-                progress
-                    .report(SyncEvent::Retrying { path, wait, reason })
-                    .await;
+                report(SyncEvent::Retrying { path, wait, reason }).await;
                 sleep(wait).await;
             }
             result => return result,
@@ -586,6 +625,14 @@ mod tests {
         }
     }
 
+    /// Keeps the events in a fixed order.
+    fn one_at_a_time(unlocated: Unlocated) -> Options {
+        Options {
+            unlocated,
+            concurrency: NonZeroUsize::MIN,
+        }
+    }
+
     fn client(server: &str) -> Client {
         Client::new(&server.parse().unwrap(), "key").unwrap()
     }
@@ -633,7 +680,7 @@ mod tests {
             &client(&server.uri()),
             new_records(),
             folder.path(),
-            Unlocated::Upload,
+            &one_at_a_time(Unlocated::Upload),
             &CancellationToken::new(),
             sender,
             &[Duration::from_millis(1); 2],
@@ -739,7 +786,7 @@ mod tests {
             &client(&server.uri()),
             records_at(&state),
             folder.path(),
-            Unlocated::Upload,
+            &one_at_a_time(Unlocated::Upload),
             &CancellationToken::new(),
             sender,
         )
@@ -857,13 +904,14 @@ mod tests {
             }
         };
         let client = client(&server.uri());
+        let options = one_at_a_time(Unlocated::Upload);
         let delays = [Duration::from_hours(1)];
         let (result, ()) = tokio::join!(
             sync_with_retry_delays(
                 &client,
                 new_records(),
                 folder.path(),
-                Unlocated::Upload,
+                &options,
                 &cancel,
                 sender,
                 &delays
@@ -913,7 +961,7 @@ mod tests {
             &client(&server.uri()),
             new_records(),
             folder.path(),
-            Unlocated::HoldBack,
+            &one_at_a_time(Unlocated::HoldBack),
             &CancellationToken::new(),
             sender,
         )
@@ -937,7 +985,7 @@ mod tests {
             &client("http://127.0.0.1:1"),
             new_records(),
             folder.path(),
-            Unlocated::Upload,
+            &one_at_a_time(Unlocated::Upload),
             &CancellationToken::new(),
             sender,
         )
@@ -966,12 +1014,13 @@ mod tests {
             }
         };
         let client = client(&server.uri());
+        let options = one_at_a_time(Unlocated::Upload);
         let (result, ()) = tokio::join!(
             sync(
                 &client,
                 new_records(),
                 folder.path(),
-                Unlocated::Upload,
+                &options,
                 &cancel,
                 sender
             ),
@@ -995,11 +1044,47 @@ mod tests {
             &client("http://127.0.0.1:1"),
             new_records(),
             folder.path(),
-            Unlocated::Upload,
+            &one_at_a_time(Unlocated::Upload),
             &cancel,
             sender,
         )
         .await;
         assert!(result.unwrap().is_cancelled);
+    }
+
+    #[tokio::test]
+    async fn uploads_several_files_at_once() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b"), ("c.jpg", "c")]);
+        let server = server_with(&[]).await;
+        let slow = uploaded_as("created").set_delay(Duration::from_millis(100));
+        answer_upload(&server, ".jpg", slow).await;
+
+        let (sender, mut receiver) = mpsc::channel(100);
+        let options = Options {
+            concurrency: NonZeroUsize::new(2).unwrap(),
+            ..one_at_a_time(Unlocated::Upload)
+        };
+        let client = client(&server.uri());
+        let summary = sync(
+            &client,
+            new_records(),
+            folder.path(),
+            &options,
+            &CancellationToken::new(),
+            sender,
+        )
+        .await
+        .unwrap();
+
+        let (mut active, mut most) = (0_usize, 0);
+        while let Some(event) = receiver.recv().await {
+            match event {
+                SyncEvent::Uploading { .. } => active += 1,
+                SyncEvent::Uploaded { .. } => active -= 1,
+                _ => {}
+            }
+            most = most.max(active);
+        }
+        assert_eq!((summary.uploaded, most), (3, 2));
     }
 }
