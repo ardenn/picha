@@ -18,6 +18,8 @@ use relm4::{
 };
 use tracing::warn;
 
+use crate::all_tags;
+
 /// The longest side of the preview, in pixels. Fills the panel on a screen that doubles everything.
 const PREVIEW_SIDE: u32 = 800;
 /// How long a file has to stay selected before it is read, so that going through many with the arrow keys is quick.
@@ -62,6 +64,7 @@ pub enum Input {
     Refresh,
     Metadata(PathBuf, Result<Metadata, Unreadable>),
     Preview(PathBuf, gdk::Texture),
+    ShowAllTags,
 }
 
 #[derive(Debug)]
@@ -193,6 +196,15 @@ impl Component for Details {
                         set_subtitle: model.status(),
                     },
                 },
+
+                gtk::Box {
+                    set_spacing: 8,
+
+                    gtk::Button {
+                        set_label: "All Tags",
+                        connect_clicked => Input::ShowAllTags,
+                    },
+                },
             },
         }
     }
@@ -214,8 +226,13 @@ impl Component for Details {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
+            Input::ShowAllTags => {
+                if let Some(selected) = &self.selected {
+                    all_tags::show(root, self.exiftool.clone(), &selected.file.path);
+                }
+            }
             Input::Show(selected) => {
                 if let Some(reading) = self.reading.take() {
                     reading.abort();

@@ -1,6 +1,7 @@
 //! The Picha GUI.
 
 mod add_source;
+mod all_tags;
 mod app;
 mod details;
 mod file_set;

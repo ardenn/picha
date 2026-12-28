@@ -116,6 +116,42 @@ pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, Me
         .collect())
 }
 
+/// One thing a file says about itself, in words for people to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    /// The part of the file it is in, such as `ExifIFD`.
+    pub group: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// Reads everything a file says about itself, in the order of the file.
+///
+/// # Errors
+///
+/// Returns an error if `exiftool` isn't installed or can't read the file.
+pub async fn read_all(exiftool: &Exiftool, file: &Path) -> Result<Vec<Tag>, MetadataError> {
+    // On each line, the group, the name and the value, with tabs between them.
+    let answer = exiftool.run(&["-a", "-G1", "-t"], &[file]).await?;
+    if !answer.is_ok {
+        return Err(MetadataError::Read {
+            path: file.to_owned(),
+            message: answer.messages,
+        });
+    }
+    let output = String::from_utf8_lossy(&answer.output);
+    Ok(output.lines().filter_map(parse_tag).collect())
+}
+
+fn parse_tag(line: &str) -> Option<Tag> {
+    let mut parts = line.splitn(3, '\t').map(str::to_owned);
+    Some(Tag {
+        group: parts.next()?,
+        name: parts.next()?,
+        value: parts.next()?,
+    })
+}
+
 fn parse(json: &[u8]) -> Result<Metadata, MetadataError> {
     // A list with an object for each file.
     let files: Vec<Tags> = serde_json::from_slice(json)?;
@@ -284,6 +320,29 @@ mod tests {
     async fn a_missing_file_is_an_error() {
         let missing = Path::new("/nowhere/a.jpg");
         assert!(read(&exiftool(), missing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_every_tag_in_its_group() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.jpg");
+        RgbImage::new(6, 4).save(&file).unwrap();
+        let written = Command::new("exiftool")
+            .args(["-q", "-overwrite_original", "-Artist=A\tB & <C>"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(written.success());
+
+        let exiftool = exiftool();
+        let tags = read_all(&exiftool, &file).await.unwrap();
+        let artist = tags.iter().find(|tag| tag.name == "Artist").unwrap();
+        assert_eq!(artist.group, "IFD0");
+        assert!(artist.value.ends_with("B & <C>"), "{artist:?}");
+        assert!(tags.iter().any(|tag| tag.name == "Image Width"));
+        read_all(&exiftool, Path::new("/nowhere/a.jpg"))
+            .await
+            .unwrap_err();
     }
 
     #[test]
