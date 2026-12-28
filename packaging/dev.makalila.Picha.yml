@@ -1,0 +1,127 @@
+# Build and install it with `packaging/build-flatpak.sh --install`.
+id: dev.makalila.Picha
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: picha-desktop
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --socket=pulseaudio
+  # The Immich server, and maps.
+  - --share=network
+  # The import folder, and sources anywhere in the home folder or on cards and disks. Picha remembers their paths, so it
+  # needs the real ones, which the file chooser's portal doesn't give.
+  - --filesystem=home
+  - --filesystem=/run/media
+  - --filesystem=/media
+  - --filesystem=/mnt
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/gir-1.0
+  - /share/man
+  - /man
+  - '*.a'
+  - '*.la'
+
+modules:
+  # Runs exiftool, as the runtime has no Perl.
+  - name: perl
+    buildsystem: simple
+    build-commands:
+      - ./Configure -des -Dprefix=/app -Dman1dir=none -Dman3dir=none -Dinstallusrbinperl=n
+      - make -j$FLATPAK_BUILDER_N_JOBS
+      - make install.perl
+      - find /app/lib/perl5 -name '*.pod' -delete
+      # Tools for writing Perl.
+      - find /app/bin -type f ! -name perl -delete
+    post-install:
+      # Perl's own files are read-only, which would keep the builder from stripping them.
+      - chmod -R u+w /app/lib/perl5 /app/bin
+    sources:
+      - type: archive
+        url: https://www.cpan.org/src/5.0/perl-5.42.3.tar.xz
+        sha256: c9387e1473a1866935cb047ece7c2e0a80767a3acdecb79d4a375f8a95970ddc
+
+  - name: exiftool
+    buildsystem: simple
+    build-commands:
+      - perl Makefile.PL
+      - make install
+    sources:
+      - type: archive
+        url: https://github.com/exiftool/exiftool/archive/refs/tags/13.71.tar.gz
+        sha256: 271030b6882de268b7a6b45d62289b549b1560bb2803df135c421b78f62856c7
+
+  # For libshumate.
+  - name: protobuf-c
+    config-opts:
+      - --disable-protoc
+      - --disable-static
+    sources:
+      - type: archive
+        url: https://github.com/protobuf-c/protobuf-c/releases/download/v1.5.2/protobuf-c-1.5.2.tar.gz
+        sha256: e2c86271873a79c92b58fef7ebf8de1aa0df4738347a8bd5d4e65a80a16d0d24
+
+  - name: libshumate
+    buildsystem: meson
+    config-opts:
+      - -Dgir=false
+      - -Dvapi=false
+      - -Dgtk_doc=false
+      - -Dsysprof=disabled
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/libshumate/1.7/libshumate-1.7.1.tar.xz
+        sha256: 5316878f7d6a2124d8d53bdd3a34b3656f1c2337b2082aa59ed667969c0bd8f4
+
+  - name: clapper
+    buildsystem: meson
+    config-opts:
+      - -Dclapper-app=disabled
+      - -Dintrospection=disabled
+      - -Dvapi=disabled
+      - -Denhancers-loader=disabled
+      - -Dpipeline-preview=disabled
+      - -Ddiscoverer=disabled
+      - -Dmpris=disabled
+      - -Dserver=disabled
+    sources:
+      - type: archive
+        url: https://github.com/Rafostar/clapper/archive/refs/tags/0.10.0.tar.gz
+        sha256: 344c0f20e540a63c6fb44cdd5de88c168ed145bb66c1307e79b2b08124780118
+
+  - name: picha
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/picha/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      # It asks for tools to write code with, which the SDK doesn't have.
+      - rm rust-toolchain.toml
+      - cargo build --release --locked -p picha-cli -p picha-desktop
+      - install -Dm755 -t /app/bin target/release/picha target/release/picha-desktop
+      - install -Dm644 -t /app/share/applications packaging/dev.makalila.Picha.desktop
+      - install -Dm644 -t /app/share/metainfo packaging/dev.makalila.Picha.metainfo.xml
+      - install -Dm644 -t /app/share/icons/hicolor/scalable/apps packaging/icons/dev.makalila.Picha.svg
+      - install -Dm644 -t /app/share/icons/hicolor/symbolic/apps packaging/icons/dev.makalila.Picha-symbolic.svg
+      - install -Dm644 -t /app/share/licenses/dev.makalila.Picha LICENSE
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - dev
+          - target
+      # Written by cargo-sources.py.
+      - cargo-sources.json
