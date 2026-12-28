@@ -284,7 +284,7 @@ impl Component for Details {
                         set_tooltip_text: Some("Add or change where it was taken"),
                         set_visible: model.labels.can_edit,
                         #[watch]
-                        set_sensitive: model.can_edit() && !model.is_video(),
+                        set_sensitive: model.can_edit(),
                         connect_clicked[sender] => move |_| {
                             let _ = sender.output(Output::Geotag);
                         },
@@ -515,12 +515,6 @@ impl Details {
         self.selected
             .as_ref()
             .is_some_and(|selected| selected.file.kind != MediaKind::Sidecar)
-    }
-
-    fn is_video(&self) -> bool {
-        self.selected
-            .as_ref()
-            .is_some_and(|selected| selected.file.kind == MediaKind::Video)
     }
 
     fn edit_hint(&self) -> String {

@@ -6,6 +6,7 @@ mod session;
 mod track_row;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -18,9 +19,13 @@ use picha_core::{
     edit::{self, EditError, PlannedEdit},
     exiftool::Exiftool,
     geotag::parse_position,
+    gopro::{Filmed, Gps, Mp4Error},
     gpx::{self, GpxError, Track},
+    library,
+    media::MediaKind,
     metadata::Position,
     scan::MediaFile,
+    still,
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -35,7 +40,7 @@ use tracing::warn;
 use self::{
     map::{PhotoMap, Pin, Style},
     photo_item::PhotoItem,
-    session::{Clock, Placement, Session, WrongZone, write_span, write_times},
+    session::{Clock, OwnGps, Photo, Placement, Read, Session, WrongZone, write_span, write_times},
     track_row::TrackRow,
 };
 use crate::{
@@ -129,7 +134,7 @@ pub enum Output {
 
 pub enum CommandOutput {
     Loaded(Box<Result<Loaded, LoadError>>),
-    Tracks(Vec<(PathBuf, Result<Track, GpxError>)>),
+    Tracks(Vec<(PathBuf, Result<Track, TrackError>)>),
 }
 
 // Written by hand, as the photos are too much to print.
@@ -507,7 +512,7 @@ impl Component for Geotag {
             Input::ChooseTrack => choose_tracks(root, &sender),
             Input::TracksChosen(paths) => sender.spawn_oneshot_command(move || {
                 let read = |path: PathBuf| {
-                    let track = gpx::read(&path);
+                    let track = read_track(&path);
                     (path, track)
                 };
                 CommandOutput::Tracks(paths.into_iter().map(read).collect())
@@ -627,9 +632,15 @@ impl Geotag {
         let Some(session) = &self.session else {
             return "Reading photos…".to_owned();
         };
+        let is_photo = |photo: &Photo| photo.editable.file.kind != MediaKind::Video;
+        let name = if session.photos.iter().all(is_photo) {
+            "photo"
+        } else {
+            "item"
+        };
         let photos = match session.photos.len() {
-            1 => "1 photo".to_owned(),
-            count => format!("{count} photos"),
+            1 => format!("1 {name}"),
+            count => format!("{count} {name}s"),
         };
         match session.span() {
             Some(span) => format!("{photos} · {}", write_span(span, session.first_zone())),
@@ -639,7 +650,7 @@ impl Geotag {
 
     fn tracks_hint(&self) -> Option<&'static str> {
         (self.session.is_some() && self.tracks.is_empty()).then_some(
-            "None from around the time of these photos. Add a GPX file, or choose a folder with tracks in the \
+            "None from around the time of these photos. Add a GPX file or a GoPro video, or choose a folder with tracks in the \
              preferences. You can also place photos by hand.",
         )
     }
@@ -668,6 +679,7 @@ impl Geotag {
         };
         let counts = session.counts();
         [
+            (counts.recorded, "from GPS"),
             (counts.exact, "exact"),
             (counts.interpolated, "interpolated"),
             (counts.placed, "placed"),
@@ -684,7 +696,7 @@ impl Geotag {
     fn located(&self) -> usize {
         self.session.as_ref().map_or(0, |session| {
             let counts = session.counts();
-            counts.exact + counts.interpolated + counts.placed
+            counts.recorded + counts.exact + counts.interpolated + counts.placed
         })
     }
 
@@ -1047,9 +1059,10 @@ fn to_seconds(value: f64) -> i64 {
 /// Asks for GPX files.
 fn choose_tracks(root: &adw::ToolbarView, sender: &ComponentSender<Geotag>) {
     let filter = gtk::FileFilter::new();
-    filter.set_name(Some("GPX Files"));
+    filter.set_name(Some("GPX Files and GoPro Videos"));
     // Whether capitals are used doesn't matter.
     filter.add_suffix("gpx");
+    filter.add_suffix("mp4");
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     let dialog = gtk::FileDialog::builder()
@@ -1080,20 +1093,36 @@ async fn load(
 ) -> Result<Loaded, LoadError> {
     let files = edit::read(&exiftool, &files).await?;
     let paired = edit::read(&exiftool, &paired).await?;
+    let mut frames = HashMap::new();
+    for file in files.iter().filter(|file| still::is_still(&file.file.path)) {
+        let path = &file.file.path;
+        if let Some(location) = still::find_location(&exiftool, path).await {
+            frames.insert(path.clone(), OwnGps::Frame(location));
+        }
+    }
     let finish = move || {
         let config = Config::load(&config::default_path()?)?;
         let database = Database::open_default()?;
         let files = files
             .into_iter()
-            .map(|file| {
-                let is_corrected = file.is_time_corrected(&database, &folder)?;
-                Ok((file, is_corrected))
+            .map(|editable| {
+                let path = &editable.file.path;
+                let gps = match editable.file.kind {
+                    MediaKind::Video => filmed(path).map(OwnGps::Video),
+                    _ => frames.get(path).copied(),
+                };
+                Ok(Read {
+                    is_corrected: editable.is_time_corrected(&database, &folder)?,
+                    editable,
+                    gps,
+                })
             })
             .collect::<Result<_, DatabaseError>>()?;
         let session = Session::new(files, paired, &config);
-        let tracks = session
-            .span()
-            .map_or_else(|| Ok(Vec::new()), |span| tracks_around(&config, span))?;
+        let tracks = session.span().map_or_else(
+            || Ok(Vec::new()),
+            |span| tracks_around(&config, &folder, span),
+        )?;
         Ok(Loaded { session, tracks })
     };
     relm4::spawn_blocking(finish)
@@ -1101,9 +1130,50 @@ async fn load(
         .unwrap_or(Err(LoadError::Stopped))
 }
 
-/// Reads the tracks in the folders from the settings that have points from around this time.
+/// When and where a video started, by its GPS.
+fn filmed(video: &Path) -> Option<Filmed> {
+    match Gps::read(video) {
+        Ok(gps) => gps?.start(),
+        Err(error) => {
+            warn!(
+                "could not read the GPS of {}: {:#}",
+                video.display(),
+                anyhow::Error::from(error)
+            );
+            None
+        }
+    }
+}
+
+/// Why a file can't be used as a track.
+#[derive(Debug, thiserror::Error)]
+pub enum TrackError {
+    #[error(transparent)]
+    Gpx(#[from] GpxError),
+    #[error("could not read {}", path.display())]
+    Video { path: PathBuf, source: Mp4Error },
+    #[error("{} has no GPS track", path.display())]
+    NoGps { path: PathBuf },
+}
+
+/// Reads a GPX file, or the GPS of a video.
+fn read_track(path: &Path) -> Result<Track, TrackError> {
+    if MediaKind::from_path(path) != Some(MediaKind::Video) {
+        return Ok(gpx::read(path)?);
+    }
+    let path = path.to_owned();
+    match Gps::read(&path) {
+        Ok(Some(gps)) => Ok(gps.track()),
+        Ok(None) => Err(TrackError::NoGps { path }),
+        Err(source) => Err(TrackError::Video { path, source }),
+    }
+}
+
+/// Reads the tracks that have points from around this time, from the folders in the settings and from the videos in the
+/// import folder.
 fn tracks_around(
     config: &Config,
+    import_folder: &Path,
     (start, end): (Timestamp, Timestamp),
 ) -> Result<Vec<(PathBuf, Track)>, ConfigError> {
     let start = start.checked_sub(TRACK_MARGIN).unwrap_or(Timestamp::MIN);
@@ -1116,8 +1186,18 @@ fn tracks_around(
             .and_then(|time| Timestamp::try_from(time).ok());
         modified.is_none_or(|modified| modified >= start)
     };
-    let read = |path: PathBuf| match gpx::read(&path) {
+    // A camera gives a video its local time, which can be most of a day from the right one.
+    let days = SignedDuration::from_hours(24)..;
+    let is_near = |video: &MediaFile| {
+        Timestamp::try_from(video.modified).is_ok_and(|modified| {
+            !days.contains(&start.duration_since(modified))
+                && !days.contains(&modified.duration_since(end))
+        })
+    };
+    let read = |path: PathBuf| match read_track(&path) {
         Ok(track) => Some((path, track)),
+        // As with most videos that aren't from a GoPro.
+        Err(TrackError::NoGps { .. }) => None,
         Err(error) => {
             warn!("skipped a track: {:#}", anyhow::Error::from(error));
             None
@@ -1127,9 +1207,14 @@ fn tracks_around(
         let span = track.span();
         span.is_some_and(|(first, last)| first <= end && last >= start)
     };
+    let videos = library::list(import_folder)
+        .into_iter()
+        .filter(|file| file.kind == MediaKind::Video && is_near(file))
+        .map(|video| video.path);
     let files = gpx::find(&config.track_folders()?).into_iter();
     Ok(files
         .filter(may_reach)
+        .chain(videos)
         .filter_map(read)
         .filter(overlaps)
         .collect())

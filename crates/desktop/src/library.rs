@@ -818,7 +818,7 @@ impl Library {
         }
         let photos = self.unlocated();
         if photos.is_empty() {
-            toast::show("Every photo in the library has a location already");
+            toast::show("Everything in the library has a location already");
         } else {
             self.geotag(&photos, tracks, sender);
         }
@@ -1172,26 +1172,26 @@ fn ask_about_unlocated(
     question.present(Some(root));
 }
 
-fn unlocated_question(photos: usize) -> (String, &'static str) {
-    if photos == 1 {
+fn unlocated_question(items: usize) -> (String, &'static str) {
+    if items == 1 {
         (
-            "1 Photo Has No Location".to_owned(),
+            "1 Item Has No Location".to_owned(),
             "It won't appear on Immich's map, and Picha can't add a location once it is uploaded.",
         )
     } else {
         (
-            format!("{photos} Photos Have No Location"),
+            format!("{items} Items Have No Location"),
             "They won't appear on Immich's map, and Picha can't add a location once they are uploaded.",
         )
     }
 }
 
-fn unlocated_message(photos: usize) -> String {
-    match photos {
-        1 => "1 photo has no location. Add it before uploading, as Picha can't do that afterwards."
+fn unlocated_message(items: usize) -> String {
+    match items {
+        1 => "1 item has no location. Add it before uploading, as Picha can't do that afterwards."
             .to_owned(),
         _ => format!(
-            "{photos} photos have no location. Add them before uploading, as Picha can't do that afterwards."
+            "{items} items have no location. Add them before uploading, as Picha can't do that afterwards."
         ),
     }
 }

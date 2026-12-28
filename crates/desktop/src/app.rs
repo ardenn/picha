@@ -330,7 +330,7 @@ pub enum Input {
     },
     /// Add locations to photos in the library.
     Geotag(library::Geotag),
-    /// Picha was asked to open these GPX files.
+    /// Use these GPX files or videos to add locations to photos.
     OpenTracks(Vec<PathBuf>),
     CloseGeotag,
     /// Open the viewer.
@@ -1255,6 +1255,7 @@ impl App {
             .forward(sender.input_sender(), |output| match output {
                 viewer::Output::Close => Input::CloseViewer,
                 viewer::Output::Save(still) => Input::SaveStill(still),
+                viewer::Output::UseTrack(video) => Input::OpenTracks(vec![video]),
             });
         viewer.emit(viewer::Input::Fullscreen(self.is_fullscreen));
         self.pages.add_named(viewer.widget(), Some("viewer"));

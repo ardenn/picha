@@ -11,12 +11,17 @@ use picha_core::{
     config::Config,
     edit::{Change, Editable, PlannedEdit, Taken},
     geotag::{self, Match, MatchOptions},
+    gopro::Filmed,
     gpx::Track,
     metadata::{Location, Position},
 };
 
 /// A point of a track tells the time zone of photos from up to this long before or after it.
 const ZONE_REACH: SignedDuration = SignedDuration::from_hours(24);
+
+/// What a file says is only replaced by what its GPS recorded if they are this far apart, in metres or seconds.
+const MAX_AWAY: f64 = 10.0;
+const MAX_LATE: SignedDuration = SignedDuration::from_secs(2);
 
 /// Where a photo goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +30,8 @@ pub enum Placement {
     Kept(Location),
     /// The user said where it was taken.
     Placed(Position),
+    /// The GPS of the camera says where it was filmed.
+    Recorded(Location),
     /// The track says where it was taken.
     Matched(Match),
     Unmatched,
@@ -35,7 +42,7 @@ pub enum Placement {
 impl Placement {
     pub fn position(self) -> Option<Position> {
         match self {
-            Self::Kept(location) => Some(location.position),
+            Self::Kept(location) | Self::Recorded(location) => Some(location.position),
             Self::Placed(position) => Some(position),
             Self::Matched(found) => Some(found.location.position),
             Self::Unmatched | Self::NoTime => None,
@@ -49,6 +56,7 @@ impl Placement {
                 position,
                 elevation: None,
             }),
+            Self::Recorded(location) => Some(location),
             Self::Matched(found) => Some(found.location),
             Self::Kept(_) | Self::Unmatched | Self::NoTime => None,
         }
@@ -59,6 +67,7 @@ impl Placement {
         match self {
             Self::Kept(_) => "Has Location".to_owned(),
             Self::Placed(_) => "Placed".to_owned(),
+            Self::Recorded(_) => "From Its GPS".to_owned(),
             Self::Matched(found) if found.is_exact => {
                 format!("Exact · {}", write_duration(found.away))
             }
@@ -71,12 +80,23 @@ impl Placement {
 
 pub struct Photo {
     pub editable: Editable,
-    /// A position in `Session::clocks`.
-    clock: usize,
+    /// A position in `Session::clocks`. `None` for a video with GPS, which goes by the clock of the satellites.
+    clock: Option<usize>,
+    gps: Option<OwnGps>,
     placed: Option<Position>,
     /// The time zone of the place it was taken in, if that is known.
     zone: Option<TimeZone>,
     pub placement: Placement,
+}
+
+impl Photo {
+    /// When a video started, by its GPS.
+    fn own_time(&self) -> Option<Timestamp> {
+        match self.gps {
+            Some(OwnGps::Video(filmed)) => Some(filmed.time),
+            Some(OwnGps::Frame(_)) | None => None,
+        }
+    }
 }
 
 /// The clock of a camera.
@@ -113,8 +133,31 @@ pub struct WrongZoneGroup {
     pub is_fixed: bool,
 }
 
-/// A photo from the camera, and whether Picha has already corrected its time.
-pub type Read = (Editable, bool);
+/// A photo or video to place.
+pub struct Read {
+    pub editable: Editable,
+    /// Whether Picha has already corrected its time.
+    pub is_corrected: bool,
+    pub gps: Option<OwnGps>,
+}
+
+/// What the GPS of the camera recorded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OwnGps {
+    /// When and where a video started.
+    Video(Filmed),
+    /// Where a frame was filmed that was saved from a video. It has the time of its video already.
+    Frame(Location),
+}
+
+impl OwnGps {
+    fn location(self) -> Location {
+        match self {
+            Self::Video(filmed) => filmed.location,
+            Self::Frame(location) => location,
+        }
+    }
+}
 
 pub struct Session {
     /// In the order in which they were taken. Those without a time come last.
@@ -138,37 +181,48 @@ pub struct Counts {
     pub exact: usize,
     pub interpolated: usize,
     pub placed: usize,
+    pub recorded: usize,
     pub unmatched: usize,
 }
 
 impl Session {
     pub fn new(mut files: Vec<Read>, paired: Vec<Editable>, config: &Config) -> Self {
-        files.sort_by_key(|(file, _)| {
-            let time = file.taken().time;
+        files.sort_by_key(|file| {
+            let time = file.editable.taken().time;
             (time.is_none(), time)
         });
         let mut clocks: Vec<Clock> = Vec::new();
         let photos = files
             .into_iter()
-            .map(|(editable, is_corrected)| {
+            .map(|read| {
+                let Read {
+                    editable,
+                    is_corrected,
+                    gps,
+                } = read;
+                let has_own_time = matches!(gps, Some(OwnGps::Video(_)));
                 let camera = editable.camera();
                 let same = |clock: &Clock| {
                     clock.camera.as_deref() == camera && clock.is_corrected == is_corrected
                 };
-                let clock = clocks.iter().position(same).unwrap_or_else(|| {
-                    let saved = camera.and_then(|camera| config.clock_offset(camera));
-                    let suggested = saved.filter(|_| !is_corrected).unwrap_or(0);
-                    clocks.push(Clock {
-                        camera: camera.map(str::to_owned),
-                        is_corrected,
-                        offset: suggested,
-                        suggested,
-                    });
-                    clocks.len() - 1
-                });
+                let find_clock = || {
+                    clocks.iter().position(same).unwrap_or_else(|| {
+                        let saved = camera.and_then(|camera| config.clock_offset(camera));
+                        let suggested = saved.filter(|_| !is_corrected).unwrap_or(0);
+                        clocks.push(Clock {
+                            camera: camera.map(str::to_owned),
+                            is_corrected,
+                            offset: suggested,
+                            suggested,
+                        });
+                        clocks.len() - 1
+                    })
+                };
+                let clock = (!has_own_time).then(find_clock);
                 Photo {
                     editable,
                     clock,
+                    gps,
                     placed: None,
                     zone: None,
                     placement: Placement::Unmatched,
@@ -185,6 +239,7 @@ impl Session {
             track: Track::default(),
             options: config.geotag.match_options(),
         };
+        session.find_zones();
         session.update();
         session
     }
@@ -244,6 +299,11 @@ impl Session {
         if let Some(position) = photo.placed {
             return Placement::Placed(position);
         }
+        if let Some(gps) = photo.gps
+            && self.is_better(gps, photo)
+        {
+            return Placement::Recorded(gps.location());
+        }
         if let Some(location) = photo.editable.location() {
             return Placement::Kept(location);
         }
@@ -254,11 +314,34 @@ impl Session {
             .map_or(Placement::Unmatched, Placement::Matched)
     }
 
+    /// Whether the GPS says something else than the file, or more.
+    fn is_better(&self, gps: OwnGps, photo: &Photo) -> bool {
+        let Some(location) = photo.editable.location() else {
+            return true;
+        };
+        if geotag::distance(location.position, gps.location().position) > MAX_AWAY {
+            return true;
+        }
+        let OwnGps::Video(filmed) = gps else {
+            return false;
+        };
+
+        let taken = photo.editable.taken();
+        let offset = self.zone(photo).to_offset(filmed.time);
+        let time = geotag::moment(taken, self.zone(photo), SignedDuration::ZERO);
+        taken.offset != Some(offset)
+            || time.is_none_or(|time| time.duration_since(filmed.time).abs() > MAX_LATE)
+    }
+
     fn shift(&self, photo: &Photo) -> SignedDuration {
-        SignedDuration::from_secs(self.clocks[photo.clock].offset)
+        let offset = photo.clock.map_or(0, |clock| self.clocks[clock].offset);
+        SignedDuration::from_secs(offset)
     }
 
     fn moment(&self, photo: &Photo) -> Option<Timestamp> {
+        if let Some(time) = photo.own_time() {
+            return Some(time);
+        }
         geotag::moment(self.taken(photo), self.zone(photo), self.shift(photo))
     }
 
@@ -298,9 +381,12 @@ impl Session {
         let zones: Vec<_> = self
             .photos
             .iter()
-            .map(|photo| match photo.placed {
-                Some(position) => geotag::zone_at(position),
-                None => self.zone_on_track(photo.editable.taken()),
+            .map(|photo| {
+                let recorded = photo.gps.map(|gps| gps.location().position);
+                match photo.placed.or(recorded) {
+                    Some(position) => geotag::zone_at(position),
+                    None => self.zone_on_track(photo.editable.taken()),
+                }
             })
             .collect();
         for (photo, zone) in self.photos.iter_mut().zip(zones) {
@@ -330,12 +416,13 @@ impl Session {
 
     /// `None` if the time zone in a photo is that of where it was taken, or either isn't known.
     fn wrong_zone(&self, photo: &Photo) -> Option<WrongZone> {
+        let clock = photo.clock?;
         let taken = photo.editable.taken();
         let recorded = taken.offset?;
         let zone = self.known_zone(photo)?;
         let expected = zone.to_offset(zone.to_timestamp(taken.time?).ok()?);
         (recorded != expected).then_some(WrongZone {
-            clock: photo.clock,
+            clock,
             recorded,
             expected,
         })
@@ -378,6 +465,9 @@ impl Session {
 
     /// When a photo was taken by its camera, after the correction.
     pub fn corrected_time(&self, photo: &Photo) -> Option<DateTime> {
+        if let Some(time) = photo.own_time() {
+            return Some(self.zone(photo).to_datetime(time));
+        }
         let time = photo.editable.taken().time?;
         time.checked_add(self.shift(photo)).ok()
     }
@@ -386,7 +476,7 @@ impl Session {
     pub fn needs_zone(&self) -> bool {
         self.photos.iter().any(|photo| {
             let taken = photo.editable.taken();
-            taken.time.is_some() && taken.offset.is_none()
+            photo.clock.is_some() && taken.time.is_some() && taken.offset.is_none()
         })
     }
 
@@ -395,6 +485,7 @@ impl Session {
     /// there.
     pub fn find_offset(&mut self, photo: usize, place: Position) -> Option<usize> {
         let photo = self.photos.get(photo)?;
+        let clock = photo.clock?;
         let offset = |taken| {
             let time = geotag::moment(taken, self.zone(photo), SignedDuration::ZERO)?;
             geotag::clock_offset(&self.track, time, place, &self.options)
@@ -409,7 +500,6 @@ impl Session {
             })
         });
         let better = with_zone.filter(|offset| offset.abs() < as_recorded.abs());
-        let clock = photo.clock;
         if let Some(zone) = wrong {
             self.fix_zone(zone, better.is_some());
         }
@@ -424,6 +514,7 @@ impl Session {
                 Placement::Matched(found) if found.is_exact => counts.exact += 1,
                 Placement::Matched(_) => counts.interpolated += 1,
                 Placement::Placed(_) => counts.placed += 1,
+                Placement::Recorded(_) => counts.recorded += 1,
                 Placement::Unmatched | Placement::NoTime => counts.unmatched += 1,
                 Placement::Kept(_) => {}
             }
@@ -432,8 +523,17 @@ impl Session {
     }
 
     fn change(&self, photo: &Photo) -> Option<Change> {
+        let location = photo.placement.new_location()?;
+        if let Some(time) = photo.own_time() {
+            let zone = self.zone(photo);
+            return Some(Change::SetFilmed {
+                location,
+                time: zone.to_datetime(time),
+                offset: zone.to_offset(time),
+            });
+        }
         Some(Change::SetLocation {
-            location: photo.placement.new_location()?,
+            location,
             shift: self.shift(photo),
             zone: self.new_zone(photo),
         })
@@ -516,6 +616,14 @@ mod tests {
         assert!(written.success());
     }
 
+    fn unfilmed(editable: Editable, is_corrected: bool) -> Read {
+        Read {
+            editable,
+            is_corrected,
+            gps: None,
+        }
+    }
+
     fn place(latitude: f64) -> Position {
         Position {
             latitude,
@@ -554,7 +662,7 @@ mod tests {
             .unwrap();
         let files = files.into_iter().map(|file| {
             let is_corrected = file.file.path.ends_with("c.jpg");
-            (file, is_corrected)
+            unfilmed(file, is_corrected)
         });
         let mut config = Config::default();
         config.set_clock_offset("X100", -37);
@@ -585,6 +693,7 @@ mod tests {
             exact: 2,
             interpolated: 1,
             placed: 0,
+            recorded: 0,
             unmatched: 1,
         };
         assert_eq!(session.counts(), expected);
@@ -651,7 +760,10 @@ mod tests {
         let files = edit::read(&exiftool, &library::list(folder.path()))
             .await
             .unwrap();
-        let files = files.into_iter().map(|file| (file, false)).collect();
+        let files = files
+            .into_iter()
+            .map(|file| unfilmed(file, false))
+            .collect();
         let mut config = Config::default();
         config.geotag.default_timezone = Some("Europe/London".to_owned());
         let mut session = Session::new(files, Vec::new(), &config);
@@ -812,5 +924,64 @@ mod tests {
         assert_eq!(write(74), "1 min 14 s");
         assert_eq!(write(900), "15 min");
         assert_eq!(write(4320), "1 h 12 min");
+    }
+
+    #[tokio::test]
+    async fn its_own_gps_places_a_video_and_a_saved_frame() {
+        let folder = tempfile::tempdir().unwrap();
+        // The place of the whole video, and one that is right.
+        for (name, latitude) in [("a_frame1.png", "1.001"), ("b_frame2.png", "1.5")] {
+            let latitude = format!("-GPSLatitude={latitude}");
+            let tags = [
+                "-GPSLatitudeRef=N",
+                "-GPSLongitude=36",
+                "-GPSLongitudeRef=E",
+            ];
+            write_photo(folder.path(), name, &[&latitude, tags[0], tags[1], tags[2]]);
+        }
+        std::fs::write(folder.path().join("a.mp4"), "").unwrap();
+        let (exiftool, task) = Exiftool::new();
+        tokio::spawn(task);
+        let files = edit::read(&exiftool, &library::list(folder.path()))
+            .await
+            .unwrap();
+        let location = Location {
+            position: place(1.5),
+            elevation: Some(1700.0),
+        };
+        let files = files.into_iter().map(|editable| Read {
+            gps: Some(if editable.file.path.ends_with("a.mp4") {
+                OwnGps::Video(Filmed {
+                    time: "2026-10-11T06:00:00Z".parse().unwrap(),
+                    location,
+                })
+            } else {
+                OwnGps::Frame(location)
+            }),
+            ..unfilmed(editable, false)
+        });
+        let session = Session::new(files.collect(), Vec::new(), &Config::default());
+
+        assert_eq!(placement(&session, "a.mp4").describe(), "From Its GPS");
+        assert_eq!(
+            placement(&session, "a_frame1.png"),
+            Placement::Recorded(location)
+        );
+        assert!(matches!(
+            placement(&session, "b_frame2.png"),
+            Placement::Kept(_)
+        ));
+        assert_eq!(session.counts().recorded, 2);
+        let (edits, _) = session.edits();
+        let video = edits.iter().find(|edit| edit.file.path.ends_with("a.mp4"));
+        let after = video.unwrap().after;
+        // The time in Nairobi, as that is where it was.
+        assert_eq!(
+            after.time,
+            Some(jiff::civil::date(2026, 10, 11).at(9, 0, 0, 0))
+        );
+        assert_eq!(after.offset, Some(hours(3)));
+        // The satellites don't need to be corrected.
+        assert!(session.clocks.iter().all(|clock| clock.camera.is_some()));
     }
 }

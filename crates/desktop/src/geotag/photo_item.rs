@@ -143,7 +143,7 @@ impl RelmListItem for PhotoItem {
 /// The class in `style.css` for a badge with this text.
 fn class(badge: &str) -> &'static str {
     match badge.split(' ').next() {
-        Some("Exact" | "Placed" | "Has") => "good",
+        Some("Exact" | "Placed" | "Has" | "From") => "good",
         Some("Interpolated") => "fair",
         _ => "bad",
     }

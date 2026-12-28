@@ -127,6 +127,8 @@ pub enum Input {
     ToggleMap,
     /// Let the user save the track of the video.
     Export,
+    /// The user wants to add locations to photos from this video.
+    UseTrack,
     /// Sent by the component with the map and charts.
     Telemetry(telemetry::Output),
     /// Let the user choose another program to open the file with.
@@ -139,6 +141,8 @@ pub enum Output {
     Close,
     /// Save a frame of a video as a photo.
     Save(Still),
+    /// Add locations to photos from the track of this video.
+    UseTrack(PathBuf),
 }
 
 #[derive(Debug)]
@@ -216,6 +220,14 @@ impl Component for Viewer {
                     #[watch]
                     set_visible: model.is_video() && model.has_telemetry,
                     connect_clicked => Input::ToggleMap,
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Use for Geotagging",
+                    set_tooltip_text: Some("Add Locations to Photos from This Track"),
+                    #[watch]
+                    set_visible: model.shows_map(),
+                    connect_clicked => Input::UseTrack,
                 },
 
                 pack_end = &gtk::Button {
@@ -461,6 +473,9 @@ impl Component for Viewer {
                 if let Some(telemetry) = &self.telemetry {
                     telemetry.emit(telemetry::Input::Export);
                 }
+            }
+            Input::UseTrack => {
+                let _ = sender.output(Output::UseTrack(self.file().path.clone()));
             }
             Input::Telemetry(telemetry::Output::Seek(position)) => {
                 sender.input(Input::ControlVideo(video::Input::Seek(position)));
