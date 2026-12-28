@@ -211,94 +211,115 @@ impl Component for Geotag {
             },
 
             gtk::Box {
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+                // Keeps its child from getting wider than this, and leaves the rest to the map.
+                #[name = "side"]
+                adw::Clamp {
+                    set_hexpand: false,
                     set_width_request: 330,
+                    set_maximum_size: 380,
+                    set_tightening_threshold: 380,
 
-                    // Adds scroll bars when its content is too big.
-                    gtk::ScrolledWindow {
-                        set_hscrollbar_policy: gtk::PolicyType::Never,
-                        // As high as its content, up to this height.
-                        set_propagate_natural_height: true,
-                        set_max_content_height: 340,
+                    #[wrap(Some)]
+                    set_child = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 18,
-                            set_margin_all: 12,
+                        // Adds scroll bars when its content is too big.
+                        gtk::ScrolledWindow {
+                            set_hscrollbar_policy: gtk::PolicyType::Never,
+                            // As high as its content, up to this height.
+                            set_propagate_natural_height: true,
+                            set_max_content_height: 440,
 
-                            // A titled list of rows, drawn as one rounded box.
-                            #[local_ref]
-                            tracks_group -> adw::PreferencesGroup {
-                                set_title: "Tracks",
-                                #[watch]
-                                set_description: model.tracks_hint(),
-                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 18,
+                                set_margin_all: 12,
 
-                            #[local_ref]
-                            zones_group -> adw::PreferencesGroup {
-                                set_title: "Check the Time Zone",
-                                set_description: Some(
-                                    "These photos record another time zone than where they were taken. Turn on those \
-                                     that show the local time, to correct only their time zone."
-                                ),
-                                #[watch]
-                                set_visible: !model.zone_rows.is_empty(),
-                            },
-
-                            #[name = "clocks_group"]
-                            adw::PreferencesGroup {
-                                set_title: "Camera Clock",
-                                #[watch]
-                                set_visible: model.session.is_some(),
-
-                                // A row that opens a list to choose from.
-                                #[name = "zone_row"]
-                                adw::ComboRow {
-                                    set_title: "Time Zone",
-                                    set_subtitle: "Goes by where each photo was taken",
-                                    set_model: Some(&model.zones),
+                                // A titled list of rows, drawn as one rounded box.
+                                #[local_ref]
+                                zones_group -> adw::PreferencesGroup {
+                                    set_title: "Check the Time Zone",
+                                    set_description: Some(
+                                        "These photos record another time zone than where they were taken. Turn on those \
+                                         that show the local time, to correct only their time zone."
+                                    ),
                                     #[watch]
-                                    set_visible: model.needs_zone(),
-                                    connect_selected_notify[sender] => move |row| {
-                                        sender.input(Input::Zone(row.selected()));
+                                    set_visible: !model.zone_rows.is_empty(),
+                                },
+
+                                adw::PreferencesGroup {
+                                    set_title: "Tracks",
+                                    #[watch]
+                                    set_description: model.tracks_hint(),
+
+                                    // A row that opens to show more rows.
+                                    #[local_ref]
+                                    tracks_row -> adw::ExpanderRow {
+                                        // Otherwise an `&` in a name would be read as markup.
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_visible: !model.tracks.is_empty(),
+                                        #[watch]
+                                        set_title: &model.tracks_title(),
+                                        #[watch]
+                                        set_subtitle: &model.tracks_summary(),
+                                    },
+                                },
+
+                                #[name = "clocks_group"]
+                                adw::PreferencesGroup {
+                                    set_title: "Camera Clock",
+                                    #[watch]
+                                    set_visible: model.session.is_some(),
+
+                                    // A row that opens a list to choose from.
+                                    #[name = "zone_row"]
+                                    adw::ComboRow {
+                                        set_title: "Time Zone",
+                                        set_subtitle: "Goes by where each photo was taken",
+                                        set_model: Some(&model.zones),
+                                        #[watch]
+                                        set_visible: model.needs_zone(),
+                                        connect_selected_notify[sender] => move |row| {
+                                            sender.input(Input::Zone(row.selected()));
+                                        },
                                     },
                                 },
                             },
                         },
-                    },
 
-                    gtk::Separator {},
+                        gtk::Separator {},
 
-                    gtk::Box {
-                        set_margin_horizontal: 12,
-                        set_margin_top: 12,
-                        set_spacing: 12,
+                        gtk::Box {
+                            set_margin_horizontal: 12,
+                            set_margin_top: 12,
+                            set_spacing: 12,
 
-                        gtk::Label {
-                            set_label: "Photos",
-                            set_xalign: 0.0,
-                            add_css_class: "heading",
+                            gtk::Label {
+                                set_label: "Photos",
+                                set_xalign: 0.0,
+                                add_css_class: "heading",
+                            },
+                            gtk::Label {
+                                set_hexpand: true,
+                                set_xalign: 1.0,
+                                set_ellipsize: gtk::pango::EllipsizeMode::End,
+                                add_css_class: "caption",
+                                add_css_class: "dim-label",
+                                #[watch]
+                                set_label: &model.counts(),
+                            },
                         },
-                        gtk::Label {
-                            set_hexpand: true,
-                            set_xalign: 1.0,
-                            set_ellipsize: gtk::pango::EllipsizeMode::End,
-                            add_css_class: "caption",
-                            add_css_class: "dim-label",
-                            #[watch]
-                            set_label: &model.counts(),
-                        },
-                    },
 
-                    gtk::ScrolledWindow {
-                        set_hscrollbar_policy: gtk::PolicyType::Never,
-                        set_vexpand: true,
+                        gtk::ScrolledWindow {
+                            set_hscrollbar_policy: gtk::PolicyType::Never,
+                            set_vexpand: true,
 
-                        // Only has widgets for the items on screen and just outside it.
-                        #[local_ref]
-                        list -> gtk::ListView {
-                            add_css_class: "navigation-sidebar",
+                            // Only has widgets for the items on screen and just outside it.
+                            #[local_ref]
+                            list -> gtk::ListView {
+                                add_css_class: "navigation-sidebar",
+                            },
                         },
                     },
                 },
@@ -449,7 +470,7 @@ impl Component for Geotag {
             session: None,
             list,
             tracks: FactoryVecDeque::builder()
-                .launch(adw::PreferencesGroup::default())
+                .launch(adw::ExpanderRow::default())
                 .forward(sender.input_sender(), Input::Track),
             map: PhotoMap::new({
                 let sender = sender.clone();
@@ -466,7 +487,7 @@ impl Component for Geotag {
             let loaded = load(init.exiftool, init.folder, init.files, init.paired).await;
             CommandOutput::Loaded(Box::new(loaded))
         });
-        let tracks_group = model.tracks.widget();
+        let tracks_row = model.tracks.widget();
         let zones_group = &model.zones_group;
         let list = &model.list.view;
         let map = &model.map.widget;
@@ -617,6 +638,24 @@ impl Geotag {
             "None from around the time of these photos. Add a GPX file, or choose a folder with tracks in the \
              preferences. You can also place photos by hand.",
         )
+    }
+
+    /// The name of the only track, or how many there are.
+    fn tracks_title(&self) -> String {
+        match (self.tracks.get(0), self.tracks.len()) {
+            (Some(row), 1) => row.name(),
+            (_, count) => format!("{count} tracks"),
+        }
+    }
+
+    /// The time from the start of the first track to the end of the last one.
+    fn tracks_summary(&self) -> String {
+        let spans = || self.tracks.iter().filter_map(|row| row.track.span());
+        let start = spans().map(|(start, _)| start).min();
+        let end = spans().map(|(_, end)| end).max();
+        start
+            .zip(end)
+            .map_or_else(String::new, |span| write_span(span, &TimeZone::system()))
     }
 
     fn counts(&self) -> String {
@@ -1140,6 +1179,10 @@ mod tests {
                 paired: Vec::new(),
             })
             .detach();
+        // The map gets the rest of the width.
+        let side = &page.state().get().widgets.side.clone();
+        assert!(!side.compute_expand(gtk::Orientation::Horizontal));
+        assert!(side.measure(gtk::Orientation::Horizontal, -1).1 <= 380);
         // Lets the messages through until this holds.
         let wait_for = |what: &str, holds: &dyn Fn(&Geotag, &GeotagWidgets) -> bool| {
             let start = Instant::now();
@@ -1162,7 +1205,7 @@ mod tests {
         });
         page.emit(Input::TracksChosen(vec![track]));
         wait_for("matches the first", &|model, _| {
-            model.counts() == "1 interpolated · 1 unmatched"
+            model.counts() == "1 interpolated · 1 unmatched" && model.tracks_title() == "walk.gpx"
         });
         let row = page.model().offset_rows[0].clone();
         row.set_value(-37.0);

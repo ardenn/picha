@@ -29,14 +29,14 @@ impl FactoryComponent for TrackRow {
     type Input = ();
     type Output = Output;
     type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
+    type ParentWidget = adw::ExpanderRow;
 
     view! {
         // A list row with a title and subtitle, and room for widgets at either end.
         adw::ActionRow {
             // Otherwise an `&` in a name would be read as markup.
             set_use_markup: false,
-            set_title: &self.path.file_name().unwrap_or_default().to_string_lossy(),
+            set_title: &self.name(),
             set_title_lines: 1,
             set_subtitle: &self.summary(),
             set_tooltip_text: self.path.to_str(),
@@ -64,6 +64,11 @@ impl FactoryComponent for TrackRow {
 }
 
 impl TrackRow {
+    pub fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
     fn summary(&self) -> String {
         let points = match self.track.points().len() {
             1 => "1 point".to_owned(),
