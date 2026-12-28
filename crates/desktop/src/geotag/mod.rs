@@ -960,7 +960,7 @@ fn offset_row(index: usize, clock: &Clock, sender: &ComponentSender<Geotag>) -> 
         camera.to_owned()
     });
     row.set_tooltip_text(Some(
-        "For a clock that was fast or slow. Added to the photos' times, so use minus if it was fast.",
+        "For a clock that was ahead or behind. Added to the photos' times, so use minus if it was ahead.",
     ));
     row.set_value(to_value(clock.offset));
     let sender = sender.clone();

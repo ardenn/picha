@@ -453,7 +453,7 @@ mod tests {
         Track::new(vec![point(0, 1.0), point(100, 2.0)])
     }
 
-    /// Three photos by a camera that is 37 seconds fast, of which the last was corrected already.
+    /// Three photos by a camera that is 37 seconds ahead, of which the last was corrected already.
     async fn session() -> Session {
         let folder = tempfile::tempdir().unwrap();
         let time = |time: &str| format!("-DateTimeOriginal=2026:10:11 {time}");

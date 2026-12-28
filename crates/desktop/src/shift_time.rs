@@ -205,7 +205,7 @@ impl Component for ShiftTime {
                         set_title: "Shift",
                         set_description: Some(
                             "For when the camera's clock was wrong. All selected files move by this much. Use minus if \
-                             the clock was fast."
+                             the clock was ahead."
                         ),
                         #[watch]
                         set_visible: model.mode == Mode::Shift,
