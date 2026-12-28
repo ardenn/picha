@@ -183,85 +183,91 @@ impl Component for SourcePage {
                 },
             },
 
-            add_top_bar = &gtk::ProgressBar {
-                // Makes it thin, without rounded ends.
-                add_css_class: "osd",
-                #[watch]
-                set_visible: model.activity.is_here(),
-                #[watch]
-                set_fraction: model.activity.fraction(),
-            },
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
 
-            // Shows one of its children at a time.
-            // Tells its breakpoints how wide it is.
-            #[name = "bin"]
-            adw::BreakpointBin {
-                // Has to be given, as the breakpoints decide what fits in it.
-                set_size_request: (320, 240),
-
-                // Content with a panel at one side, which can be hidden.
-                #[wrap(Some)]
-                #[name = "split"]
-                set_child = &adw::OverlaySplitView {
-                    set_sidebar_position: gtk::PackType::End,
-                    set_min_sidebar_width: 280.0,
-                    set_max_sidebar_width: 340.0,
-                    set_sidebar: Some(model.details.widget()),
-                    // The panel is there for as long as a file is selected.
+                // This isn't a top bar, as the header bar gets lower if there is more than one.
+                gtk::ProgressBar {
+                    // Makes it thin, without rounded ends.
+                    add_css_class: "osd",
                     #[watch]
-                    set_show_sidebar: model.files.has_selection(),
-                    // On top of the files, it can also be hidden by clicking beside it.
-                    connect_show_sidebar_notify[sender] => move |split| {
-                        if !split.shows_sidebar() {
-                            sender.input(Input::Unselect);
-                        }
-                    },
+                    set_visible: model.activity.is_here(),
+                    #[watch]
+                    set_fraction: model.activity.fraction(),
+                },
 
+                // Tells its breakpoints how wide it is.
+                #[name = "bin"]
+                adw::BreakpointBin {
+                    set_vexpand: true,
+                    // Has to be given, as the breakpoints decide what fits in it.
+                    set_size_request: (320, 240),
+
+                    // Content with a panel at one side, which can be hidden.
                     #[wrap(Some)]
-                    set_content = &gtk::Stack {
-                        add_named[Some("loading")] = &adw::Spinner {},
-
-                        // A centred icon, title and description that fill the page.
-                        add_named[Some("message")] = &adw::StatusPage {
-                            #[watch]
-                            set_icon_name: Some(model.message().icon),
-                            #[watch]
-                            set_title: model.message().title,
-                            #[watch]
-                            set_description: Some(model.message().text),
+                    #[name = "split"]
+                    set_child = &adw::OverlaySplitView {
+                        set_sidebar_position: gtk::PackType::End,
+                        set_min_sidebar_width: 280.0,
+                        set_max_sidebar_width: 340.0,
+                        set_sidebar: Some(model.details.widget()),
+                        // The panel is there for as long as a file is selected.
+                        #[watch]
+                        set_show_sidebar: model.files.has_selection(),
+                        // On top of the files, it can also be hidden by clicking beside it.
+                        connect_show_sidebar_notify[sender] => move |split| {
+                            if !split.shows_sidebar() {
+                                sender.input(Input::Unselect);
+                            }
                         },
 
-                        add_named[Some("files")] = &gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 12,
-                            set_margin_all: 18,
+                        // Shows one of its children at a time.
+                        #[wrap(Some)]
+                        set_content = &gtk::Stack {
+                            add_named[Some("loading")] = &adw::Spinner {},
 
-                            gtk::Label {
-                                set_xalign: 1.0,
-                                set_ellipsize: gtk::pango::EllipsizeMode::Middle,
-                                add_css_class: "dim-label",
+                            // A centred icon, title and description that fill the page.
+                            add_named[Some("message")] = &adw::StatusPage {
                                 #[watch]
-                                set_label: &model.destination(),
+                                set_icon_name: Some(model.message().icon),
+                                #[watch]
+                                set_title: model.message().title,
+                                #[watch]
+                                set_description: Some(model.message().text),
                             },
 
-                            // Adds scroll bars when its content is too big.
-                            gtk::ScrolledWindow {
-                                set_vexpand: true,
-                                // Rounds the corners of what is inside too.
-                                set_overflow: gtk::Overflow::Hidden,
-                                add_css_class: "card",
+                            add_named[Some("files")] = &gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 12,
+                                set_margin_all: 18,
 
-                                // Only has widgets for the files on screen and just outside it, and reuses them when scrolling.
-                                #[local_ref]
-                                list -> gtk::ListView {
-                                    set_show_separators: true,
+                                gtk::Label {
+                                    set_xalign: 1.0,
+                                    set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                                    add_css_class: "dim-label",
+                                    #[watch]
+                                    set_label: &model.destination(),
+                                },
+
+                                // Adds scroll bars when its content is too big.
+                                gtk::ScrolledWindow {
+                                    set_vexpand: true,
+                                    // Rounds the corners of what is inside too.
+                                    set_overflow: gtk::Overflow::Hidden,
+                                    add_css_class: "card",
+
+                                    // Only has widgets for the files on screen and just outside it, and reuses them when scrolling.
+                                    #[local_ref]
+                                    list -> gtk::ListView {
+                                        set_show_separators: true,
+                                    },
                                 },
                             },
-                        },
 
-                        // Last, as the children have to be there first.
-                        #[watch]
-                        set_visible_child_name: model.view(),
+                            // Last, as the children have to be there first.
+                            #[watch]
+                            set_visible_child_name: model.view(),
+                        },
                     },
                 },
             },

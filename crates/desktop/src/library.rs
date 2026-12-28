@@ -256,127 +256,134 @@ impl Component for Library {
                 },
             },
 
-            add_top_bar = &gtk::ProgressBar {
-                // Makes it thin, without rounded ends.
-                add_css_class: "osd",
-                #[watch]
-                set_visible: model.activity.is_here(),
-                #[watch]
-                set_fraction: model.activity.fraction(),
-            },
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
 
-            // A line of text across the page.
-            add_top_bar = &adw::Banner {
-                add_css_class: "warning",
-                #[watch]
-                set_title: &unlocated_message(model.files.unlocated_files()),
-                #[watch]
-                set_revealed: model.files.unlocated_files() > 0,
-            },
-
-            // Tells its breakpoints how wide it is.
-            #[name = "bin"]
-            adw::BreakpointBin {
-                // Has to be given, as the breakpoints decide what fits in it.
-                set_size_request: (320, 240),
-
-                // Content with a panel at one side, which can be hidden.
-                #[wrap(Some)]
-                #[name = "split"]
-                set_child = &adw::OverlaySplitView {
-                    set_sidebar_position: gtk::PackType::End,
-                    set_min_sidebar_width: 280.0,
-                    set_max_sidebar_width: 340.0,
-                    set_sidebar: Some(model.details.widget()),
-                    // The panel is there for as long as anything is selected.
+                // These aren't top bars, as the header bar gets lower if there is more than one.
+                gtk::ProgressBar {
+                    // Makes it thin, without rounded ends.
+                    add_css_class: "osd",
                     #[watch]
-                    set_show_sidebar: model.has_selection(),
-                    // On top of the files, it can also be hidden by clicking beside it.
-                    connect_show_sidebar_notify[sender] => move |split| {
-                        if !split.shows_sidebar() {
-                            sender.input(Input::Unselect);
-                        }
-                    },
+                    set_visible: model.activity.is_here(),
+                    #[watch]
+                    set_fraction: model.activity.fraction(),
+                },
 
+                // A line of text across the page.
+                adw::Banner {
+                    add_css_class: "warning",
+                    #[watch]
+                    set_title: &unlocated_message(model.files.unlocated_files()),
+                    #[watch]
+                    set_revealed: model.files.unlocated_files() > 0,
+                },
+
+                // Tells its breakpoints how wide it is.
+                #[name = "bin"]
+                adw::BreakpointBin {
+                    set_vexpand: true,
+                    // Has to be given, as the breakpoints decide what fits in it.
+                    set_size_request: (320, 240),
+
+                    // Content with a panel at one side, which can be hidden.
                     #[wrap(Some)]
-                    set_content = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
+                    #[name = "split"]
+                    set_child = &adw::OverlaySplitView {
+                        set_sidebar_position: gtk::PackType::End,
+                        set_min_sidebar_width: 280.0,
+                        set_max_sidebar_width: 340.0,
+                        set_sidebar: Some(model.details.widget()),
+                        // The panel is there for as long as anything is selected.
+                        #[watch]
+                        set_show_sidebar: model.has_selection(),
+                        // On top of the files, it can also be hidden by clicking beside it.
+                        connect_show_sidebar_notify[sender] => move |split| {
+                            if !split.shows_sidebar() {
+                                sender.input(Input::Unselect);
+                            }
+                        },
 
-                        // Has a widget at either end.
-                        gtk::CenterBox {
-                            set_margin_top: 6,
-                            set_margin_start: 18,
-                            set_margin_end: 12,
-                            #[watch]
-                            set_visible: !model.files.is_empty(),
+                        #[wrap(Some)]
+                        set_content = &gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
 
-                            // The day of the photos at the top of the grid. Changed as it scrolls.
-                            #[wrap(Some)]
-                            #[name = "day_label"]
-                            set_start_widget = &gtk::Label {
-                                add_css_class: "heading",
+                            // Has a widget at either end.
+                            gtk::CenterBox {
+                                set_margin_top: 12,
+                                set_margin_start: 18,
+                                set_margin_end: 12,
+                            set_margin_bottom: 6,
+                                #[watch]
+                                set_visible: !model.files.is_empty(),
+
+                                // The day of the photos at the top of the grid. Changed as it scrolls.
+                                #[wrap(Some)]
+                                #[name = "day_label"]
+                                set_start_widget = &gtk::Label {
+                                    add_css_class: "heading",
+                                    #[watch]
+                                    set_visible: !model.shows_nothing(),
+                                },
+
+                                #[wrap(Some)]
+                                set_end_widget = &adw::ToggleGroup {
+                                    add_css_class: "filters",
+                                    // Without a background of its own.
+                                    add_css_class: "flat",
+                                    add = adw::Toggle {
+                                        set_name: Some(Kinds::All.name()),
+                                        set_label: Some("All"),
+                                    },
+                                    add = adw::Toggle {
+                                        set_name: Some(Kinds::Photos.name()),
+                                        set_label: Some("Photos"),
+                                    },
+                                    add = adw::Toggle {
+                                        set_name: Some(Kinds::Videos.name()),
+                                        set_label: Some("Videos"),
+                                    },
+                                    #[watch]
+                                    #[block_signal(kinds_chosen)]
+                                    set_active_name: Some(model.kinds.get().name()),
+                                    connect_active_name_notify[sender] => move |group| {
+                                        let name = group.active_name();
+                                        if let Some(kinds) = name.and_then(|name| Kinds::from_name(&name)) {
+                                            sender.input(Input::Kinds(kinds));
+                                        }
+                                    } @kinds_chosen,
+                                },
+                            },
+
+                            adw::StatusPage {
+                                set_hexpand: true,
+                                set_vexpand: true,
+                                #[watch]
+                                set_visible: model.shows_nothing(),
+                                #[watch]
+                                set_icon_name: Some(model.message().icon),
+                                #[watch]
+                                set_title: model.message().title,
+                                #[watch]
+                                set_description: Some(model.message().text),
+                            },
+
+                            #[name = "scroller"]
+                            gtk::ScrolledWindow {
+                                set_hexpand: true,
+                                set_vexpand: true,
                                 #[watch]
                                 set_visible: !model.shows_nothing(),
-                            },
 
-                            #[wrap(Some)]
-                            set_end_widget = &adw::ToggleGroup {
-                                add_css_class: "filters",
-                                // Without a background of its own.
-                                add_css_class: "flat",
-                                add = adw::Toggle {
-                                    set_name: Some(Kinds::All.name()),
-                                    set_label: Some("All"),
+                                // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
+                                #[local_ref]
+                                grid -> gtk::GridView {
+                                    set_margin_all: 6,
+                                    // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
+                                    // fit, so a higher limit uses more memory.
+                                    set_max_columns: 14,
+                                    // Makes the rows as high as the tiles want to be, rather than as low as they can be.
+                                    set_vscroll_policy: gtk::ScrollablePolicy::Natural,
                                 },
-                                add = adw::Toggle {
-                                    set_name: Some(Kinds::Photos.name()),
-                                    set_label: Some("Photos"),
-                                },
-                                add = adw::Toggle {
-                                    set_name: Some(Kinds::Videos.name()),
-                                    set_label: Some("Videos"),
-                                },
-                                #[watch]
-                                #[block_signal(kinds_chosen)]
-                                set_active_name: Some(model.kinds.get().name()),
-                                connect_active_name_notify[sender] => move |group| {
-                                    let name = group.active_name();
-                                    if let Some(kinds) = name.and_then(|name| Kinds::from_name(&name)) {
-                                        sender.input(Input::Kinds(kinds));
-                                    }
-                                } @kinds_chosen,
-                            },
-                        },
-
-                        adw::StatusPage {
-                            set_hexpand: true,
-                            set_vexpand: true,
-                            #[watch]
-                            set_visible: model.shows_nothing(),
-                            #[watch]
-                            set_icon_name: Some(model.message().icon),
-                            #[watch]
-                            set_title: model.message().title,
-                            #[watch]
-                            set_description: Some(model.message().text),
-                        },
-
-                        #[name = "scroller"]
-                        gtk::ScrolledWindow {
-                            set_hexpand: true,
-                            set_vexpand: true,
-                            #[watch]
-                            set_visible: !model.shows_nothing(),
-
-                            // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
-                            #[local_ref]
-                            grid -> gtk::GridView {
-                                set_margin_all: 6,
-                                // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
-                                // fit, so a higher limit uses more memory.
-                                set_max_columns: 14,
-                                // Makes the rows as high as the tiles want to be, rather than as low as they can be.
-                                set_vscroll_policy: gtk::ScrollablePolicy::Natural,
                             },
                         },
                     },
