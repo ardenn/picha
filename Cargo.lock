@@ -1940,6 +1940,7 @@ dependencies = [
  "clap",
  "directories",
  "glib-build-tools",
+ "image",
  "jiff",
  "picha-core",
  "relm4",

@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 glib-build-tools.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 tempfile.workspace = true
 
 [lints]

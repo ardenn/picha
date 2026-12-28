@@ -1,6 +1,10 @@
 //! The dialog to correct when photos were taken.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use adw::{glib, prelude::*};
 use jiff::{
@@ -12,6 +16,7 @@ use picha_core::{
     config::{self, Config, ConfigError},
     edit::{self, Change, EditError, Editable, PlannedEdit, Taken},
     exiftool::Exiftool,
+    media::MediaKind,
     scan::MediaFile,
 };
 use relm4::{
@@ -26,10 +31,12 @@ use crate::{
     toast,
 };
 
-/// How the time on a clock in a photo is typed.
-const CLOCK_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
-/// The longest side of the photo of a clock, in pixels.
-const CLOCK_SIDE: u32 = 900;
+/// How a time is typed.
+const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+/// The longest side of the picture of the chosen photo, in pixels. Enough to read a clock in it.
+const PREVIEW_SIDE: u32 = 900;
+/// The longest shift, a hundred years, which covers a clock that was never set.
+const MAX_HOURS: i32 = 876_000;
 /// The offsets from UTC that are in use somewhere, in minutes.
 const OFFSETS: [i32; 38] = [
     -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -150, -120, -60, 0, 60,
@@ -50,11 +57,13 @@ pub struct ShiftTime {
     mode: Mode,
     /// Hours, minutes and seconds. Each can be negative.
     shift: [i32; 3],
-    /// The photo of a clock, as a position in `files`.
-    clock_photo: usize,
-    clock_preview: Option<adw::gdk::Texture>,
-    /// What the clock in it said, as typed.
-    clock: String,
+    /// The photo to type the correct time for, as a position in `files`.
+    photo: usize,
+    preview: Option<adw::gdk::Texture>,
+    /// Its correct time, as typed. Follows `shift`, and the other way round.
+    time: String,
+    /// Set while the shift and the time are made to follow each other, as that isn't the user changing them.
+    is_following: Rc<Cell<bool>>,
     /// A position in `OFFSETS`.
     offset: usize,
     /// Whether to suggest the same shift next time.
@@ -76,22 +85,20 @@ pub struct Init {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    ShiftBy,
-    ClockPhoto,
+    Shift,
     TimeZone,
 }
 
 impl Mode {
     fn name(self) -> &'static str {
         match self {
-            Self::ShiftBy => "shift-by",
-            Self::ClockPhoto => "clock-photo",
+            Self::Shift => "shift",
             Self::TimeZone => "time-zone",
         }
     }
 
     fn from_name(name: &str) -> Option<Self> {
-        [Self::ShiftBy, Self::ClockPhoto, Self::TimeZone]
+        [Self::Shift, Self::TimeZone]
             .into_iter()
             .find(|mode| mode.name() == name)
     }
@@ -102,10 +109,11 @@ pub enum Input {
     Mode(Mode),
     /// The hours, minutes or seconds were changed.
     Shift(usize, i32),
-    /// Another photo of a clock was chosen.
-    ClockPhoto(usize),
-    ClockPreview(usize, adw::gdk::Texture),
-    Clock(String),
+    /// Another photo was chosen to type the correct time for.
+    Photo(usize),
+    Preview(usize, adw::gdk::Texture),
+    /// The correct time was typed.
+    Time(String),
     Offset(usize),
     Remember(bool),
     Review,
@@ -139,7 +147,7 @@ impl Component for ShiftTime {
         adw::Dialog {
             set_title: "Shift Time",
             set_content_width: 480,
-            set_content_height: 640,
+            set_content_height: 720,
 
             #[wrap(Some)]
             set_child = &adw::ToolbarView {
@@ -168,18 +176,15 @@ impl Component for ShiftTime {
                 },
 
                 add_top_bar = &adw::ToggleGroup {
+                    set_margin_top: 6,
                     set_margin_start: 20,
                     set_margin_end: 20,
                     set_margin_bottom: 6,
                     // Makes the buttons equally wide.
                     set_homogeneous: true,
                     add = adw::Toggle {
-                        set_name: Some(Mode::ShiftBy.name()),
-                        set_label: Some("Shift By"),
-                    },
-                    add = adw::Toggle {
-                        set_name: Some(Mode::ClockPhoto.name()),
-                        set_label: Some("From Clock Photo"),
+                        set_name: Some(Mode::Shift.name()),
+                        set_label: Some("Shift Time"),
                     },
                     add = adw::Toggle {
                         set_name: Some(Mode::TimeZone.name()),
@@ -198,64 +203,93 @@ impl Component for ShiftTime {
                     // A titled list of rows, drawn as one rounded box.
                     add = &adw::PreferencesGroup {
                         set_title: "Shift",
+                        set_description: Some(
+                            "For when the camera's clock was wrong. All selected files move by this much. Use minus if \
+                             the clock was fast."
+                        ),
                         #[watch]
-                        set_visible: model.mode == Mode::ShiftBy,
+                        set_visible: model.mode == Mode::Shift,
 
-                        // A row with a number, and buttons to change it. Enough hours for a clock that is ten years off.
+                        // A row with a number, and buttons to change it.
                         #[name = "hours"]
-                        adw::SpinRow::with_range(-87_600.0, 87_600.0, 1.0) {
+                        adw::SpinRow::with_range(-f64::from(MAX_HOURS), f64::from(MAX_HOURS), 1.0) {
                             set_title: "Hours",
-                            connect_value_notify[sender] => move |row| {
-                                sender.input(Input::Shift(0, whole(row.value())));
+                            // Otherwise it starts at the lowest value.
+                            set_value: 0.0,
+                            connect_value_notify[sender, is_following = model.is_following.clone()] => move |row| {
+                                if !is_following.get() {
+                                    sender.input(Input::Shift(0, whole(row.value())));
+                                }
                             },
                         },
                         #[name = "minutes"]
                         adw::SpinRow::with_range(-59.0, 59.0, 1.0) {
                             set_title: "Minutes",
-                            connect_value_notify[sender] => move |row| {
-                                sender.input(Input::Shift(1, whole(row.value())));
+                            // Otherwise it starts at the lowest value.
+                            set_value: 0.0,
+                            connect_value_notify[sender, is_following = model.is_following.clone()] => move |row| {
+                                if !is_following.get() {
+                                    sender.input(Input::Shift(1, whole(row.value())));
+                                }
                             },
                         },
                         #[name = "seconds"]
                         adw::SpinRow::with_range(-59.0, 59.0, 1.0) {
                             set_title: "Seconds",
-                            connect_value_notify[sender] => move |row| {
-                                sender.input(Input::Shift(2, whole(row.value())));
+                            // Otherwise it starts at the lowest value.
+                            set_value: 0.0,
+                            connect_value_notify[sender, is_following = model.is_following.clone()] => move |row| {
+                                if !is_following.get() {
+                                    sender.input(Input::Shift(2, whole(row.value())));
+                                }
                             },
                         },
                     },
 
                     add = &adw::PreferencesGroup {
-                        set_title: "Photo of a Clock",
-                        set_description: Some("Type what the clock in it says, and the others are corrected by as much."),
+                        set_title: "Or Type the Correct Time",
                         #[watch]
-                        set_visible: model.mode == Mode::ClockPhoto,
+                        set_description: Some(if model.count > 1 {
+                            "If you know when one of them was really taken, choose it and type that time. The shift above \
+                             follows."
+                        } else {
+                            "If you know when it was really taken, type that time. The shift above follows."
+                        }),
+                        #[watch]
+                        set_visible: model.mode == Mode::Shift && model.end(End::First).is_some(),
 
                         gtk::Picture {
-                            set_height_request: 220,
+                            set_height_request: 180,
                             set_margin_bottom: 12,
                             set_content_fit: gtk::ContentFit::Contain,
+                            set_visible: model.count > 1,
                             #[watch]
-                            set_paintable: model.clock_preview.as_ref(),
+                            set_paintable: model.preview.as_ref(),
                         },
                         // A row that opens a list to choose from.
                         adw::ComboRow {
-                            set_title: "Photo",
+                            set_title: "File",
+                            set_visible: model.count > 1,
                             set_model: Some(&model.names),
                             connect_selected_notify[sender] => move |row| {
                                 if let Ok(index) = usize::try_from(row.selected()) {
-                                    sender.input(Input::ClockPhoto(index));
+                                    sender.input(Input::Photo(index));
                                 }
                             },
                         },
                         // A list row that is a text field, with its title as the label.
-                        #[name = "clock_entry"]
+                        #[name = "time_entry"]
                         adw::EntryRow {
-                            set_title: "Time on the Clock",
+                            set_title: "Correct Time (YYYY-MM-DD HH:MM:SS)",
+                            // One that doesn't say when it was taken can't be compared with the correct time.
                             #[watch]
-                            set_class_active: ("error", model.is_clock_wrong()),
-                            connect_changed[sender] => move |row| {
-                                sender.input(Input::Clock(row.text().into()));
+                            set_sensitive: model.photo_time().is_some(),
+                            #[watch]
+                            set_class_active: ("error", model.is_time_wrong()),
+                            connect_changed[sender, is_following = model.is_following.clone()] => move |row| {
+                                if !is_following.get() {
+                                    sender.input(Input::Time(row.text().into()));
+                                }
                             },
                         },
                     },
@@ -263,7 +297,8 @@ impl Component for ShiftTime {
                     add = &adw::PreferencesGroup {
                         set_title: "Time Zone",
                         set_description: Some(
-                            "Records which time zone the camera's clock was set to. The time itself stays the same."
+                            "For when the time is right, but its time zone is missing or wrong. Only the zone is recorded, and the \
+                             time stays the same."
                         ),
                         #[watch]
                         set_visible: model.mode == Mode::TimeZone,
@@ -291,7 +326,8 @@ impl Component for ShiftTime {
                         adw::ActionRow {
                             // Otherwise an `&` in a name would be read as markup.
                             set_use_markup: false,
-                            set_title: "First",
+                            #[watch]
+                            set_title: model.end_title(End::First),
                             #[watch]
                             set_subtitle: &model.end_name(End::First),
                             add_suffix = &gtk::Label {
@@ -303,7 +339,8 @@ impl Component for ShiftTime {
                         },
                         adw::ActionRow {
                             set_use_markup: false,
-                            set_title: "Last",
+                            #[watch]
+                            set_title: model.end_title(End::Last),
                             #[watch]
                             set_visible: model.count > 1,
                             #[watch]
@@ -352,11 +389,12 @@ impl Component for ShiftTime {
             files: None,
             paired: Vec::new(),
             count: init.files.len(),
-            mode: Mode::ShiftBy,
+            mode: Mode::Shift,
             shift: [0; 3],
-            clock_photo: 0,
-            clock_preview: None,
-            clock: String::new(),
+            photo: 0,
+            preview: None,
+            time: String::new(),
+            is_following: Rc::default(),
             offset: offset_index(Offset::UTC),
             remembers: false,
             names: gtk::StringList::default(),
@@ -383,28 +421,29 @@ impl Component for ShiftTime {
         root: &Self::Root,
     ) {
         match input {
-            Input::Mode(mode) => {
-                self.mode = mode;
-                // Only read once it is needed.
-                if mode == Mode::ClockPhoto && self.clock_preview.is_none() {
-                    self.load_clock(widgets, &sender);
-                }
+            Input::Mode(mode) => self.mode = mode,
+            Input::Shift(unit, value) => {
+                self.shift[unit] = value;
+                self.show_time(widgets);
             }
-            Input::Shift(unit, value) => self.shift[unit] = value,
-            Input::ClockPhoto(index) => {
+            Input::Photo(index) => {
                 // Also sent when the list is filled.
-                if self.clock_photo != index {
-                    self.clock_photo = index;
-                    self.clock_preview = None;
-                    self.load_clock(widgets, &sender);
+                if self.photo != index {
+                    self.photo = index;
+                    self.preview = None;
+                    self.show_time(widgets);
+                    self.load_preview(&sender);
                 }
             }
             // Another one can have been chosen in the meantime.
-            Input::ClockPreview(index, preview) if index == self.clock_photo => {
-                self.clock_preview = Some(preview);
+            Input::Preview(index, preview) if index == self.photo => self.preview = Some(preview),
+            Input::Preview(..) => {}
+            Input::Time(text) => {
+                self.time = text;
+                if let Some(shift) = self.typed_shift() {
+                    self.show_shift(shift, widgets);
+                }
             }
-            Input::ClockPreview(..) => {}
-            Input::Clock(text) => self.clock = text,
             Input::Offset(index) => self.offset = index,
             Input::Remember(remembers) => self.remembers = remembers,
             Input::Review => self.open_review(&sender, root),
@@ -445,8 +484,9 @@ impl Component for ShiftTime {
                 self.files = Some(files);
                 self.paired = paired;
                 self.suggest_shift(widgets);
-                if self.mode == Mode::ClockPhoto {
-                    self.load_clock(widgets, &sender);
+                self.show_time(widgets);
+                if self.count > 1 {
+                    self.load_preview(&sender);
                 }
             }
             Err(error) => {
@@ -479,7 +519,7 @@ impl ShiftTime {
     }
 
     /// Starts with the shift that was saved for the camera, if any.
-    fn suggest_shift(&self, widgets: &ShiftTimeWidgets) {
+    fn suggest_shift(&mut self, widgets: &ShiftTimeWidgets) {
         let config = config::default_path().and_then(|path| Config::load(&path));
         // A problem with the settings is reported when the window opens.
         let (Ok(config), Some(camera)) = (config, self.camera()) else {
@@ -490,9 +530,7 @@ impl ShiftTime {
         if let Some(Ok(seconds)) = saved
             && self.shift == [0; 3]
         {
-            widgets.hours.set_value(f64::from(seconds / 3600));
-            widgets.minutes.set_value(f64::from(seconds / 60 % 60));
-            widgets.seconds.set_value(f64::from(seconds % 60));
+            self.show_shift(parts(seconds), widgets);
         }
     }
 
@@ -508,16 +546,9 @@ impl ShiftTime {
     /// The change that is set up now, or `None` if that isn't clear.
     fn change(&self) -> Option<Change> {
         match self.mode {
-            Mode::ShiftBy => {
-                let [hours, minutes, seconds] = self.shift.map(i64::from);
-                let seconds = hours * 3600 + minutes * 60 + seconds;
-                Some(Change::ShiftTime(SignedDuration::from_secs(seconds)))
-            }
-            Mode::ClockPhoto => {
-                let taken = self.clock_file()?.taken().time?;
-                let shift = shift_to_clock(taken, clock_time(&self.clock)?);
-                Some(Change::ShiftTime(shift))
-            }
+            // It isn't clear which of the two is meant.
+            Mode::Shift if self.is_time_wrong() => None,
+            Mode::Shift => Some(Change::ShiftTime(duration(self.shift))),
             Mode::TimeZone => Some(Change::SetTimeZone(offset_at(self.offset)?)),
         }
     }
@@ -534,32 +565,59 @@ impl ShiftTime {
                 .any(|file| !file.plan(change).tags.is_empty())
     }
 
-    fn clock_file(&self) -> Option<&Editable> {
-        self.files.as_ref()?.get(self.clock_photo)
+    /// When the chosen photo was taken, by its camera.
+    fn photo_time(&self) -> Option<DateTime> {
+        self.files.as_ref()?.get(self.photo)?.taken().time
     }
 
-    /// Something was typed that isn't a time.
-    fn is_clock_wrong(&self) -> bool {
-        !self.clock.is_empty() && clock_time(&self.clock).is_none()
+    /// The shift that gives the chosen photo the time that was typed. `None` if that isn't a time, or is too far off.
+    fn typed_shift(&self) -> Option<[i32; 3]> {
+        let shift = shift_to(self.photo_time()?, parse_time(&self.time)?);
+        let shift = parts(i32::try_from(shift.as_secs()).ok()?);
+        (shift[0].abs() <= MAX_HOURS).then_some(shift)
     }
 
-    /// Shows the photo of a clock, and starts with the time that the camera gave it.
-    fn load_clock(&self, widgets: &ShiftTimeWidgets, sender: &ComponentSender<Self>) {
-        let Some(file) = self.clock_file() else {
+    fn is_time_wrong(&self) -> bool {
+        self.photo_time().is_some() && self.typed_shift().is_none()
+    }
+
+    /// Changes the shift, and shows it.
+    fn show_shift(&mut self, shift: [i32; 3], widgets: &ShiftTimeWidgets) {
+        self.shift = shift;
+        self.is_following.set(true);
+        for (row, value) in [&widgets.hours, &widgets.minutes, &widgets.seconds]
+            .into_iter()
+            .zip(shift)
+        {
+            row.set_value(f64::from(value));
+        }
+        self.is_following.set(false);
+    }
+
+    /// Shows the time that the chosen photo gets with this shift.
+    fn show_time(&mut self, widgets: &ShiftTimeWidgets) {
+        let time = self
+            .photo_time()
+            .and_then(|time| time.checked_add(duration(self.shift)).ok());
+        self.time = time.map_or_else(String::new, |time| time.strftime(TIME_FORMAT).to_string());
+        self.is_following.set(true);
+        widgets.time_entry.set_text(&self.time);
+        self.is_following.set(false);
+    }
+
+    fn load_preview(&self, sender: &ComponentSender<Self>) {
+        let index = self.photo;
+        let Some(file) = self.files.as_ref().and_then(|files| files.get(index)) else {
             return;
         };
-        let time = file.taken().time;
-        let text = time.map(|time| time.strftime(CLOCK_FORMAT).to_string());
-        widgets.clock_entry.set_text(&text.unwrap_or_default());
-
-        let (index, path) = (self.clock_photo, file.file.path.clone());
+        let path = file.file.path.clone();
         let sender = sender.clone();
         glib::spawn_future_local(async move {
             let preview =
-                adw::gio::spawn_blocking(move || details::load_preview(&path, CLOCK_SIDE));
+                adw::gio::spawn_blocking(move || details::load_preview(&path, PREVIEW_SIDE));
             // The outer result is an error if the thread panicked.
             if let Ok(Some(preview)) = preview.await {
-                sender.input(Input::ClockPreview(index, preview));
+                sender.input(Input::Preview(index, preview));
             }
         });
     }
@@ -573,6 +631,18 @@ impl ShiftTime {
         match end {
             End::First => files.next(),
             End::Last => files.next_back(),
+        }
+    }
+
+    fn end_title(&self, end: End) -> &'static str {
+        let is_video = |file: &Editable| file.file.kind == MediaKind::Video;
+        match (end, self.end(end).is_some_and(is_video)) {
+            (_, false) if self.count == 1 => "Photo",
+            (_, true) if self.count == 1 => "Video",
+            (End::First, false) => "First Photo",
+            (End::First, true) => "First Video",
+            (End::Last, false) => "Last Photo",
+            (End::Last, true) => "Last Video",
         }
     }
 
@@ -665,15 +735,25 @@ pub fn write_taken(taken: Taken) -> String {
     }
 }
 
-fn clock_time(text: &str) -> Option<DateTime> {
-    DateTime::strptime(CLOCK_FORMAT, text.trim()).ok()
+fn parse_time(text: &str) -> Option<DateTime> {
+    DateTime::strptime(TIME_FORMAT, text.trim()).ok()
 }
 
-/// How far a camera that wrote `taken` was behind a clock. The clock is only read to the second, so any fraction of
-/// `taken` doesn't count.
-fn shift_to_clock(taken: DateTime, clock: DateTime) -> SignedDuration {
-    let shift = clock.duration_since(taken).as_nanos() + i128::from(taken.subsec_nanosecond());
+/// How far to move `taken` to get to `correct`. That is only typed to the second, so any fraction of `taken` doesn't count.
+fn shift_to(taken: DateTime, correct: DateTime) -> SignedDuration {
+    let shift = correct.duration_since(taken).as_nanos() + i128::from(taken.subsec_nanosecond());
     SignedDuration::from_nanos_i128(shift)
+}
+
+/// Splits seconds into hours, minutes and seconds, each with the same sign.
+fn parts(seconds: i32) -> [i32; 3] {
+    [seconds / 3600, seconds / 60 % 60, seconds % 60]
+}
+
+/// The opposite of `parts`. The signs can also differ, as in an hour less two minutes.
+fn duration(shift: [i32; 3]) -> SignedDuration {
+    let [hours, minutes, seconds] = shift.map(i64::from);
+    SignedDuration::from_secs(hours * 3600 + minutes * 60 + seconds)
 }
 
 /// The value that all of these have, if they have the same one.
@@ -747,20 +827,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_time_on_a_clock() {
+    fn reads_a_typed_time() {
         let time = date(2026, 10, 11).at(9, 42, 17, 0);
-        assert_eq!(clock_time(" 2026-10-11 09:42:17 "), Some(time));
-        assert_eq!(clock_time("09:42"), None);
-        assert_eq!(clock_time("2026-13-11 09:42:17"), None);
+        assert_eq!(parse_time(" 2026-10-11 09:42:17 "), Some(time));
+        assert_eq!(parse_time("09:42"), None);
+        assert_eq!(parse_time("2026-13-11 09:42:17"), None);
     }
 
     #[test]
-    fn ignores_fractions_of_a_second_in_a_clock_photo() {
-        let clock = date(2026, 10, 11).at(9, 42, 17, 0);
+    fn ignores_fractions_of_a_second() {
+        let correct = date(2026, 10, 11).at(9, 42, 17, 0);
         let taken = |second, fraction| date(2026, 10, 11).at(9, 42, second, fraction);
-        assert!(shift_to_clock(taken(17, 530_000_000), clock).is_zero());
+        assert!(shift_to(taken(17, 530_000_000), correct).is_zero());
         assert_eq!(
-            shift_to_clock(taken(54, 530_000_000), clock),
+            shift_to(taken(54, 530_000_000), correct),
             SignedDuration::from_secs(-37)
         );
     }
@@ -791,5 +871,85 @@ mod tests {
         assert_eq!(write_taken(taken), "11 Oct 2026, 09:42:17");
         taken.offset = Some(Offset::from_seconds(3 * 3600).unwrap());
         assert_eq!(write_taken(taken), "11 Oct 2026, 09:42:17 UTC+03:00");
+    }
+
+    #[test]
+    fn splits_a_shift_and_adds_it_up() {
+        assert_eq!(parts(-3637), [-1, 0, -37]);
+        for seconds in [-90_061, -37, 0, 59, 5400] {
+            assert_eq!(duration(parts(seconds)).as_secs(), i64::from(seconds));
+        }
+        assert_eq!(duration([1, -2, 0]).as_secs(), 3480);
+    }
+
+    /// Makes the dialog without opening it.
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn the_shift_and_the_correct_time_follow_each_other() {
+        adw::init().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.jpg");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        let written = std::process::Command::new("exiftool")
+            .args([
+                "-q",
+                "-overwrite_original",
+                "-DateTimeOriginal=2026:10:03 14:45:12",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(written.success());
+
+        let (exiftool, serve) = Exiftool::new();
+        relm4::spawn(serve);
+        let dialog = ShiftTime::builder()
+            .launch(Init {
+                folder: folder.path().to_owned(),
+                exiftool,
+                thumbnails: Thumbnails::new(),
+                files: picha_core::library::list(folder.path()),
+                paired: Vec::new(),
+            })
+            .detach();
+        // Lets the messages through until this holds.
+        let wait_for = |what: &str, holds: &dyn Fn(&ShiftTime, &ShiftTimeWidgets) -> bool| {
+            let start = std::time::Instant::now();
+            loop {
+                glib::MainContext::default().iteration(false);
+                let parts = dialog.state().get();
+                if holds(&parts.model, &parts.widgets) {
+                    return;
+                }
+                let (shift, time) = (parts.model.shift, &parts.model.time);
+                assert!(start.elapsed().as_secs() < 10, "{what}: {shift:?} {time}");
+            }
+        };
+        let row = |get: fn(&ShiftTimeWidgets) -> adw::SpinRow| get(&dialog.state().get().widgets);
+        let hours = row(|widgets| widgets.hours.clone());
+        let seconds = row(|widgets| widgets.seconds.clone());
+        let entry = dialog.state().get().widgets.time_entry.clone();
+
+        wait_for("starts at zero", &|model, widgets| {
+            widgets.time_entry.text() == "2026-10-03 14:45:12"
+                && widgets.hours.value() == 0.0
+                && widgets.minutes.value() == 0.0
+                && widgets.seconds.value() == 0.0
+                && !model.can_review()
+        });
+        hours.set_value(1.0);
+        wait_for("the time follows", &|model, widgets| {
+            widgets.time_entry.text() == "2026-10-03 15:45:12" && model.can_review()
+        });
+        entry.set_text("2026-10-03 14:44:35");
+        wait_for("the shift follows", &|model, widgets| {
+            model.shift == [0, 0, -37]
+                && widgets.hours.value() == 0.0
+                && whole(seconds.value()) == -37
+        });
+        entry.set_text("yesterday");
+        wait_for("a wrong time", &|model, _| {
+            model.is_time_wrong() && !model.can_review()
+        });
     }
 }
