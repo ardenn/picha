@@ -64,11 +64,16 @@ pub const MAX_CONCURRENCY: u8 = 10;
 pub struct UploadConfig {
     /// How many files to upload at once, as written in the file. [`Self::concurrency`] keeps it within limits.
     pub concurrency: u8,
+    /// Whether to keep the computer from going to sleep by itself during an upload.
+    pub keep_awake: bool,
 }
 
 impl Default for UploadConfig {
     fn default() -> Self {
-        Self { concurrency: 3 }
+        Self {
+            concurrency: 3,
+            keep_awake: true,
+        }
     }
 }
 

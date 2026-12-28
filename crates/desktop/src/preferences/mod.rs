@@ -62,6 +62,7 @@ pub enum Input {
     RemoveServer(ServerId),
     /// How many files to upload at once.
     Concurrency(u32),
+    KeepAwake(bool),
     /// A change in one of the tabs with a component of their own couldn't be saved.
     NotSaved(ConfigError),
 }
@@ -142,6 +143,17 @@ impl Component for Preferences {
                         connect_value_notify[sender] => move |row| {
                             sender.input(Input::Concurrency(whole(row.value())));
                         } @concurrency_changed,
+                    },
+
+                    // A row with a switch.
+                    adw::SwitchRow {
+                        set_title: "Keep Computer Awake While Uploading",
+                        #[watch]
+                        #[block_signal(keep_awake_changed)]
+                        set_active: model.upload.keep_awake,
+                        connect_active_notify[sender] => move |row| {
+                            sender.input(Input::KeepAwake(row.is_active()));
+                        } @keep_awake_changed,
                     },
                 },
 
@@ -275,6 +287,9 @@ impl Component for Preferences {
             Input::Concurrency(concurrency) => {
                 let concurrency = u8::try_from(concurrency).unwrap_or(config::MAX_CONCURRENCY);
                 self.change_uploads(root, |upload| upload.concurrency = concurrency);
+            }
+            Input::KeepAwake(keep_awake) => {
+                self.change_uploads(root, |upload| upload.keep_awake = keep_awake);
             }
             Input::NotSaved(error) => show_error(root, error),
             Input::RemoveServer(id) => sender.oneshot_command(async move {

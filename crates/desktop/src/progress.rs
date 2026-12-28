@@ -396,7 +396,7 @@ fn attempted(event: &SyncEvent) -> Option<&Path> {
 }
 
 /// Starts a sentence with this text.
-fn capitalised(text: &str) -> String {
+pub fn capitalised(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()

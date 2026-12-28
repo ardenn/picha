@@ -1,6 +1,10 @@
 //! The main window.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use adw::{gio, glib, prelude::*};
 use jiff::ZonedDateTime;
@@ -32,7 +36,7 @@ use crate::{
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
     preferences::{self, Preferences, Settings},
-    progress::{Activity, FIRST_STATUS},
+    progress::{Activity, FIRST_STATUS, capitalised},
     server_form::{self, ServerForm},
     source_page::{self, After, SourcePage},
     sources::{self, SourceRow},
@@ -44,6 +48,8 @@ use crate::{
 const LIBRARY_ROW: i32 = 0;
 /// As with `LIBRARY_ROW`.
 const HISTORY_ROW: i32 = 1;
+/// Tells the desktop's notification about uploads apart from others.
+const UPLOAD_NOTIFICATION: &str = "upload";
 
 pub struct App {
     /// On the welcome screen, which is shown instead of the rest while there is no server set up.
@@ -101,6 +107,12 @@ pub struct App {
     cancel: CancellationToken,
     /// Steers the last upload that was started.
     commands: Option<UnboundedSender<sync::Command>>,
+    /// Whether to keep the computer awake during the upload that is running.
+    keep_awake: bool,
+    /// Returned by GTK when it was asked to keep the computer awake. It is needed to end that.
+    awake_cookie: Option<u32>,
+    /// Whether closing the window needs a question first. Shared with the handler that decides that.
+    asks_to_close: Rc<Cell<bool>>,
     /// What the job that is running last said about itself.
     status: String,
     percent: u8,
@@ -273,6 +285,10 @@ pub enum Input {
     SwitchServer(ServerId),
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
+    /// The window is to be closed while files are being uploaded.
+    AskToClose,
+    /// Close the window, whatever is running.
+    Close,
     /// The row at this position in `App::pages_list` was selected.
     ShowPage(i32),
     /// Shows what is new in the library.
@@ -707,12 +723,16 @@ impl Component for App {
             job: None,
             cancel: CancellationToken::new(),
             commands: None,
+            keep_awake: false,
+            awake_cookie: None,
+            asks_to_close: Rc::default(),
             status: String::new(),
             percent: 0,
             toasts: adw::ToastOverlay::new(),
             sources_error: None,
             exiftool,
         };
+        hold_closing(&root, &sender, Rc::clone(&model.asks_to_close));
         model.look_up_server(&sender);
         load_sources(&sender);
         model.load_library();
@@ -741,7 +761,14 @@ impl Component for App {
                     self.look_up_server(&sender);
                 }
             }
+            Input::AskToClose => ask_to_close(&sender, root),
+            Input::Close => {
+                self.cancel.cancel();
+                self.asks_to_close.set(false);
+                root.close();
+            }
             Input::Focused => {
+                relm4::main_application().withdraw_notification(UPLOAD_NOTIFICATION);
                 load_sources(&sender);
                 self.load_library();
                 self.source_page.emit(source_page::Input::Reload);
@@ -827,7 +854,7 @@ impl Component for App {
         &mut self,
         message: CommandOutput,
         sender: ComponentSender<Self>,
-        _root: &Self::Root,
+        root: &Self::Root,
     ) {
         match message {
             CommandOutput::ServerLookup { number, .. } if number != self.latest_lookup => {}
@@ -889,13 +916,7 @@ impl Component for App {
                 self.load_library();
                 // The changes to uploaded files can't be undone any more.
                 self.history.emit(history::Input::Reload);
-                let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
-                if let Ok(summary) = &result
-                    && !has_failures
-                {
-                    toast::show(upload_message(summary));
-                }
-                self.end_job(Outcome::from(result), has_failures);
+                self.sync_ended(result, root);
             }
             CommandOutput::FramesTrashed(photos) if photos.is_empty() => {}
             CommandOutput::FramesTrashed(photos) => {
@@ -1300,6 +1321,9 @@ impl App {
         // Otherwise the import folder or server could be changed while it is in use.
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
+        let is_upload = matches!(job, Some(Job::Sync { .. }));
+        self.asks_to_close.set(is_upload);
+        self.stay_awake(is_upload && self.keep_awake);
         self.job = job;
         self.percent = 0;
         FIRST_STATUS.clone_into(&mut self.status);
@@ -1325,6 +1349,22 @@ impl App {
         self.cancel = CancellationToken::new();
     }
 
+    /// Keeps the computer from going to sleep by itself, or no longer does.
+    fn stay_awake(&mut self, is_needed: bool) {
+        let application = relm4::main_application();
+        if is_needed && self.awake_cookie.is_none() {
+            let cookie = application.inhibit(
+                application.active_window().as_ref(),
+                gtk::ApplicationInhibitFlags::SUSPEND,
+                Some("Uploading photos and videos"),
+            );
+            // 0 means that the desktop can't do this.
+            self.awake_cookie = (cookie != 0).then_some(cookie);
+        } else if !is_needed && let Some(cookie) = self.awake_cookie.take() {
+            application.uninhibit(cookie);
+        }
+    }
+
     fn stop_job(&self) {
         self.cancel.cancel();
         self.tell_running_job(job_row::Input::Stopping);
@@ -1345,6 +1385,12 @@ impl App {
             job_row::Output::Retry => self.retry(id, sender),
             job_row::Output::RetryFile(file) => self.retry_file(id, file, sender),
             job_row::Output::Steer(command) => {
+                match command {
+                    // It may stay paused for days.
+                    sync::Command::Pause => self.stay_awake(false),
+                    sync::Command::Resume => self.stay_awake(self.keep_awake),
+                    sync::Command::Retry(_) => {}
+                }
                 if let Some(commands) = &self.commands {
                     // Fails if the upload has just ended.
                     let _ = commands.send(command);
@@ -1400,6 +1446,23 @@ impl App {
         if uploads_next {
             self.library.emit(library::Input::UploadWhenLocated);
         }
+    }
+
+    fn sync_ended(
+        &mut self,
+        result: Result<sync::Summary, SyncError>,
+        window: &adw::ApplicationWindow,
+    ) {
+        if !window.is_active() {
+            notify_of_upload(&result);
+        }
+        let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
+        if let Ok(summary) = &result
+            && !has_failures
+        {
+            toast::show(upload_message(summary));
+        }
+        self.end_job(Outcome::from(result), has_failures);
     }
 
     fn edit_ended(
@@ -1567,9 +1630,11 @@ impl App {
             unlocated,
             only: only.clone(),
         };
+        let config = upload_config();
+        self.keep_awake = config.keep_awake;
         let options = sync::Options {
             unlocated,
-            concurrency: upload_config().concurrency(),
+            concurrency: config.concurrency(),
             only,
         };
         self.start_job(job, kind, sender);
@@ -1703,6 +1768,69 @@ fn edit_message(summary: &edit::Summary) -> String {
     }
 }
 
+/// Sends `Input::AskToClose` instead of closing the window, while `asks_to_close` says so.
+fn hold_closing(
+    window: &adw::ApplicationWindow,
+    sender: &ComponentSender<App>,
+    asks_to_close: Rc<Cell<bool>>,
+) {
+    let sender = sender.clone();
+    window.connect_close_request(move |_| {
+        if asks_to_close.get() {
+            sender.input(Input::AskToClose);
+            // Leaves the window open.
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+}
+
+/// Asks whether to close the window while files are being uploaded.
+fn ask_to_close(sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
+    // A short question with a button for each answer.
+    let question = adw::AlertDialog::new(
+        Some("Stop Uploading?"),
+        Some("Files that aren't finished will be uploaded from the start next time."),
+    );
+    question.add_responses(&[("stay", "Keep Uploading"), ("close", "Stop and Quit")]);
+    question.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+    question.set_default_response(Some("stay"));
+    question.set_close_response("stay");
+    let sender = sender.clone();
+    question.connect_response(Some("close"), move |_, _| sender.input(Input::Close));
+    question.present(Some(window));
+}
+
+/// Shows a notification of the desktop about an upload that ended, unless the user stopped it.
+fn notify_of_upload(result: &Result<sync::Summary, SyncError>) {
+    let Some((title, body)) = upload_notification(result) else {
+        return;
+    };
+    let notification = gio::Notification::new(title);
+    notification.set_body(Some(&body));
+    // Takes the place of an earlier one with the same ID. A click on it brings the window to the front.
+    relm4::main_application().send_notification(Some(UPLOAD_NOTIFICATION), &notification);
+}
+
+/// The title and text of that notification.
+fn upload_notification(
+    result: &Result<sync::Summary, SyncError>,
+) -> Option<(&'static str, String)> {
+    match result {
+        Ok(summary) if summary.is_cancelled => None,
+        Ok(summary) if summary.failed > 0 => {
+            let (uploaded, failed) = (summary.uploaded, summary.failed);
+            Some((
+                "Upload Finished",
+                format!("{uploaded} uploaded, {failed} failed"),
+            ))
+        }
+        Ok(summary) => Some(("Upload Finished", upload_message(summary))),
+        Err(error) => Some(("Upload Stopped", capitalised(&error.to_string()))),
+    }
+}
+
 /// Says how an upload went in which nothing failed.
 fn upload_message(summary: &sync::Summary) -> String {
     let uploaded = summary.uploaded;
@@ -1772,5 +1900,46 @@ fn trashed_message(photos: &[PathBuf]) -> String {
             format!("Moved {} to the trash", name.to_string_lossy())
         }
         _ => format!("Moved {} frames to the trash", photos.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notification_says_how_an_upload_went() {
+        let summary = sync::Summary {
+            uploaded: 3,
+            ..sync::Summary::default()
+        };
+        let body = |result| upload_notification(&result).map(|(_, body)| body);
+        assert_eq!(body(Ok(summary)).as_deref(), Some("3 uploaded"));
+        let failed = sync::Summary {
+            failed: 1,
+            ..summary
+        };
+        assert_eq!(body(Ok(failed)).as_deref(), Some("3 uploaded, 1 failed"));
+        let cancelled = sync::Summary {
+            is_cancelled: true,
+            ..summary
+        };
+        assert_eq!(body(Ok(cancelled)), None);
+    }
+
+    #[test]
+    fn an_upload_of_some_files_does_not_replace_one_of_others() {
+        let upload = |only: Option<&[&str]>| Job::Sync {
+            server: "home".parse().unwrap(),
+            unlocated: Unlocated::HoldBack,
+            only: only.map(|files| files.iter().map(PathBuf::from).collect()),
+        };
+        let (all, a, both) = (
+            upload(None),
+            upload(Some(&["a"])),
+            upload(Some(&["b", "a"])),
+        );
+        assert!(all.covers(&a) && both.covers(&a) && a.covers(&a));
+        assert!(!a.covers(&all) && !a.covers(&both));
     }
 }
