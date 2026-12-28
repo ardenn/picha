@@ -48,6 +48,10 @@ if [[ -d $imports ]]; then
 fi
 echo "  - Everything on the test server at $url"
 echo "  - Changes to the files in $tests/Fuji and $tests/GoPro"
+echo '    Files there without an original are kept as they are:'
+(cd "$tests" && find Fuji GoPro -type f | while read -r file; do
+  [[ -e .originals/$file ]] || echo "    $file"
+done)
 read -rp 'Type "reset" to go on: ' answer
 [[ $answer == reset ]] || fail 'Nothing was deleted.'
 
@@ -59,8 +63,8 @@ if [[ -d $imports ]]; then
   find "$imports" -mindepth 1 -delete
 fi
 for source in Fuji GoPro; do
-  rm -rf "${tests:?}/$source"
-  cp -r --reflink=auto --preserve=timestamps "$tests/.originals/$source" "$tests/$source"
+  # Deletes each file before replacing it, as the import folder can have the same one under another name.
+  cp -r --remove-destination --reflink=auto --preserve=timestamps "$tests/.originals/$source" "$tests/"
   chmod -R u+w "$tests/$source"
 done
 
