@@ -15,7 +15,7 @@ oo7 = "0.7.3"
 picha-core = { path = "crates/core" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 jiff = "1.1.1"
-relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_46"] }
+relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_48"] }
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
 rpassword = "8.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

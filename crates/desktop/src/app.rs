@@ -222,6 +222,11 @@ pub enum CommandOutput {
         result: Result<Connection, ConnectionError>,
     },
     Sources(Result<Vec<SourceRow>, DatabaseError>),
+    /// How many files in the source with this folder haven't been imported.
+    NewFiles {
+        folder: PathBuf,
+        count: usize,
+    },
     /// There was no import folder to sync, because nothing has been imported yet.
     NothingToSync,
     SyncEvent(SyncEvent),
@@ -554,6 +559,7 @@ impl Component for App {
             Input::Focused => {
                 load_sources(&sender);
                 self.load_library();
+                self.source_page.emit(source_page::Input::Reload);
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
             Input::ShowLibrary => self.show_page(Page::Library),
@@ -614,7 +620,7 @@ impl Component for App {
     fn update_cmd(
         &mut self,
         message: CommandOutput,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         match message {
@@ -630,6 +636,16 @@ impl Component for App {
             CommandOutput::Sources(Ok(rows)) => {
                 self.sources_error = None;
                 self.show_sources(rows);
+                self.count_new_files(&sender);
+            }
+            CommandOutput::NewFiles { folder, count } => {
+                if let Some(index) = self
+                    .sources
+                    .iter()
+                    .position(|row| row.source.folder == folder)
+                {
+                    self.sources.send(index, sources::Input::NewFiles(count));
+                }
             }
             CommandOutput::Sources(Err(error)) => self.show_sources_error(error),
             CommandOutput::NothingToSync => {
@@ -637,10 +653,21 @@ impl Component for App {
                 toast::show("Nothing has been imported yet");
             }
             CommandOutput::ImportEvent(event) => {
+                if let ImportEvent::Imported { from: path, .. }
+                | ImportEvent::Skipped {
+                    path,
+                    reason: import::SkipReason::AlreadyImported | import::SkipReason::Duplicate,
+                } = &event
+                {
+                    self.source_page
+                        .emit(source_page::Input::Imported(path.clone()));
+                }
                 self.tell_running_job(job_row::Input::Import(event));
             }
             CommandOutput::ImportEnded(result) => {
                 self.load_library();
+                self.source_page.emit(source_page::Input::Reload);
+                self.count_new_files(&sender);
                 let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
                 let imported = result.as_ref().map_or(0, |summary| summary.imported);
                 let outcome = Outcome::from(result);
@@ -759,6 +786,9 @@ impl App {
 
     fn show_page(&mut self, page: Page) {
         if self.page != page {
+            if matches!(page, Page::Source(_)) {
+                self.source_page.emit(source_page::Input::Opening);
+            }
             self.page = page;
             self.select_page();
         }
@@ -836,7 +866,13 @@ impl App {
         self.page_state = state;
     }
 
-    fn show_sources(&mut self, rows: Vec<SourceRow>) {
+    fn show_sources(&mut self, mut rows: Vec<SourceRow>) {
+        for row in &mut rows {
+            // They are counted again afterwards, and the old number is better than none until then.
+            if let Some(old) = self.sources.iter().find(|old| old.source == row.source) {
+                row.new_files = old.new_files;
+            }
+        }
         // Replacing the rows would lose the keyboard focus, so it is only done after a change.
         if self.sources.iter().eq(&rows) {
             return;
@@ -849,6 +885,24 @@ impl App {
         // The rows are only there once this is dropped.
         drop(sources);
         self.select_page();
+    }
+
+    /// Counts the new files of each source in the background, as looking through a card can take a while.
+    fn count_new_files(&self, sender: &ComponentSender<Self>) {
+        let folders: Vec<PathBuf> = self
+            .sources
+            .iter()
+            .filter(|row| row.is_available)
+            .map(|row| row.source.folder.clone())
+            .collect();
+        sender.spawn_command(move |output| {
+            let result = sources::count_new(&folders, |folder, count| {
+                output.emit(CommandOutput::NewFiles { folder, count });
+            });
+            if let Err(error) = result {
+                warn!("could not count the new files: {error:#}");
+            }
+        });
     }
 
     /// The sources are read each time the window comes to the front, so the same error is only shown once in a row.

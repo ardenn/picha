@@ -6,8 +6,14 @@
   font-weight: bold;
 }
 
+/* The number of new files in a source. */
+.badge.new {
+  background-color: alpha(@accent_bg_color, 0.15);
+  color: @accent_color;
+}
+
 /* The same in the dark style, as it has to be readable on any photo. */
-.badge.in-immich {
+.badge.done {
   background-color: #e4eedd;
   color: #355c31;
 }

@@ -1,7 +1,12 @@
 //! The list of folders to import from.
 
+use std::path::PathBuf;
+
 use adw::prelude::*;
-use picha_core::database::{Database, DatabaseError, Source};
+use picha_core::{
+    database::{Database, DatabaseError, Source},
+    source,
+};
 use relm4::{
     FactorySender, RelmWidgetExt, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent},
@@ -13,12 +18,20 @@ pub struct SourceRow {
     pub source: Source,
     /// Whether its folder is there at the moment. A card's isn't when the card is taken out.
     pub is_available: bool,
+    /// How many of its files haven't been imported, as far as is known.
+    pub new_files: usize,
+}
+
+#[derive(Debug)]
+pub enum Input {
+    /// The number of new files has been counted.
+    NewFiles(usize),
 }
 
 #[relm4::factory(pub)]
 impl FactoryComponent for SourceRow {
     type Init = Self;
-    type Input = ();
+    type Input = Input;
     type Output = ();
     type CommandOutput = ();
     type ParentWidget = gtk::ListBox;
@@ -45,11 +58,29 @@ impl FactoryComponent for SourceRow {
                 add_css_class: "dim-label",
                 set_visible: !self.is_available,
             },
+
+            gtk::Label {
+                set_valign: gtk::Align::Center,
+                set_tooltip_text: Some("New Files"),
+                // Both are in `style.css`.
+                add_css_class: "badge",
+                add_css_class: "new",
+                #[watch]
+                set_label: &self.new_files.to_string(),
+                #[watch]
+                set_visible: self.is_available && self.new_files > 0,
+            },
         }
     }
 
     fn init_model(row: Self, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
         row
+    }
+
+    fn update(&mut self, input: Input, _sender: FactorySender<Self>) {
+        match input {
+            Input::NewFiles(count) => self.new_files = count,
+        }
     }
 }
 
@@ -65,6 +96,20 @@ pub fn add(source: &Source) -> Result<Vec<SourceRow>, DatabaseError> {
     rows(&database)
 }
 
+/// Counts the files in each of these folders that haven't been imported.
+pub fn count_new(
+    folders: &[PathBuf],
+    report: impl Fn(PathBuf, usize),
+) -> Result<(), DatabaseError> {
+    let database = Database::open_default()?;
+    for folder in folders {
+        let files = source::list(&database, folder)?;
+        let new = files.iter().filter(|file| !file.is_imported).count();
+        report(folder.clone(), new);
+    }
+    Ok(())
+}
+
 fn rows(database: &Database) -> Result<Vec<SourceRow>, DatabaseError> {
     let sources = database.sources()?;
     Ok(sources
@@ -72,6 +117,7 @@ fn rows(database: &Database) -> Result<Vec<SourceRow>, DatabaseError> {
         .map(|source| SourceRow {
             is_available: source.folder.is_dir(),
             source,
+            new_files: 0,
         })
         .collect())
 }

@@ -9,6 +9,7 @@ mod log;
 mod preferences;
 mod progress;
 mod server_form;
+mod source_files;
 mod source_page;
 mod sources;
 mod thumbnails;

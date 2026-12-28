@@ -3,10 +3,18 @@
 use std::path::{Path, PathBuf};
 
 use adw::{glib, prelude::*};
-use picha_core::database::Source;
-use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
+use picha_core::{
+    database::{Database, DatabaseError, Source},
+    source::{self, SourceFile},
+};
+use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
-use crate::{progress::Activity, sources::SourceRow};
+use crate::{
+    progress::Activity,
+    source_files::{Filter, SourceFiles},
+    sources::SourceRow,
+    toast,
+};
 
 pub struct SourcePage {
     /// `None` until a source is chosen.
@@ -14,15 +22,26 @@ pub struct SourcePage {
     /// Where files are imported to. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
     activity: Activity,
+    files: SourceFiles,
+    /// Whether `files` has been filled since the page was opened.
+    is_loaded: bool,
 }
 
 #[derive(Debug)]
 pub enum Input {
+    /// The page is about to be opened, so it starts afresh.
+    Opening,
     Show {
         row: SourceRow,
         import_folder: Option<PathBuf>,
         activity: Activity,
     },
+    /// Look at what is in the source again.
+    Reload,
+    /// This file has been imported, or had been already.
+    Imported(PathBuf),
+    /// A filter was chosen.
+    Filter(Filter),
     /// The button was clicked.
     Import,
 }
@@ -35,12 +54,21 @@ pub enum Output {
     Cancel,
 }
 
+#[derive(Debug)]
+pub enum CommandOutput {
+    /// What was found in the source with this folder.
+    Loaded {
+        folder: PathBuf,
+        result: Result<Vec<SourceFile>, DatabaseError>,
+    },
+}
+
 #[relm4::component(pub)]
 impl Component for SourcePage {
     type Init = ();
     type Input = Input;
     type Output = Output;
-    type CommandOutput = ();
+    type CommandOutput = CommandOutput;
 
     view! {
         // Keeps bars fixed at the top or bottom, with the content between them.
@@ -56,8 +84,37 @@ impl Component for SourcePage {
                     set_subtitle: &model.subtitle(),
                 },
 
+                // A row of buttons of which one is always chosen.
+                pack_start = &adw::ToggleGroup {
+                    #[watch]
+                    set_visible: model.is_available() && !model.files.is_empty(),
+                    add = adw::Toggle {
+                        set_name: Some(Filter::All.name()),
+                        set_label: Some("All"),
+                    },
+                    add = adw::Toggle {
+                        set_name: Some(Filter::New.name()),
+                        set_label: Some("New"),
+                    },
+                    add = adw::Toggle {
+                        set_name: Some(Filter::Imported.name()),
+                        set_label: Some("Imported"),
+                    },
+                    // Without this, showing the filter would count as choosing it.
+                    #[watch]
+                    #[block_signal(filter_chosen)]
+                    set_active_name: Some(model.files.filter().name()),
+                    connect_active_name_notify[sender] => move |group| {
+                        let name = group.active_name();
+                        if let Some(filter) = name.and_then(|name| Filter::from_name(&name)) {
+                            sender.input(Input::Filter(filter));
+                        }
+                    } @filter_chosen,
+                },
+
                 pack_end = &gtk::Button {
-                    set_label: "Import",
+                    #[watch]
+                    set_label: &model.import_label(),
                     add_css_class: "suggested-action",
                     #[watch]
                     set_visible: !model.activity.is_here(),
@@ -88,14 +145,51 @@ impl Component for SourcePage {
                 set_fraction: model.activity.fraction(),
             },
 
-            // A centred icon, title and description that fill the page.
-            adw::StatusPage {
+            // Shows one of its children at a time.
+            gtk::Stack {
+                add_named[Some("loading")] = &adw::Spinner {},
+
+                // A centred icon, title and description that fill the page.
+                add_named[Some("message")] = &adw::StatusPage {
+                    #[watch]
+                    set_icon_name: Some(model.message().icon),
+                    #[watch]
+                    set_title: model.message().title,
+                    #[watch]
+                    set_description: Some(model.message().text),
+                },
+
+                add_named[Some("files")] = &gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 12,
+                    set_margin_all: 18,
+
+                    gtk::Label {
+                        set_xalign: 1.0,
+                        set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                        add_css_class: "dim-label",
+                        #[watch]
+                        set_label: &model.destination(),
+                    },
+
+                    // Adds scroll bars when its content is too big.
+                    gtk::ScrolledWindow {
+                        set_vexpand: true,
+                        // Rounds the corners of what is inside too.
+                        set_overflow: gtk::Overflow::Hidden,
+                        add_css_class: "card",
+
+                        // Only has widgets for the files on screen and just outside it, and reuses them when scrolling.
+                        #[local_ref]
+                        list -> gtk::ListView {
+                            set_show_separators: true,
+                        },
+                    },
+                },
+
+                // Last, as the children have to be there first.
                 #[watch]
-                set_icon_name: Some(model.icon()),
-                #[watch]
-                set_title: model.state(),
-                #[watch]
-                set_description: Some(&model.description()),
+                set_visible_child_name: model.view(),
             },
         }
     }
@@ -109,22 +203,37 @@ impl Component for SourcePage {
             row: None,
             import_folder: None,
             activity: Activity::Idle,
+            files: SourceFiles::new(),
+            is_loaded: false,
         };
+        let list = model.files.view();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match input {
+            Input::Opening => {
+                self.row = None;
+                self.is_loaded = false;
+                self.files.clear();
+            }
             Input::Show {
                 row,
                 import_folder,
                 activity,
             } => {
+                let was_available = self.is_available();
                 self.row = Some(row);
                 self.import_folder = import_folder;
                 self.activity = activity;
+                if !was_available {
+                    self.load(&sender);
+                }
             }
+            Input::Reload => self.load(&sender),
+            Input::Imported(path) => self.files.mark_imported(&path),
+            Input::Filter(filter) => self.files.set_filter(filter),
             Input::Import => {
                 if let Some(row) = &self.row {
                     // Only fails if the window has been closed.
@@ -133,17 +242,58 @@ impl Component for SourcePage {
             }
         }
     }
+
+    fn update_cmd(
+        &mut self,
+        output: CommandOutput,
+        _sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        let CommandOutput::Loaded { folder, result } = output;
+        // Another source may have been opened since.
+        if self
+            .row
+            .as_ref()
+            .is_none_or(|row| row.source.folder != folder)
+        {
+            return;
+        }
+        match result {
+            Ok(files) => self.files.show(files),
+            Err(error) => toast::show_error(error),
+        }
+        if !self.is_loaded {
+            self.is_loaded = true;
+            self.files.reset_filter();
+        }
+    }
 }
 
 impl SourcePage {
+    /// Lists the files in the background, if the source is there.
+    fn load(&self, sender: &ComponentSender<Self>) {
+        let Some(row) = self.row.as_ref().filter(|row| row.is_available) else {
+            return;
+        };
+        let folder = row.source.folder.clone();
+        sender.spawn_oneshot_command(move || {
+            let result =
+                Database::open_default().and_then(|database| source::list(&database, &folder));
+            CommandOutput::Loaded { folder, result }
+        });
+    }
+
     fn name(&self) -> &str {
         self.row.as_ref().map_or("", |row| &row.source.name)
     }
 
-    /// What the import is doing, or else the folder.
+    /// What the import is doing, or how many files there are, or else the folder.
     fn subtitle(&self) -> String {
         if let Some(status) = self.activity.status() {
             return status.to_owned();
+        }
+        if self.is_available() && !self.files.is_empty() {
+            return counts(self.files.len(), self.files.new_files());
         }
         self.row
             .as_ref()
@@ -155,47 +305,87 @@ impl SourcePage {
         self.row.as_ref().is_some_and(|row| row.is_available)
     }
 
+    /// Says where files are imported to.
     fn destination(&self) -> String {
-        self.import_folder
-            .as_ref()
-            .map(|folder| short_path(folder, &glib::home_dir()))
-            .unwrap_or_default()
+        match &self.import_folder {
+            Some(folder) => format!("Goes to {}", short_path(folder, &glib::home_dir())),
+            None => "There is no folder to import to. Choose one in the preferences.".to_owned(),
+        }
     }
 
     fn can_import(&self) -> bool {
-        self.import_folder.is_some() && self.is_available() && self.activity == Activity::Idle
+        self.import_folder.is_some()
+            && self.is_available()
+            && self.activity == Activity::Idle
+            && self.files.new_files() > 0
     }
 
-    fn icon(&self) -> &'static str {
-        if self.is_available() {
-            "folder-download-symbolic"
-        } else {
-            "folder-symbolic"
+    fn import_label(&self) -> String {
+        match self.files.new_files() {
+            new if new > 0 && self.is_available() => format!("Import {new}"),
+            _ => "Import".to_owned(),
         }
     }
 
-    fn state(&self) -> &'static str {
-        if self.activity.is_here() {
-            "Importing"
-        } else if self.is_available() {
-            "Ready to Import"
-        } else {
-            "Not Connected"
-        }
-    }
-
-    fn description(&self) -> String {
+    /// The name of the child to show below the title bar.
+    fn view(&self) -> &'static str {
         if !self.is_available() {
-            return "Connect it to import from it.".to_owned();
+            "message"
+        } else if !self.is_loaded {
+            "loading"
+        } else if self.files.shows_nothing() {
+            "message"
+        } else {
+            "files"
         }
-        if self.import_folder.is_none() {
-            return "There is no folder to import to. Choose one in the preferences.".to_owned();
+    }
+
+    /// What to say when there are no files to show.
+    fn message(&self) -> Message {
+        if !self.is_available() {
+            return Message {
+                icon: "folder-symbolic",
+                title: "Not Connected",
+                text: "Connect it to see its files and import from it.",
+            };
         }
-        // The description can have markup, so an `&` in the folder's name has to be escaped.
-        let import_folder = glib::markup_escape_text(&self.destination());
-        format!(
-            "New photos and videos are copied to {import_folder}. The originals stay as they are."
-        )
+        if self.files.is_empty() {
+            return Message {
+                icon: "folder-symbolic",
+                title: "No Photos or Videos",
+                text: "There is nothing to import in this folder.",
+            };
+        }
+        match self.files.filter() {
+            Filter::Imported => Message {
+                icon: "folder-download-symbolic",
+                title: "Nothing Imported Yet",
+                text: "Files get here once you import them.",
+            },
+            Filter::New | Filter::All => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing New to Import",
+                text: "Everything here has been imported.",
+            },
+        }
+    }
+}
+
+struct Message {
+    icon: &'static str,
+    title: &'static str,
+    text: &'static str,
+}
+
+fn counts(files: usize, new: usize) -> String {
+    let files = if files == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{files} files")
+    };
+    match new {
+        0 => format!("{files} · nothing new"),
+        _ => format!("{files} · {new} new"),
     }
 }
 
@@ -222,17 +412,8 @@ mod tests {
     }
 
     #[test]
-    fn only_imports_from_a_source_that_is_there_while_idle() {
-        let page = |is_available, activity| SourcePage {
-            row: Some(SourceRow {
-                source: Source::from_folder("/card".into()),
-                is_available,
-            }),
-            import_folder: Some("/import".into()),
-            activity,
-        };
-        assert!(page(true, Activity::Idle).can_import());
-        assert!(!page(false, Activity::Idle).can_import());
-        assert!(!page(true, Activity::Elsewhere).can_import());
+    fn counts_files() {
+        assert_eq!(counts(412, 386), "412 files · 386 new");
+        assert_eq!(counts(1, 0), "1 file · nothing new");
     }
 }

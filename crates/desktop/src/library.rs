@@ -373,7 +373,7 @@ impl RelmGridItem for Tile {
                         set_margin_all: 6,
                         // Both are in `style.css`.
                         add_css_class: "badge",
-                        add_css_class: "in-immich",
+                        add_css_class: "done",
                     },
                 },
 
