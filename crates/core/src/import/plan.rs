@@ -150,7 +150,7 @@ fn is_on_disk(path: &Path) -> Result<bool, PlanError> {
 }
 
 /// Otherwise, an import could pick up its own copies.
-pub(super) fn check_overlap(source: &Path, import_folder: &Path) -> Result<(), PlanError> {
+pub(crate) fn check_overlap(source: &Path, import_folder: &Path) -> Result<(), PlanError> {
     let real_source = real_path(source)?;
     let real_import_folder = real_path(import_folder)?;
     if real_source.starts_with(&real_import_folder) || real_import_folder.starts_with(&real_source)

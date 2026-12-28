@@ -2,11 +2,63 @@
 
 use std::path::Path;
 
+use directories::UserDirs;
+
 use crate::{
     database::{Database, DatabaseError},
+    import::plan::{PlanError, check_overlap},
     library,
     scan::MediaFile,
 };
+
+/// Why a folder may be a poor choice to import from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Concern {
+    /// The import folder is inside it, or the other way round, so an import would be refused.
+    Overlap,
+    /// It holds all kinds of files, such as the home folder or Downloads, and all their photos and videos would be imported.
+    Shared,
+}
+
+/// Looks for a reason not to import from `folder`. `import_folder` is `None` if it isn't known.
+#[must_use]
+pub fn find_concern(folder: &Path, import_folder: Option<&Path>) -> Option<Concern> {
+    let users = UserDirs::new();
+    let home = users.as_ref().map(UserDirs::home_dir);
+    let shared: Vec<_> = users
+        .iter()
+        .flat_map(|users| {
+            [
+                users.desktop_dir(),
+                users.document_dir(),
+                users.download_dir(),
+                users.audio_dir(),
+                users.public_dir(),
+                users.template_dir(),
+            ]
+        })
+        .flatten()
+        .collect();
+    find_concern_with(folder, import_folder, home, &shared)
+}
+
+fn find_concern_with(
+    folder: &Path,
+    import_folder: Option<&Path>,
+    home: Option<&Path>,
+    shared: &[&Path],
+) -> Option<Concern> {
+    let overlaps = |import_folder| {
+        let result = check_overlap(folder, import_folder);
+        matches!(result, Err(PlanError::Overlap { .. }))
+    };
+    if import_folder.is_some_and(overlaps) {
+        return Some(Concern::Overlap);
+    }
+    // The home folder, or one that it is in, such as the whole disk.
+    let has_home = home.is_some_and(|home| home.starts_with(folder));
+    (has_home || shared.contains(&folder)).then_some(Concern::Shared)
+}
 
 /// A photo or video in a source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +100,31 @@ mod tests {
 
     use super::*;
     use crate::{CancellationToken, import};
+
+    #[test]
+    fn warns_about_folders_that_are_for_more_than_photos() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home/me");
+        let downloads = home.join("Downloads");
+        let imports = root.path().join("disk/Picha");
+        for folder in [&downloads.join("trip"), &imports] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let find = |folder: &Path, imports: Option<&Path>| {
+            find_concern_with(folder, imports, Some(&home), &[&downloads])
+        };
+        for folder in [Path::new("/"), &root.path().join("home"), &home, &downloads] {
+            assert_eq!(find(folder, None), Some(Concern::Shared), "{folder:?}");
+        }
+        assert_eq!(find(&downloads.join("trip"), Some(&imports)), None);
+        for folder in [root.path(), &imports, &imports.join("2026-12-28")] {
+            assert_eq!(
+                find(folder, Some(&imports)),
+                Some(Concern::Overlap),
+                "{folder:?}"
+            );
+        }
+    }
 
     struct Fixture {
         root: TempDir,

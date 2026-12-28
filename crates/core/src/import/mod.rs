@@ -1,6 +1,6 @@
 //! Bringing everything new in a folder into the import folder.
 
-mod plan;
+pub(crate) mod plan;
 
 use std::{
     collections::{BTreeMap, HashSet},

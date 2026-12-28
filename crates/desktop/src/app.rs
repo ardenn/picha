@@ -1177,7 +1177,10 @@ impl App {
             return;
         }
         let dialog = AddSource::builder()
-            .launch(Source::from_folder(folder))
+            .launch(add_source::Init {
+                source: Source::from_folder(folder),
+                import_folder: self.import_folder.clone(),
+            })
             .forward(sender.input_sender(), |add_source::Output::Add(source)| {
                 Input::SourceNamed(source)
             });

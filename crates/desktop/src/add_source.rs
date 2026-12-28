@@ -1,11 +1,24 @@
 //! The dialog that names a new folder to import from.
 
+use std::path::PathBuf;
+
 use adw::prelude::*;
-use picha_core::database::Source;
+use picha_core::{
+    database::Source,
+    source::{self, Concern},
+};
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 pub struct AddSource {
     source: Source,
+    concern: Option<Concern>,
+}
+
+pub struct Init {
+    /// The folder that was chosen, with a suggested name.
+    pub source: Source,
+    /// `None` if it isn't known.
+    pub import_folder: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -22,8 +35,7 @@ pub enum Output {
 
 #[relm4::component(pub)]
 impl Component for AddSource {
-    /// The folder that was chosen, with a suggested name.
-    type Init = Source;
+    type Init = Init;
     type Input = Input;
     type Output = Output;
     type CommandOutput = ();
@@ -50,8 +62,8 @@ impl Component for AddSource {
                     },
 
                     pack_end = &gtk::Button {
-                        set_label: "Add",
-                        add_css_class: "suggested-action",
+                        set_label: if model.concern.is_some() { "Add Anyway" } else { "Add" },
+                        set_class_active: ("suggested-action", model.concern.is_none()),
                         #[watch]
                         set_sensitive: model.can_add(),
                         connect_clicked => Input::Add,
@@ -70,6 +82,17 @@ impl Component for AddSource {
                         set_subtitle: &model.source.folder.display().to_string(),
                     },
 
+                    adw::ActionRow {
+                        set_title: model.concern.map_or("", concern_title),
+                        set_subtitle: model.concern.map_or("", concern_text),
+                        set_visible: model.concern.is_some(),
+
+                        add_prefix = &gtk::Image {
+                            set_icon_name: Some("dialog-warning-symbolic"),
+                            add_css_class: "warning",
+                        },
+                    },
+
                     // A list row that is a text field, with its title as the label.
                     adw::EntryRow {
                         set_title: "Name",
@@ -85,11 +108,15 @@ impl Component for AddSource {
     }
 
     fn init(
-        source: Source,
+        Init {
+            source,
+            import_folder,
+        }: Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let model = AddSource { source };
+        let concern = source::find_concern(&source.folder, import_folder.as_deref());
+        let model = AddSource { source, concern };
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -108,6 +135,26 @@ impl Component for AddSource {
                 root.close();
             }
             Input::Add => {}
+        }
+    }
+}
+
+fn concern_title(concern: Concern) -> &'static str {
+    match concern {
+        Concern::Overlap => "Can’t Be Imported From",
+        Concern::Shared => "Not Just for Photos",
+    }
+}
+
+fn concern_text(concern: Concern) -> &'static str {
+    match concern {
+        Concern::Overlap => {
+            "Picha can’t import from a folder that contains the import folder, or is inside it. Choose another one, or \
+             change the import folder in the preferences."
+        }
+        Concern::Shared => {
+            "Picha would import every photo and video in it and in its folders, including those from other apps. A folder \
+             with only what you want to import is better."
         }
     }
 }
