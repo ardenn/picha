@@ -1,9 +1,10 @@
-//! Finding the photos that have no location, as Immich can't put those on its map.
+//! Finding the photos and videos that have no location, as Immich can't put those on its map.
 
 use std::path::{Path, PathBuf};
 
 use crate::{
     database::{Database, DatabaseError},
+    gopro::Gps,
     media::MediaKind,
     metadata::{self, MetadataError},
     scan::MediaFile,
@@ -21,13 +22,13 @@ pub enum LocationError {
     Database(#[from] DatabaseError),
 }
 
-/// Whether a file of this kind should have a location. A video can have one in a form that isn't read yet, so its
-/// location isn't asked for.
+/// Whether a file of this kind should have a location. A video only if its own GPS knows it, as few cameras record where
+/// their videos were filmed. Without a fix at the start, a `GoPro` leaves it out, and Immich reads zeros.
 #[must_use]
 pub fn is_expected(kind: MediaKind) -> bool {
     match kind {
-        MediaKind::Photo | MediaKind::Raw => true,
-        MediaKind::Video | MediaKind::Sidecar => false,
+        MediaKind::Photo | MediaKind::Raw | MediaKind::Video => true,
+        MediaKind::Sidecar => false,
     }
 }
 
@@ -55,7 +56,8 @@ pub fn find_missing(
     Ok(())
 }
 
-/// A photo, and whether it has a location. That is `None` if the photo can't be read.
+/// A photo, and whether it has a location. That is `None` if the photo can't be read. For a video that has none and doesn't
+/// need one, it is `true`.
 pub(crate) type Found = (MediaFile, Option<bool>);
 
 pub(crate) fn read(photos: &[MediaFile]) -> Result<Vec<Found>, MetadataError> {
@@ -63,7 +65,12 @@ pub(crate) fn read(photos: &[MediaFile]) -> Result<Vec<Found>, MetadataError> {
     let located = metadata::have_position(&paths)?;
     let found = photos.iter().map(|photo| {
         let has_location = photo.path.to_str().and_then(|path| located.get(path));
-        (photo.clone(), has_location.copied())
+        let has_location = match (photo.kind, has_location) {
+            (MediaKind::Video, Some(true)) => Some(true),
+            (MediaKind::Video, _) => Some(!matches!(Gps::read(&photo.path), Ok(Some(_)))),
+            _ => has_location.copied(),
+        };
+        (photo.clone(), has_location)
     });
     Ok(found.collect())
 }

@@ -700,7 +700,7 @@ fn describe(change: Change) -> String {
     match change {
         Change::ShiftTime(shift) => format!("Shift Time, {}", write_shift(shift)),
         Change::SetTimeZone(offset) => format!("Set Time Zone, {}", utc_offset(offset.seconds())),
-        Change::SetLocation { .. } => "Geotag".to_owned(),
+        Change::SetLocation { .. } | Change::SetFilmed { .. } => "Geotag".to_owned(),
     }
 }
 

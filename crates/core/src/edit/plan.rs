@@ -19,13 +19,20 @@ pub enum Change {
     ShiftTime(SignedDuration),
     /// Records how far the camera's clock was from UTC. What the clock said stays the same.
     SetTimeZone(Offset),
-    /// Records where a photo was taken, replacing any location it has, and moves its time as [`ShiftTime`](Self::ShiftTime)
-    /// does. Nothing changes in a video, as it holds its location in another way.
+    /// Records where it was taken, replacing any location it has, and moves its time as [`ShiftTime`](Self::ShiftTime)
+    /// does.
     SetLocation {
         location: Location,
         shift: SignedDuration,
         /// Also records this time zone, as [`SetTimeZone`](Self::SetTimeZone) does.
         zone: Option<Offset>,
+    },
+    /// Records where and when a video was filmed, whatever it says itself. Nothing changes in a photo.
+    SetFilmed {
+        location: Location,
+        /// The local time, and how far that is from UTC.
+        time: DateTime,
+        offset: Offset,
     },
 }
 
@@ -34,7 +41,7 @@ impl Change {
     pub(super) fn shift(self) -> SignedDuration {
         match self {
             Self::ShiftTime(shift) | Self::SetLocation { shift, .. } => shift,
-            Self::SetTimeZone(_) => SignedDuration::ZERO,
+            Self::SetTimeZone(_) | Self::SetFilmed { .. } => SignedDuration::ZERO,
         }
     }
 }
@@ -56,7 +63,7 @@ pub struct Taken {
 }
 
 /// What to ask `exiftool` for. Everything [`plan`], [`taken`] and [`location`] look at.
-pub(super) const TAGS: [&str; 24] = [
+pub(super) const TAGS: [&str; 25] = [
     "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
@@ -77,6 +84,7 @@ pub(super) const TAGS: [&str; 24] = [
     "-GPS:GPSLongitudeRef",
     "-GPS:GPSAltitude",
     "-GPS:GPSAltitudeRef",
+    "-GPSCoordinates",
     "-XMP-exif:GPSLatitude",
     "-XMP-exif:GPSLongitude",
     "-XMP-exif:GPSAltitude",
@@ -101,6 +109,11 @@ const XMP_ALTITUDE_SIDE: &str = "XMP-exif:GPSAltitudeRef";
 pub(super) const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
 /// Apple's tag for when a video was taken, which can hold an offset. Immich prefers it to the ones every video has.
 const VIDEO_TIME: &str = "Keys:CreationDate";
+/// Apple's tag for where a video was taken: the latitude, the longitude and sometimes the height, with spaces between
+/// them. Immich prefers it to the telemetry of a `GoPro`, which it also reads.
+const VIDEO_LOCATION: &str = "Keys:GPSCoordinates";
+/// The same, as many cameras write it. A `GoPro` only does if it knew where it was at the start.
+const CAMERA_LOCATION: &str = "UserData:GPSCoordinates";
 /// In the telemetry of a `GoPro`, so it can't be changed. Programs that find it use it, unless there is a [`VIDEO_TIME`].
 const GOPRO_TIME: &str = "GoPro:CreationDate";
 /// How far [`GOPRO_TIME`] is from UTC, in minutes.
@@ -119,7 +132,6 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
     let mut removed = Vec::new();
     match change {
         Change::ShiftTime(shift) => new = shifted_times(tags, shift),
-        Change::SetLocation { .. } if kind == MediaKind::Video => {}
         Change::SetLocation {
             location,
             shift,
@@ -129,10 +141,18 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
                 new = shifted_times(tags, shift);
             }
             if let Some(offset) = zone {
-                let zoned = zone_tags(&with(tags, &new), offset);
-                new.extend(zoned);
+                let shifted = with(tags, &new);
+                new.extend(if kind == MediaKind::Video {
+                    video_zone_tags(&shifted, offset)
+                } else {
+                    zone_tags(&shifted, offset)
+                });
             }
-            new.extend(location_tags(location));
+            if kind == MediaKind::Video {
+                new.insert(VIDEO_LOCATION.to_owned(), video_location(location));
+            } else {
+                new.extend(location_tags(location));
+            }
             if tags.contains_key(XMP_LATITUDE) || tags.contains_key(XMP_LONGITUDE) {
                 new.extend(xmp_location_tags(location));
             }
@@ -141,13 +161,19 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
                 removed = vec![ALTITUDE, ALTITUDE_SIDE, XMP_ALTITUDE, XMP_ALTITUDE_SIDE];
             }
         }
-        Change::SetTimeZone(offset) if kind == MediaKind::Video => {
-            if let Some(time) = taken(kind, tags).time {
-                new.insert(
-                    VIDEO_TIME.to_owned(),
-                    write_time(time) + &write_offset(offset),
-                );
+        Change::SetFilmed {
+            location,
+            time,
+            offset,
+        } => {
+            if kind == MediaKind::Video {
+                let time = write_time(time) + &write_offset(offset);
+                new.insert(VIDEO_TIME.to_owned(), time);
+                new.insert(VIDEO_LOCATION.to_owned(), video_location(location));
             }
+        }
+        Change::SetTimeZone(offset) if kind == MediaKind::Video => {
+            new = video_zone_tags(tags, offset);
         }
         Change::SetTimeZone(offset) => new = zone_tags(tags, offset),
     }
@@ -175,6 +201,16 @@ fn with(tags: &Tags, new: &Tags) -> Tags {
     let mut tags = tags.clone();
     tags.extend(new.clone());
     tags
+}
+
+/// The time of a video with this time zone.
+fn video_zone_tags(tags: &Tags, offset: Offset) -> Tags {
+    let time = taken(MediaKind::Video, tags).time;
+    let tag = |time| {
+        let value = write_time(time) + &write_offset(offset);
+        (VIDEO_TIME.to_owned(), value)
+    };
+    time.map(tag).into_iter().collect()
 }
 
 /// The time zone of a photo, for each of its times.
@@ -238,6 +274,31 @@ fn location_tags(location: Location) -> Tags {
     tags
 }
 
+fn video_location(location: Location) -> String {
+    let Position {
+        latitude,
+        longitude,
+    } = location.position;
+    match location.elevation {
+        Some(elevation) => format!("{latitude:.7} {longitude:.7} {elevation:.1}"),
+        None => format!("{latitude:.7} {longitude:.7}"),
+    }
+}
+
+/// Reads what [`video_location`] writes. Cameras leave out the height too.
+fn read_video_location(text: &str) -> Option<Location> {
+    let mut numbers = text.split_whitespace().map(str::parse);
+    let position = Position {
+        latitude: numbers.next()?.ok()?,
+        longitude: numbers.next()?.ok()?,
+    };
+    let elevation = numbers.next().transpose().ok()?;
+    position.is_known().then_some(Location {
+        position,
+        elevation,
+    })
+}
+
 fn xmp_location_tags(location: Location) -> Tags {
     let Position {
         latitude,
@@ -255,7 +316,7 @@ fn xmp_location_tags(location: Location) -> Tags {
     tags
 }
 
-/// Reads where a photo with `tags` was taken. The location in XMP only counts if there is no other.
+/// Reads where a file with `tags` was taken. The location in XMP only counts if there is no other.
 pub(super) fn location(tags: &Tags) -> Option<Location> {
     let number = |tag: &str| tags.get(tag)?.parse::<f64>().ok();
     let signed = |tag, side, negative| {
@@ -285,11 +346,25 @@ pub(super) fn location(tags: &Tags) -> Option<Location> {
             signed(XMP_ALTITUDE, XMP_ALTITUDE_SIDE, "1"),
         )
     })
+    .or_else(|| {
+        [VIDEO_LOCATION, CAMERA_LOCATION]
+            .iter()
+            .find_map(|tag| read_video_location(tags.get(*tag)?))
+    })
 }
 
 /// Whether a tag has this value. Coordinates and heights are stored as fractions, so they can come back slightly
 /// different.
 pub(super) fn is_same_value(tag: &str, a: Option<&String>, b: Option<&String>) -> bool {
+    if tag == VIDEO_LOCATION {
+        let part = |text: Option<&String>, index| Some(text?.split(' ').nth(index)?.to_owned());
+        return [LATITUDE, LONGITUDE, ALTITUDE]
+            .iter()
+            .enumerate()
+            .all(|(index, tag)| {
+                is_same_value(tag, part(a, index).as_ref(), part(b, index).as_ref())
+            });
+    }
     let tolerance = match tag {
         LATITUDE | LONGITUDE | XMP_LATITUDE | XMP_LONGITUDE => 1e-7,
         ALTITUDE | XMP_ALTITUDE => 0.01,
@@ -554,7 +629,64 @@ mod tests {
             "-1.2921"
         );
         assert!(plan(MediaKind::Photo, &after, change(0)).is_empty());
-        assert!(plan(MediaKind::Video, &photo, change(37)).is_empty());
+    }
+
+    #[test]
+    fn a_video_gets_its_place_and_time_in_apples_tags() {
+        // As a GoPro that was set to British time and found its place late.
+        let video = tags(&[
+            ("GoPro:CreationDate", "2026:11:15 18:33:41"),
+            ("GoPro:TimeZone", "60"),
+            ("QuickTime:CreateDate", "2026:11:15 17:33:41"),
+        ]);
+        let place = Location {
+            position: Position {
+                latitude: 13.096_927_3,
+                longitude: -59.614_495,
+            },
+            elevation: Some(-1.3),
+        };
+        let filmed = Change::SetFilmed {
+            location: place,
+            time: date(2026, 11, 15).at(14, 31, 12, 0),
+            offset: hours(-4),
+        };
+        let changes = plan(MediaKind::Video, &video, filmed);
+        let values: Vec<_> = changes
+            .iter()
+            .map(|change| (change.tag.as_str(), change.new.as_deref().unwrap()))
+            .collect();
+        let expected = [
+            ("Keys:CreationDate", "2026:11:15 14:31:12-04:00"),
+            ("Keys:GPSCoordinates", "13.0969273 -59.6144950 -1.3"),
+        ];
+        assert_eq!(values, expected);
+
+        // `exiftool` leaves out zeros at the end.
+        let mut after = changed(&video, &changes);
+        after.insert(
+            VIDEO_LOCATION.to_owned(),
+            "13.0969273 -59.614495 -1.3".into(),
+        );
+        assert_eq!(location(&after), Some(place));
+        assert_eq!(taken(MediaKind::Video, &after).offset, Some(hours(-4)));
+        assert!(plan(MediaKind::Video, &after, filmed).is_empty());
+        assert!(plan(MediaKind::Photo, &video, filmed).is_empty());
+
+        let moved = Change::SetLocation {
+            location: place,
+            shift: SignedDuration::ZERO,
+            zone: None,
+        };
+        assert_eq!(plan(MediaKind::Video, &video, moved).len(), 1);
+    }
+
+    #[test]
+    fn reads_the_location_a_camera_wrote_in_a_video() {
+        let at = |text| location(&tags(&[(CAMERA_LOCATION, text)]));
+        assert_eq!(at("13.0969 -59.6145").unwrap().elevation, None);
+        assert_eq!(at("0 0"), None);
+        assert_eq!(at("somewhere"), None);
     }
 
     #[test]

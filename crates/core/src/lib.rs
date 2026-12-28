@@ -6,6 +6,7 @@ pub mod edit;
 pub mod exiftool;
 pub mod frame;
 pub mod geotag;
+pub mod gopro;
 pub mod gpx;
 pub mod hash;
 pub mod immich;
