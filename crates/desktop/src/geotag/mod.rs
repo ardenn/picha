@@ -274,8 +274,9 @@ impl Component for Geotag {
                                 #[name = "clocks_group"]
                                 adw::PreferencesGroup {
                                     set_title: "Camera Clock",
+                                    // Videos with GPS don't need one.
                                     #[watch]
-                                    set_visible: model.session.is_some(),
+                                    set_visible: model.session.as_ref().is_some_and(|session| !session.clocks.is_empty()),
 
                                     // A row that opens a list to choose from.
                                     #[name = "zone_row"]
