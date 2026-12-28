@@ -413,3 +413,55 @@ async fn cancelling_stops_before_the_next_file() {
     assert!(summary.is_cancelled);
     assert_eq!(summary.changed, 0);
 }
+
+#[tokio::test]
+async fn both_places_with_a_location_change_and_come_back() {
+    let fixture = Fixture::new(&["a.jpg"]);
+    let path = fixture.files()[0].path.clone();
+    let written = Command::new("exiftool")
+        .args(["-q", "-overwrite_original", "-n"])
+        .args(["-GPS:GPSLatitude=51.5073981", "-GPS:GPSLatitudeRef=N"])
+        .args(["-GPS:GPSLongitude=0.1278303", "-GPS:GPSLongitudeRef=E"])
+        .args(["-XMP-exif:GPSLatitude=51.5073981078333"])
+        .args(["-XMP-exif:GPSLongitude=0.127830330166667"])
+        .args(["-XMP-exif:GPSAltitude=60.2", "-XMP-exif:GPSAltitudeRef=0"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let before = Fixture::all_tags(&path);
+    let change = Change::SetLocation {
+        location: Location {
+            position: Position {
+                latitude: -1.292_112_345,
+                longitude: -36.821_978_912,
+            },
+            elevation: None,
+        },
+        shift: SignedDuration::ZERO,
+    };
+    let (summary, events) = fixture.apply(fixture.plan(change).await).await;
+    assert_eq!(summary, changed(1), "{events:?}");
+    let read = |group: &str| {
+        let output = Command::new("exiftool")
+            .args(["-n", "-T"])
+            .arg(format!("-{group}:GPSLatitude"))
+            .arg(format!("-{group}:GPSLongitude"))
+            .arg(format!("-{group}:GPSAltitude"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let xmp = read("XMP-exif");
+    assert!(
+        xmp.starts_with("-1.29211") && xmp.contains("\t-36.82197"),
+        "{xmp}"
+    );
+    assert!(xmp.trim_end().ends_with('-'), "{xmp}");
+    assert!(read("GPS").starts_with("1.29211"));
+
+    let batch = &fixture.history()[0];
+    assert_eq!(fixture.undo(batch).await.unwrap(), changed(1));
+    assert_eq!(Fixture::all_tags(&path), before);
+}

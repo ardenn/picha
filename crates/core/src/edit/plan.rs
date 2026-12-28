@@ -54,7 +54,7 @@ pub struct Taken {
 }
 
 /// What to ask `exiftool` for. Everything [`plan`], [`taken`] and [`location`] look at.
-pub(super) const TAGS: [&str; 19] = [
+pub(super) const TAGS: [&str; 23] = [
     "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
@@ -74,6 +74,10 @@ pub(super) const TAGS: [&str; 19] = [
     "-GPS:GPSLongitudeRef",
     "-GPS:GPSAltitude",
     "-GPS:GPSAltitudeRef",
+    "-XMP-exif:GPSLatitude",
+    "-XMP-exif:GPSLongitude",
+    "-XMP-exif:GPSAltitude",
+    "-XMP-exif:GPSAltitudeRef",
 ];
 
 const LATITUDE: &str = "GPS:GPSLatitude";
@@ -84,6 +88,12 @@ const LONGITUDE_SIDE: &str = "GPS:GPSLongitudeRef";
 const ALTITUDE: &str = "GPS:GPSAltitude";
 /// 0 above sea level, and 1 below.
 const ALTITUDE_SIDE: &str = "GPS:GPSAltitudeRef";
+
+/// Some programs write the location a second time, as XMP. There, south and west are negative.
+const XMP_LATITUDE: &str = "XMP-exif:GPSLatitude";
+const XMP_LONGITUDE: &str = "XMP-exif:GPSLongitude";
+const XMP_ALTITUDE: &str = "XMP-exif:GPSAltitude";
+const XMP_ALTITUDE_SIDE: &str = "XMP-exif:GPSAltitudeRef";
 
 pub(super) const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
 /// Apple's tag for when a video was taken, which can hold an offset. Immich prefers it to the ones every video has.
@@ -109,9 +119,12 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
                 new = shifted_times(tags, shift);
             }
             new.extend(location_tags(location));
+            if tags.contains_key(XMP_LATITUDE) || tags.contains_key(XMP_LONGITUDE) {
+                new.extend(xmp_location_tags(location));
+            }
             // The height of the old place.
             if location.elevation.is_none() {
-                removed = vec![ALTITUDE, ALTITUDE_SIDE];
+                removed = vec![ALTITUDE, ALTITUDE_SIDE, XMP_ALTITUDE, XMP_ALTITUDE_SIDE];
             }
         }
         Change::SetTimeZone(offset) if kind == MediaKind::Video => {
@@ -198,7 +211,24 @@ fn location_tags(location: Location) -> Tags {
     tags
 }
 
-/// Reads where a photo with `tags` was taken.
+fn xmp_location_tags(location: Location) -> Tags {
+    let Position {
+        latitude,
+        longitude,
+    } = location.position;
+    let mut tags = Tags::from([
+        (XMP_LATITUDE.to_owned(), format!("{latitude:.7}")),
+        (XMP_LONGITUDE.to_owned(), format!("{longitude:.7}")),
+    ]);
+    if let Some(elevation) = location.elevation {
+        let side = if elevation < 0.0 { "1" } else { "0" };
+        tags.insert(XMP_ALTITUDE.to_owned(), format!("{:.1}", elevation.abs()));
+        tags.insert(XMP_ALTITUDE_SIDE.to_owned(), side.to_owned());
+    }
+    tags
+}
+
+/// Reads where a photo with `tags` was taken. The location in XMP only counts if there is no other.
 pub(super) fn location(tags: &Tags) -> Option<Location> {
     let number = |tag: &str| tags.get(tag)?.parse::<f64>().ok();
     let signed = |tag, side, negative| {
@@ -206,13 +236,27 @@ pub(super) fn location(tags: &Tags) -> Option<Location> {
         let is_negative = tags.get(side).is_some_and(|side| side == negative);
         Some(if is_negative { -value } else { value })
     };
-    let position = Position {
-        latitude: signed(LATITUDE, LATITUDE_SIDE, "S")?,
-        longitude: signed(LONGITUDE, LONGITUDE_SIDE, "W")?,
+    let known = |latitude, longitude, elevation| {
+        let position = Position {
+            latitude: latitude?,
+            longitude: longitude?,
+        };
+        position.is_known().then_some(Location {
+            position,
+            elevation,
+        })
     };
-    position.is_known().then_some(Location {
-        position,
-        elevation: signed(ALTITUDE, ALTITUDE_SIDE, "1"),
+    known(
+        signed(LATITUDE, LATITUDE_SIDE, "S"),
+        signed(LONGITUDE, LONGITUDE_SIDE, "W"),
+        signed(ALTITUDE, ALTITUDE_SIDE, "1"),
+    )
+    .or_else(|| {
+        known(
+            number(XMP_LATITUDE),
+            number(XMP_LONGITUDE),
+            signed(XMP_ALTITUDE, XMP_ALTITUDE_SIDE, "1"),
+        )
     })
 }
 
@@ -220,8 +264,8 @@ pub(super) fn location(tags: &Tags) -> Option<Location> {
 /// different.
 pub(super) fn is_same_value(tag: &str, a: Option<&String>, b: Option<&String>) -> bool {
     let tolerance = match tag {
-        LATITUDE | LONGITUDE => 1e-7,
-        ALTITUDE => 0.01,
+        LATITUDE | LONGITUDE | XMP_LATITUDE | XMP_LONGITUDE => 1e-7,
+        ALTITUDE | XMP_ALTITUDE => 0.01,
         _ => return a == b,
     };
     let number = |value: Option<&String>| value?.parse::<f64>().ok();
@@ -473,6 +517,47 @@ mod tests {
         );
         assert!(plan(MediaKind::Photo, &after, change(0)).is_empty());
         assert!(plan(MediaKind::Video, &photo, change(37)).is_empty());
+    }
+
+    #[test]
+    fn a_location_in_xmp_is_replaced_too() {
+        let photo = tags(&[
+            ("XMP-exif:GPSLatitude", "51.5073981078333"),
+            ("XMP-exif:GPSLongitude", "0.127830330166667"),
+            ("XMP-exif:GPSAltitude", "60.2"),
+            ("XMP-exif:GPSAltitudeRef", "0"),
+        ]);
+        assert_eq!(location(&photo).unwrap().elevation, Some(60.2));
+        let place = |elevation| Change::SetLocation {
+            location: Location {
+                position: Position {
+                    latitude: -1.2921,
+                    longitude: 36.8219,
+                },
+                elevation,
+            },
+            shift: SignedDuration::ZERO,
+        };
+        let changes = plan(MediaKind::Photo, &photo, place(Some(-3.0)));
+        let xmp: Vec<_> = new_values(&changes)
+            .into_iter()
+            .filter(|(tag, _)| tag.starts_with("XMP-"))
+            .collect();
+        let expected = [
+            ("XMP-exif:GPSAltitude", "3.0"),
+            ("XMP-exif:GPSAltitudeRef", "1"),
+            ("XMP-exif:GPSLatitude", "-1.2921000"),
+            ("XMP-exif:GPSLongitude", "36.8219000"),
+        ];
+        assert_eq!(xmp, expected);
+
+        let after = changed(&photo, &plan(MediaKind::Photo, &photo, place(None)));
+        assert!(!after.contains_key("XMP-exif:GPSAltitude"));
+        assert!(plan(MediaKind::Photo, &after, place(None)).is_empty());
+
+        // It isn't added to a photo without one.
+        let changes = plan(MediaKind::Photo, &Tags::new(), place(None));
+        assert!(changes.iter().all(|change| change.tag.starts_with("GPS:")));
     }
 
     #[test]
