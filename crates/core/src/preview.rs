@@ -50,7 +50,7 @@ pub(crate) struct Preview {
 /// For a raw photo, that depends on the preview the camera put in it.
 pub(crate) fn open(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
     match MediaKind::from_path(file) {
-        Some(MediaKind::Raw) => open_raw(file),
+        Some(MediaKind::Raw) => open_raw(file, min_side),
         Some(MediaKind::Video) => open_video(file, min_side),
         Some(MediaKind::Photo | MediaKind::Sidecar) | None => match open_photo(file) {
             Err(PreviewError::Decode {
@@ -92,7 +92,9 @@ fn decode(reader: ImageReader<impl BufRead + Seek>, file: &Path) -> Result<Previ
 }
 
 /// Opens the JPEG that cameras put in a raw photo for their own screen. Developing the photo itself would take far longer.
-fn open_raw(file: &Path) -> Result<Preview, PreviewError> {
+fn open_raw(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
+    let mut largest: Option<Preview> = None;
+    let side = |preview: &Preview| preview.image.width().max(preview.image.height());
     // Most have the first. If there is a second, it is often larger than needed.
     for tag in ["-PreviewImage", "-JpgFromRaw"] {
         let jpeg = exiftool(&["-b", tag], file)?;
@@ -104,9 +106,17 @@ fn open_raw(file: &Path) -> Result<Preview, PreviewError> {
         if preview.orientation == Orientation::NoTransforms {
             preview.orientation = raw_orientation(file)?;
         }
-        return Ok(preview);
+        if side(&preview) >= min_side {
+            return Ok(preview);
+        }
+        if largest
+            .as_ref()
+            .is_none_or(|other| side(&preview) > side(other))
+        {
+            largest = Some(preview);
+        }
     }
-    Err(PreviewError::Missing(file.to_owned()))
+    largest.ok_or_else(|| PreviewError::Missing(file.to_owned()))
 }
 
 fn raw_orientation(file: &Path) -> Result<Orientation, PreviewError> {

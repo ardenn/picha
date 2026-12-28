@@ -23,6 +23,7 @@ mod sources;
 mod thumbnails;
 mod time_zones;
 mod toast;
+mod viewer;
 
 use adw::{
     gio::{self, ApplicationFlags},

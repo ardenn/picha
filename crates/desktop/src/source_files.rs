@@ -13,6 +13,7 @@ use relm4::{
 use crate::{
     details::Selected,
     file_set::{FileSet, Filter, Listed, Marks},
+    viewer,
 };
 
 pub struct SourceFiles {
@@ -42,6 +43,42 @@ impl SourceFiles {
         self.list
             .selection_model
             .connect_selected_item_notify(move |_| on_change());
+    }
+
+    /// Calls `on_open` with the position of a file that is double-clicked, or when Enter is pressed on it.
+    pub fn connect_open(&self, on_open: impl Fn(u32) + 'static) {
+        self.list
+            .view
+            .connect_activate(move |_, position| on_open(position));
+    }
+
+    /// What the viewer has to show to start with the file at `position`: the files that the filter lets through.
+    pub fn to_view(&self, position: u32) -> Option<viewer::Init> {
+        let path = self.list.get_visible(position)?.borrow().file.path.clone();
+        let files = (0..self.list.selection_model.n_items())
+            .filter_map(|position| self.list.get_visible(position))
+            .map(|row| row.borrow().file.clone());
+        viewer::Init::new(files, &path)
+    }
+
+    /// As with `to_view`, for the file that is selected.
+    pub fn selected_to_view(&self) -> Option<viewer::Init> {
+        self.to_view(self.list.selection_model.selected())
+    }
+
+    /// Selects the file with this path, if it is there, and scrolls to it.
+    pub fn reveal(&self, path: &Path) {
+        let position = (0..self.list.selection_model.n_items()).find(|position| {
+            let row = self.list.get_visible(*position);
+            row.is_some_and(|row| row.borrow().file.path == path)
+        });
+        if let Some(position) = position {
+            self.list.selection_model.set_selected(position);
+            self.list
+                .view
+                .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+            self.list.view.grab_focus();
+        }
     }
 
     pub fn has_selection(&self) -> bool {

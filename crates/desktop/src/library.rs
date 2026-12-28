@@ -36,6 +36,7 @@ use crate::{
     shift_time::{self, ShiftTime},
     source_page::After,
     thumbnails::Thumbnails,
+    viewer,
 };
 
 /// The least width and height of a photo, in pixels before any scaling of the screen. They grow to fill the row.
@@ -100,6 +101,12 @@ pub enum Input {
     LocateSelected,
     /// Add locations to the photos without one.
     AddLocations,
+    /// Open the file at this position in the grid in the viewer.
+    View(u32),
+    /// Open the selected file in the viewer.
+    ViewSelected,
+    /// Select this file and scroll to it, as the viewer showed it last.
+    Reveal(PathBuf),
     /// Close the details.
     Unselect,
     /// A filter was chosen.
@@ -126,6 +133,8 @@ pub enum Output {
     },
     /// Open the page to add locations to these photos.
     Geotag(Geotag),
+    /// Open the viewer.
+    View(viewer::Init),
     /// Stop the job that is running.
     Cancel,
     /// This many photos have no location, so nothing was uploaded.
@@ -406,6 +415,11 @@ impl Component for Library {
             let kinds = Rc::clone(&kinds);
             move |tile| kinds.get().shows(tile.file.kind)
         });
+        // Sent by a double click or Enter.
+        grid.view.connect_activate({
+            let sender = sender.clone();
+            move |_, position| sender.input(Input::View(position))
+        });
         // Drag from a gap between the photos to select those in a rectangle.
         grid.view.set_enable_rubberband(true);
         grid.selection_model.connect_selection_changed({
@@ -429,6 +443,7 @@ impl Component for Library {
                 details::Output::Close => Input::Unselect,
                 details::Output::ShiftTime => Input::ShiftTime,
                 details::Output::Geotag => Input::LocateSelected,
+                details::Output::View => Input::ViewSelected,
             });
         let model = Library {
             folder: None,
@@ -531,6 +546,21 @@ impl Component for Library {
                 let files = self.files.iter().filter(|(_, marks)| is_unlocated(marks));
                 let files: Vec<_> = files.map(|(file, _)| file.clone()).collect();
                 self.geotag(&files, &sender);
+            }
+            Input::View(position) => {
+                if let Some(tile) = self.grid.get_visible(position) {
+                    self.view(&tile.borrow().file.path, &sender);
+                }
+            }
+            Input::ViewSelected => {
+                if let Some(file) = self.shown.first() {
+                    self.view(&file.path, &sender);
+                }
+            }
+            Input::Reveal(path) => {
+                self.grid.selection_model.unselect_all();
+                self.select(&HashSet::from([path]));
+                self.grid.view.grab_focus();
             }
             Input::Unselect => _ = self.grid.selection_model.unselect_all(),
         }
@@ -802,6 +832,17 @@ impl Library {
             paired: paired.into_iter().filter(can_change).cloned().collect(),
             thumbnails: self.thumbnails.clone(),
         }));
+    }
+
+    /// Opens the viewer at this file. It goes through the files that the filter lets through.
+    fn view(&self, path: &Path, sender: &ComponentSender<Self>) {
+        let files = (0..self.grid.selection_model.n_items())
+            .filter_map(|position| self.grid.get_visible(position))
+            .map(|tile| tile.borrow().file.clone());
+        if let Some(files) = viewer::Init::new(files, path) {
+            // Only fails if the window has been closed.
+            let _ = sender.output(Output::View(files));
+        }
     }
 
     fn report_not_uploaded(&self, sender: &ComponentSender<Self>) {

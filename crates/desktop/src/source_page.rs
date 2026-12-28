@@ -19,7 +19,7 @@ use crate::{
     progress::Activity,
     source_files::SourceFiles,
     sources::SourceRow,
-    toast,
+    toast, viewer,
 };
 
 pub struct SourcePage {
@@ -58,6 +58,12 @@ pub enum Input {
     Ended(usize),
     /// Another file was selected, or none.
     Selected,
+    /// Open the file at this position in the list in the viewer.
+    View(u32),
+    /// Open the selected file in the viewer.
+    ViewSelected,
+    /// Select this file and scroll to it, as the viewer showed it last.
+    Reveal(PathBuf),
     /// Close the details.
     Unselect,
     /// A filter was chosen.
@@ -82,6 +88,8 @@ pub enum Output {
     Cancel,
     /// Show the new files in the library.
     Review,
+    /// Open the viewer.
+    View(viewer::Init),
 }
 
 #[derive(Debug)]
@@ -284,16 +292,26 @@ impl Component for SourcePage {
             let sender = sender.clone();
             move || sender.input(Input::Selected)
         });
+        files.connect_open({
+            let sender = sender.clone();
+            move |position| sender.input(Input::View(position))
+        });
         let labels = Labels {
             title: "Library",
             done: "Imported",
             not_done: "Not imported yet",
             can_edit: false,
         };
-        let details = Details::builder()
-            .launch((labels, exiftool))
-            // It has no buttons for anything else.
-            .forward(sender.input_sender(), |_| Input::Unselect);
+        let details = Details::builder().launch((labels, exiftool)).forward(
+            sender.input_sender(),
+            |output| match output {
+                details::Output::View => Input::ViewSelected,
+                // It has no buttons for the others.
+                details::Output::Close | details::Output::ShiftTime | details::Output::Geotag => {
+                    Input::Unselect
+                }
+            },
+        );
         // The item in the menu finds the action by its name, with the name of the group in front.
         let import_and_upload = gio::SimpleAction::new("import-and-upload", None);
         import_and_upload.connect_activate({
@@ -356,6 +374,9 @@ impl Component for SourcePage {
             Input::Selected => self
                 .details
                 .emit(details::Input::Show(self.files.selected())),
+            Input::View(position) => view(self.files.to_view(position), &sender),
+            Input::ViewSelected => view(self.files.selected_to_view(), &sender),
+            Input::Reveal(path) => self.files.reveal(&path),
             Input::Unselect => self.files.unselect(),
             Input::Ended(imported) => self.to_review = imported,
             Input::Filter(filter) => self.files.set_filter(filter),
@@ -501,6 +522,14 @@ struct Message {
     icon: &'static str,
     title: &'static str,
     text: &'static str,
+}
+
+/// Opens the viewer, if there is anything to view.
+fn view(files: Option<viewer::Init>, sender: &ComponentSender<SourcePage>) {
+    if let Some(files) = files {
+        // Only fails if the window has been closed.
+        let _ = sender.output(Output::View(files));
+    }
 }
 
 fn counts(files: usize, new: usize) -> String {

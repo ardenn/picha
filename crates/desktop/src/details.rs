@@ -92,6 +92,8 @@ pub enum Output {
     ShiftTime,
     /// Say where the selected files were taken.
     Geotag,
+    /// Open the selected file in the viewer.
+    View,
 }
 
 #[relm4::component(pub)]
@@ -131,6 +133,17 @@ impl Component for Details {
                         set_content_fit: gtk::ContentFit::ScaleDown,
                         #[watch]
                         set_paintable: model.preview.as_ref(),
+                    },
+
+                    // Covers the preview, and only shows when the pointer is over it.
+                    add_overlay = &gtk::Button {
+                        set_tooltip_text: Some("Open in the Viewer"),
+                        add_css_class: "flat",
+                        #[watch]
+                        set_visible: model.can_view(),
+                        connect_clicked[sender] => move |_| {
+                            let _ = sender.output(Output::View);
+                        },
                     },
 
                     add_overlay = &gtk::Button {
@@ -370,6 +383,12 @@ impl Details {
 
     fn can_edit(&self) -> bool {
         !self.locked.is_busy && self.locked.uploaded < self.count()
+    }
+
+    fn can_view(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.file.kind != MediaKind::Sidecar)
     }
 
     fn is_video(&self) -> bool {

@@ -36,6 +36,7 @@ use crate::{
     source_page::{self, After, SourcePage},
     sources::{self, SourceRow},
     toast,
+    viewer::{self, Viewer},
 };
 
 /// The position of the library's row in `App::pages_list`.
@@ -62,6 +63,10 @@ pub struct App {
     source_page: Controller<SourcePage>,
     /// The page to add locations, which takes the place of the library while it is open.
     geotag: Option<Controller<Geotag>>,
+    /// Takes the place of the page it was opened from, while it is open.
+    viewer: Option<Controller<Viewer>>,
+    /// Whether the window fills the screen.
+    is_fullscreen: bool,
     history: Controller<History>,
     /// Holds the pages.
     pages: gtk::Stack,
@@ -282,6 +287,11 @@ pub enum Input {
     /// Add locations to photos in the library.
     Geotag(library::Geotag),
     CloseGeotag,
+    /// Open the viewer.
+    View(viewer::Init),
+    CloseViewer,
+    /// Whether the window fills the screen has changed.
+    Fullscreen(bool),
     /// Undo a change to metadata. The description is that of the change.
     Undo {
         batch: i64,
@@ -334,6 +344,9 @@ impl Component for App {
                     sender.input(Input::Focused);
                 }
             },
+            connect_fullscreened_notify[sender] => move |window| {
+                sender.input(Input::Fullscreen(window.is_fullscreen()));
+            },
 
             // Shows short messages over its content.
             #[local_ref]
@@ -378,6 +391,10 @@ impl Component for App {
                         set_max_sidebar_width: 280.0,
                         #[watch]
                         set_visible: !model.needs_setup(),
+                        // Shows only the content, for as long as the viewer fills the screen.
+                        #[watch]
+                        set_collapsed: model.is_fullscreen && model.viewer.is_some(),
+                        set_show_content: true,
 
                         #[wrap(Some)]
                         set_sidebar = &adw::NavigationPage {
@@ -432,6 +449,8 @@ impl Component for App {
                                                     sender.input(Input::ShowSource(row.index()));
                                                 }
                                             },
+                                            // Selecting the row of the page that is open already does nothing.
+                                            connect_row_activated[sender] => move |_, _| sender.input(Input::CloseViewer),
                                         },
 
                                         gtk::Button {
@@ -461,6 +480,8 @@ impl Component for App {
                                                     sender.input(Input::ShowPage(row.index()));
                                                 }
                                             },
+                                            // Selecting the row of the page that is open already does nothing.
+                                            connect_row_activated[sender] => move |_, _| sender.input(Input::CloseViewer),
 
                                             gtk::Box {
                                                 set_spacing: 12,
@@ -567,6 +588,7 @@ impl Component for App {
                                 add_named: (model.history.widget(), Some("history")),
                                 #[watch]
                                 set_visible_child_name: match model.page {
+                                    _ if model.viewer.is_some() => "viewer",
                                     Page::Library if model.geotag.is_some() => "geotag",
                                     Page::Library => "library",
                                     Page::Source(_) => "source",
@@ -618,6 +640,7 @@ impl Component for App {
                         Input::Edit { description, edits }
                     }
                     library::Output::Geotag(photos) => Input::Geotag(photos),
+                    library::Output::View(files) => Input::View(files),
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
@@ -629,9 +652,12 @@ impl Component for App {
                     source_page::Output::Import(source, after) => Input::Import(source, after),
                     source_page::Output::Cancel => Input::Cancel,
                     source_page::Output::Review => Input::Review,
+                    source_page::Output::View(files) => Input::View(files),
                 },
             ),
             geotag: None,
+            viewer: None,
+            is_fullscreen: false,
             history: History::builder().launch(()).forward(
                 sender.input_sender(),
                 |history::Output::Undo { batch, description }| Input::Undo { batch, description },
@@ -765,6 +791,9 @@ impl Component for App {
             }
             Input::Geotag(photos) => self.open_geotag(photos, &sender),
             Input::CloseGeotag => self.close_geotag(),
+            Input::View(files) => self.open_viewer(files, &sender),
+            Input::CloseViewer => self.go_back_from_viewer(),
+            Input::Fullscreen(is_fullscreen) => self.set_fullscreen(is_fullscreen),
             Input::Undo { batch, description } => {
                 let title = edit::undo_description(&description);
                 self.start_edit(EditWork::Undo(batch), title, &sender);
@@ -929,6 +958,7 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        self.close_viewer();
         if self.page != page {
             match page {
                 Page::Library => self.library.emit(library::Input::Opening),
@@ -1131,6 +1161,49 @@ impl App {
             // Otherwise nothing would be shown once the page is gone.
             self.pages.set_visible_child_name("library");
             self.pages.remove(page.widget());
+        }
+    }
+
+    fn open_viewer(&mut self, files: viewer::Init, sender: &ComponentSender<Self>) {
+        self.close_viewer();
+        let viewer = Viewer::builder()
+            .launch(files)
+            .forward(sender.input_sender(), |viewer::Output::Close| {
+                Input::CloseViewer
+            });
+        viewer.emit(viewer::Input::Fullscreen(self.is_fullscreen));
+        self.pages.add_named(viewer.widget(), Some("viewer"));
+        self.viewer = Some(viewer);
+    }
+
+    fn set_fullscreen(&mut self, is_fullscreen: bool) {
+        self.is_fullscreen = is_fullscreen;
+        if let Some(viewer) = &self.viewer {
+            viewer.emit(viewer::Input::Fullscreen(is_fullscreen));
+        }
+    }
+
+    /// Closes the viewer, and shows the file it had open on the page below.
+    fn go_back_from_viewer(&mut self) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let path = viewer.model().file().path.clone();
+        self.close_viewer();
+        match self.page {
+            Page::Library => self.library.emit(library::Input::Reveal(path)),
+            Page::Source(_) => self.source_page.emit(source_page::Input::Reveal(path)),
+            Page::History => {}
+        }
+    }
+
+    fn close_viewer(&mut self) {
+        if let Some(viewer) = self.viewer.take() {
+            // The next page has no button to leave the full screen.
+            if let Some(window) = self.pages.root().and_downcast::<gtk::Window>() {
+                window.unfullscreen();
+            }
+            self.pages.remove(viewer.widget());
         }
     }
 
