@@ -591,7 +591,7 @@ fn one_decimal(number: f64) -> f64 {
 }
 
 /// Writes a length as in "0:05" or "1:02:03".
-fn length(seconds: f64) -> String {
+pub fn length(seconds: f64) -> String {
     let seconds = Duration::try_from_secs_f64(seconds.round())
         .unwrap_or_default()
         .as_secs();

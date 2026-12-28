@@ -60,6 +60,8 @@ fn main() {
         ApplicationFlags::default()
     };
     log::start(args.debug);
+    // Starts GStreamer, which has to come before any video.
+    clapper_player::init().expect("GStreamer should start");
     gio::resources_register_include!("picha.gresource").expect("the resources should be valid");
     let app = adw::Application::new(Some(APP_ID), flags);
     // Sent when Picha is opened again.

@@ -1,29 +1,46 @@
 //! The page that shows one photo or video at a time, in place of the page it was opened from.
 
-use std::{collections::HashMap, path::Path};
+mod video;
+
+use std::{cell::Cell, collections::HashMap, path::Path, time::Duration};
 
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{media::MediaKind, scan::MediaFile};
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    adw, gtk,
+};
 use tracing::warn;
 
+use self::video::Video;
 use crate::details::load_preview;
 
 /// The longest side of a photo, in pixels, if the size of the screen isn't known.
 const DEFAULT_SIDE: u32 = 2560;
+/// How long the controls stay on a full screen once the pointer rests.
+const REST: Duration = Duration::from_millis(2500);
 
 pub struct Viewer {
     files: Vec<MediaFile>,
     /// The position in `files` of the one that is shown. There always is one.
     index: usize,
-    /// The file that is shown and its neighbours, by position. `None` for one that can't be shown.
+    /// The file that is shown and its neighbours, by position. `None` for one that can't be shown. Videos are
+    /// only here if they can't be played.
     images: HashMap<usize, Option<gdk::Texture>>,
     /// The position of the file that is being read. Only one is at a time, as each takes a lot of memory.
     reading: Option<usize>,
     /// How large to make a photo.
     side: u32,
     is_fullscreen: bool,
+    /// Whether the pointer hasn't moved for a while on a full screen, which hides the controls.
+    is_resting: bool,
+    /// Waits for the pointer to rest.
+    resting: Option<glib::JoinHandle<()>>,
+    /// Plays the videos. `None` if there are none among the files.
+    video: Option<Controller<Video>>,
+    /// The size and frame rate of the video that is shown, once they are known.
+    format: Option<String>,
 }
 
 /// The files to go through, and which one to start with.
@@ -54,6 +71,14 @@ pub enum Input {
     Fullscreen(bool),
     /// Leave the full screen, or else the viewer.
     Escape,
+    /// The pointer was moved.
+    PointerMoved,
+    /// The pointer hasn't moved for a while.
+    PointerRests,
+    /// Sent by the component that plays videos.
+    Video(video::Output),
+    /// A key for the video, if one is shown.
+    ControlVideo(video::Input),
     /// Let the user choose another program to open the file with.
     OpenWith,
 }
@@ -80,11 +105,20 @@ impl Component for Viewer {
     view! {
         // Keeps bars fixed at the top or bottom, with the content between them.
         adw::ToolbarView {
+            // Has the controls of a video, which `init` adds.
             #[watch]
-            set_reveal_top_bars: !model.is_fullscreen,
+            set_reveal_bottom_bars: model.is_video() && !model.is_resting,
+            // Otherwise the picture would change size each time they come and go.
+            #[watch]
+            set_extend_content_to_bottom_edge: model.is_fullscreen,
+            #[watch]
+            set_cursor_from_name: model.is_resting.then_some("none"),
 
             // The title bar, with room for buttons at either end.
             add_top_bar = &adw::HeaderBar {
+                // `set_reveal_top_bars` would slide it, after which GTK 4.22 leaves bits of the title behind.
+                #[watch]
+                set_visible: !model.is_fullscreen,
                 // The one of our own closes the viewer. This one would show the sidebar.
                 set_show_back_button: false,
 
@@ -164,6 +198,10 @@ impl Component for Viewer {
                         set_paintable: model.image(),
                     },
 
+                    // Holds the picture of a video.
+                    #[name = "screen"]
+                    add_named[Some("video")] = &adw::Bin {},
+
                     // Last, as the children have to be there first.
                     #[watch]
                     set_visible_child_name: model.view(),
@@ -179,7 +217,7 @@ impl Component for Viewer {
                     add_css_class: "osd",
                     add_css_class: "circular",
                     #[watch]
-                    set_visible: model.index > 0,
+                    set_visible: model.index > 0 && !model.is_resting,
                     connect_clicked => Input::Previous,
                 },
 
@@ -192,7 +230,7 @@ impl Component for Viewer {
                     add_css_class: "osd",
                     add_css_class: "circular",
                     #[watch]
-                    set_visible: model.index + 1 < model.files.len(),
+                    set_visible: model.index + 1 < model.files.len() && !model.is_resting,
                     connect_clicked => Input::Next,
                 },
 
@@ -205,7 +243,7 @@ impl Component for Viewer {
                     add_css_class: "osd",
                     add_css_class: "circular",
                     #[watch]
-                    set_visible: model.is_fullscreen,
+                    set_visible: model.is_fullscreen && !model.is_resting,
                     connect_clicked => Input::ToggleFullscreen,
                 },
             },
@@ -224,10 +262,25 @@ impl Component for Viewer {
             reading: None,
             side: screen_side().unwrap_or(DEFAULT_SIDE),
             is_fullscreen: false,
+            is_resting: false,
+            resting: None,
+            video: None,
+            format: None,
         };
+        if model.files.iter().any(|file| file.kind == MediaKind::Video) {
+            let video = Video::builder()
+                .launch(())
+                .forward(sender.input_sender(), Input::Video);
+            root.add_bottom_bar(video.widget());
+            model.video = Some(video);
+        }
         let widgets = view_output!();
+        if let Some(video) = &model.video {
+            widgets.screen.set_child(Some(video.model().surface()));
+        }
         root.add_controller(shortcuts(&sender));
-        model.read(&sender);
+        root.add_controller(pointer(&sender));
+        model.open(&sender);
         ComponentParts { model, widgets }
     }
 
@@ -244,11 +297,48 @@ impl Component for Viewer {
                     window.set_fullscreened(!window.is_fullscreen());
                 }
             }
-            Input::Fullscreen(is_fullscreen) => self.is_fullscreen = is_fullscreen,
+            Input::Fullscreen(is_fullscreen) => {
+                self.is_fullscreen = is_fullscreen;
+                if let Some(video) = &self.video {
+                    // In `style.css`, as they are then on top of the picture.
+                    video
+                        .widget()
+                        .set_class_active("fills-screen", is_fullscreen);
+                }
+                self.wait_for_rest(&sender);
+            }
+            Input::PointerMoved => self.wait_for_rest(&sender),
+            // The controls stay for as long as the pointer is on them.
+            Input::PointerRests if self.is_pointer_on_controls() => self.wait_for_rest(&sender),
+            Input::PointerRests => self.is_resting = self.is_fullscreen,
+            Input::Video(video::Output::ToggleFullscreen) => sender.input(Input::ToggleFullscreen),
+            // Another file may have been opened since.
+            Input::Video(video::Output::Unplayable(path)) if self.file().path == path => {
+                self.images.insert(self.index, None);
+            }
+            Input::Video(video::Output::Format {
+                path,
+                width,
+                height,
+                frame_rate,
+            }) if self.file().path == path => {
+                let size = resolution(width, height);
+                self.format = Some(format!("{size} · {frame_rate:.0} fps"));
+            }
+            Input::Video(video::Output::Unplayable(_) | video::Output::Format { .. }) => {}
+            Input::ControlVideo(input) => {
+                if let Some(video) = &self.video {
+                    video.emit(input);
+                }
+            }
             Input::Escape if self.is_fullscreen => sender.input(Input::ToggleFullscreen),
             // Only fails if the window has been closed.
             Input::Escape => _ = sender.output(Output::Close),
             Input::OpenWith => {
+                // Otherwise it would go on while the other program plays it too.
+                if let Some(video) = &self.video {
+                    video.emit(video::Input::Pause);
+                }
                 let file = gio::File::for_path(&self.file().path);
                 let launcher = gtk::FileLauncher::new(Some(&file));
                 // Asks which program to use, even if there is a default one.
@@ -289,8 +379,48 @@ impl Viewer {
         if index < self.files.len() {
             self.index = index;
             self.images.retain(|other, _| other.abs_diff(index) <= 1);
-            self.read(sender);
+            self.open(sender);
         }
+    }
+
+    /// Starts playing the file if it is a video, and reads the photos that are needed.
+    fn open(&mut self, sender: &ComponentSender<Self>) {
+        self.format = None;
+        if let Some(video) = &self.video {
+            video.emit(if self.is_video() {
+                video::Input::Open(self.file().path.clone())
+            } else {
+                video::Input::Close
+            });
+        }
+        self.read(sender);
+    }
+
+    /// Whether a video is shown that can be played, as far as is known.
+    fn is_video(&self) -> bool {
+        self.file().kind == MediaKind::Video && !self.images.contains_key(&self.index)
+    }
+
+    /// Shows the controls until the pointer has rested for a while.
+    fn wait_for_rest(&mut self, sender: &ComponentSender<Self>) {
+        self.is_resting = false;
+        if let Some(resting) = self.resting.take() {
+            resting.abort();
+        }
+        if self.is_fullscreen {
+            let sender = sender.clone();
+            self.resting = Some(glib::spawn_future_local(async move {
+                glib::timeout_future(REST).await;
+                sender.input(Input::PointerRests);
+            }));
+        }
+    }
+
+    fn is_pointer_on_controls(&self) -> bool {
+        self.video.as_ref().is_some_and(|video| {
+            let flags = video.widget().state_flags();
+            flags.contains(gtk::StateFlags::PRELIGHT)
+        })
     }
 
     /// Reads the next file that is needed in the background, unless one is being read already.
@@ -298,7 +428,9 @@ impl Viewer {
         if self.reading.is_some() {
             return;
         }
-        let is_read = |index| self.images.contains_key(&index);
+        let is_read = |index: usize| {
+            self.files[index].kind == MediaKind::Video || self.images.contains_key(&index)
+        };
         let Some(index) = next_to_read(self.index, self.files.len(), is_read) else {
             return;
         };
@@ -314,6 +446,7 @@ impl Viewer {
 
     fn view(&self) -> &'static str {
         match self.images.get(&self.index) {
+            None if self.is_video() => "video",
             None => "reading",
             Some(None) => "unreadable",
             Some(Some(_)) => "image",
@@ -326,7 +459,10 @@ impl Viewer {
     }
 
     fn subtitle(&self) -> String {
-        let position = format!("{} of {}", self.index + 1, self.files.len());
+        let mut position = format!("{} of {}", self.index + 1, self.files.len());
+        if let Some(format) = &self.format {
+            position = format!("{position} · {format}");
+        }
         match ZonedDateTime::try_from(self.file().modified) {
             Ok(time) => format!("{position} · {}", time.strftime("%-d %b %Y")),
             // Too far off to be real.
@@ -341,6 +477,17 @@ fn next_to_read(index: usize, count: usize, is_read: impl Fn(usize) -> bool) -> 
         .into_iter()
         .flatten()
         .find(|index| *index < count && !is_read(*index))
+}
+
+/// Writes the size of a video the way cameras do, as in "5.3K", "4K" or "1080p".
+fn resolution(width: i32, height: i32) -> String {
+    // One that was filmed upright counts the same.
+    let (long, short) = (width.max(height), width.min(height));
+    if long < 2000 {
+        return format!("{short}p");
+    }
+    // Leaves out a decimal that is zero.
+    format!("{}K", (f64::from(long) / 100.0).round() / 10.0).replace("3.8K", "4K")
 }
 
 /// The longest side of the largest screen, in its own pixels.
@@ -377,11 +524,30 @@ fn shortcuts(sender: &ComponentSender<Viewer>) -> gtk::EventControllerKey {
             gdk::Key::Right => Input::Next,
             gdk::Key::F11 => Input::ToggleFullscreen,
             gdk::Key::Escape => Input::Escape,
+            // Does nothing while a photo is shown.
+            gdk::Key::space => Input::ControlVideo(video::Input::TogglePlaying),
+            gdk::Key::comma => Input::ControlVideo(video::Input::PreviousFrame),
+            gdk::Key::period => Input::ControlVideo(video::Input::NextFrame),
             _ => return glib::Propagation::Proceed,
         });
         glib::Propagation::Stop
     });
     keys
+}
+
+/// Tells when the pointer is moved.
+fn pointer(sender: &ComponentSender<Viewer>) -> gtk::EventControllerMotion {
+    let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let sender = sender.clone();
+    let last = Cell::new((0.0, 0.0));
+    motion.connect_motion(move |_, x, y| {
+        // Also sent when something else moves below the pointer.
+        if last.replace((x, y)) != (x, y) {
+            sender.input(Input::PointerMoved);
+        }
+    });
+    motion
 }
 
 #[cfg(test)]
@@ -408,6 +574,15 @@ mod tests {
         assert_eq!(open("b.mp4"), Some((2, 1)));
         assert_eq!(open("a.xmp"), None);
         assert_eq!(open("gone.jpg"), None);
+    }
+
+    #[test]
+    fn writes_the_size_of_a_video() {
+        assert_eq!(resolution(5312, 2988), "5.3K");
+        assert_eq!(resolution(3840, 2160), "4K");
+        assert_eq!(resolution(2160, 3840), "4K");
+        assert_eq!(resolution(2704, 1520), "2.7K");
+        assert_eq!(resolution(1920, 1080), "1080p");
     }
 
     #[test]

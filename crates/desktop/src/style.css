@@ -110,3 +110,11 @@ toggle-group.filters > toggle {
   border-radius: 0;
   background-color: #000000;
 }
+
+/* On a full screen, the controls are on top of the video, so they are dark in both styles too. */
+.video-controls.fills-screen {
+  padding: 12px;
+  border-radius: 12px;
+  background-color: alpha(black, 0.7);
+  color: #ffffff;
+}
