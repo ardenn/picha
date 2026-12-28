@@ -473,7 +473,9 @@ impl Progress<'_> {
                     SkipReason::NoLocation => self.summary.held_back += 1,
                     SkipReason::Withheld(Withheld::Deleted) => self.summary.deleted += 1,
                     SkipReason::Withheld(Withheld::Changed) => self.summary.changed += 1,
-                    SkipReason::AlreadyInImmich | SkipReason::Sidecar => {}
+                    SkipReason::Withheld(Withheld::PassedOver)
+                    | SkipReason::AlreadyInImmich
+                    | SkipReason::Sidecar => {}
                 }
             }
             SyncEvent::Failed { .. } => self.summary.failed += 1,

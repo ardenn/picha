@@ -23,7 +23,7 @@ gst-app = { package = "gstreamer-app", version = "0.25.2" }
 picha-core = { path = "crates/core" }
 picha-telemetry = { path = "crates/telemetry" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-jiff = "1.1.1"
+jiff = { version = "1.1.1", features = ["serde"] }
 relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_49"] }
 reqwest = { version = "0.13.5", features = ["json", "multipart", "stream"] }
 rpassword = "8.0.0"

@@ -36,6 +36,12 @@ pub enum ImmichError {
 }
 
 impl ImmichError {
+    /// Whether the API key lacks a permission.
+    #[must_use]
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Refused { status, .. } if *status == StatusCode::FORBIDDEN)
+    }
+
     /// Whether the same request could work a little later.
     #[must_use]
     pub fn is_temporary(&self) -> bool {

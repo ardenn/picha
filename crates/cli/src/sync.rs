@@ -75,7 +75,7 @@ pub async fn run(
     }
     if summary.changed > 0 {
         output.line(format_args!(
-            "{} changed after their upload, held back",
+            "{} changed after their upload, left out",
             summary.changed
         ));
     }
@@ -121,6 +121,7 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                     SkipReason::NoLocation => "it has no location",
                     SkipReason::Withheld(Withheld::Deleted) => "it was deleted from Immich",
                     SkipReason::Withheld(Withheld::Changed) => "it was changed after its upload",
+                    SkipReason::Withheld(Withheld::PassedOver) => "it was passed over before",
                 };
                 output.detail(format_args!("Skipped {}: {reason}", path.display()));
                 output.file_finished();

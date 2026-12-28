@@ -369,6 +369,26 @@ async fn a_changed_file_stays_deleted_from_the_server() {
 }
 
 #[tokio::test]
+async fn a_changed_file_stays_passed_over() {
+    let fixture = Fixture::new(&["a.jpg"]);
+    let old = hash_file(&fixture.files()[0].path).unwrap();
+    let database = fixture.database();
+    database.record_passed_over(&old).unwrap();
+
+    let planned = fixture.plan(FORWARD).await;
+    let (summary, _) = fixture.apply(planned).await;
+    assert_eq!(summary.changed, 1);
+
+    let file = &fixture.files()[0];
+    let new = hash_file(&file.path).unwrap();
+    assert_ne!(new, old);
+    let folder = file.path.parent().unwrap();
+    let server = "work".parse().unwrap();
+    let withheld = database.withheld(&server, folder, file, &new).unwrap();
+    assert_eq!(withheld, Some(Withheld::PassedOver));
+}
+
+#[tokio::test]
 async fn an_earlier_change_is_undone_only_after_the_later_one() {
     let fixture = Fixture::new(&["a.jpg"]);
     for _ in 0..2 {

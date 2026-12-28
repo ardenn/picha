@@ -84,6 +84,7 @@ fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
                 SkipReason::AlreadyImported => "already imported",
                 SkipReason::Duplicate => "the same as another file",
                 SkipReason::SidecarAlone => "its photo or video isn't being imported",
+                SkipReason::InImmich => "already in Immich",
             };
             output.detail(format_args!("Skipped {}: {reason}", path.display()));
             output.file_finished();

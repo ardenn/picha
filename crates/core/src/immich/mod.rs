@@ -32,6 +32,8 @@ const UPLOAD_PATIENCE: Patience = Patience {
     sending: Duration::from_mins(1),
     answer: Duration::from_mins(5),
 };
+/// The most assets that Immich lists at once.
+const SEARCH_PAGE: u32 = 1000;
 /// How much of a file is read at a time during an upload: 64 KiB.
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
@@ -67,6 +69,21 @@ pub enum UploadStatus {
     Created,
     /// The server already had a file with the same contents and kept that one.
     Duplicate,
+}
+
+/// A photo or video on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    #[serde(rename = "originalFileName")]
+    pub name: String,
+    /// The time in the place it was taken, which the server writes as if it were UTC.
+    #[serde(rename = "localDateTime")]
+    pub local: Timestamp,
+    /// When it was taken, or when the file was made if that isn't known.
+    #[serde(rename = "fileCreatedAt")]
+    pub created: Timestamp,
+    pub is_trashed: bool,
 }
 
 impl Client {
@@ -143,6 +160,43 @@ impl Client {
             .iter()
             .filter_map(|checksum| Some((*checksum, asset_ids.remove(&checksum.to_string())?)))
             .collect())
+    }
+
+    /// Lists what was taken between these moments, including what is in the bin. Needs the permission `asset.read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server can't be reached or refuses the request.
+    pub async fn find_taken_between(
+        &self,
+        after: Timestamp,
+        before: Timestamp,
+    ) -> Result<Vec<Asset>, ImmichError> {
+        let mut assets = Vec::new();
+        let mut page = Some(1);
+        while let Some(number) = page {
+            let search = SearchRequest {
+                taken_after: after,
+                taken_before: before,
+                with_deleted: true,
+                size: SEARCH_PAGE,
+                page: number,
+            };
+            let request = self
+                .http
+                .post(format!("{}/search/metadata", self.api_url))
+                .json(&search)
+                .timeout(REQUEST_TIMEOUT);
+            let response: SearchResponse = send(request).await?.json().await?;
+            assets.extend(response.assets.items);
+            page = response
+                .assets
+                .next_page
+                .and_then(|next| next.parse().ok())
+                // Otherwise a server that repeats itself would never let this end.
+                .filter(|next| *next > number);
+        }
+        Ok(assets)
     }
 
     /// Uploads a file, streaming it from disk. There is no overall time limit, as a large file can take
@@ -256,6 +310,29 @@ struct CheckResult {
     id: String,
     /// Present only if the server already has the file.
     asset_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchRequest {
+    taken_after: Timestamp,
+    taken_before: Timestamp,
+    with_deleted: bool,
+    size: u32,
+    page: u32,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    assets: SearchPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchPage {
+    items: Vec<Asset>,
+    /// The number of the next page, as text.
+    next_page: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -378,6 +455,36 @@ mod tests {
             .await
             .unwrap();
         assert!(existing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lists_every_page_of_what_was_taken() {
+        let server = MockServer::start().await;
+        for (page, name, next) in [(1, "a.jpg", Some("2")), (2, "b.jpg", None)] {
+            Mock::given(method("POST"))
+                .and(path("/api/search/metadata"))
+                .and(body_json(json!({
+                    "takenAfter": "2026-10-10T00:00:00Z", "takenBefore": "2026-10-12T00:00:00Z",
+                    "withDeleted": true, "size": 1000, "page": page,
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "assets": {
+                    "count": 1, "nextPage": next, "items": [{
+                        "id": name, "originalFileName": name, "isTrashed": false,
+                        "localDateTime": "2026-10-11T09:42:17.870Z", "fileCreatedAt": "2026-10-11T06:42:17.870Z",
+                    }],
+                }})))
+                .mount(&server)
+                .await;
+        }
+        let assets = client(&server.uri())
+            .find_taken_between(
+                "2026-10-10T00:00:00Z".parse().unwrap(),
+                "2026-10-12T00:00:00Z".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let names: Vec<_> = assets.iter().map(|asset| asset.name.as_str()).collect();
+        assert_eq!(names, ["a.jpg", "b.jpg"]);
     }
 
     #[tokio::test]

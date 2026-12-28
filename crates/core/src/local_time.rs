@@ -109,15 +109,30 @@ pub fn find(
     here: &TimeZone,
     mut on_batch: impl FnMut(Vec<(PathBuf, DateTime)>) -> bool,
 ) -> Result<(), LocalTimeError> {
-    let local = |file: &MediaFile, recorded: Recorded| {
-        let local = recorded.local(here)?;
-        Some((file.path.clone(), local.time))
-    };
+    read(database, folder, files, |batch| {
+        let local = |(file, recorded): (&MediaFile, Recorded)| {
+            Some((file.path.clone(), recorded.local(here)?.time))
+        };
+        on_batch(batch.into_iter().filter_map(local).collect())
+    })
+}
+
+/// Finds what `files` record about when they were taken, in the same way as [`find`].
+///
+/// # Errors
+///
+/// Returns an error if `exiftool` can't be used, or if there is a problem with the database.
+pub fn read<'a>(
+    database: &Database,
+    folder: &Path,
+    files: &'a [MediaFile],
+    mut on_batch: impl FnMut(Vec<(&'a MediaFile, Recorded)>) -> bool,
+) -> Result<(), LocalTimeError> {
     let mut known = Vec::new();
     let mut unknown = Vec::new();
     for file in files {
         match database.saved_time(folder, file)? {
-            Some(recorded) => known.extend(local(file, recorded)),
+            Some(recorded) => known.push((file, recorded)),
             None => unknown.push(file),
         }
     }
@@ -128,11 +143,11 @@ pub fn find(
         let paths: Vec<&Path> = batch.iter().map(|file| file.path.as_path()).collect();
         let mut read = metadata::times(&paths)?;
         let mut found = Vec::new();
-        for file in batch {
+        for &file in batch {
             // Isn't there if the file couldn't be opened, so that is tried again next time.
             if let Some(recorded) = file.path.to_str().and_then(|path| read.remove(path)) {
                 database.save_time(folder, file, &recorded)?;
-                found.extend(local(file, recorded));
+                found.push((file, recorded));
             }
         }
         if !on_batch(found) {

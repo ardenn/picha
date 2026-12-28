@@ -22,6 +22,8 @@ pub enum Filter {
     /// New photos without a location. Only the library has this one.
     NoLocation,
     Done,
+    /// Files that aren't uploaded with the rest. Only the library has this one.
+    LeftOut,
 }
 
 impl Filter {
@@ -32,13 +34,20 @@ impl Filter {
             Self::New => "new",
             Self::NoLocation => "no-location",
             Self::Done => "done",
+            Self::LeftOut => "left-out",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::All, Self::New, Self::NoLocation, Self::Done]
-            .into_iter()
-            .find(|filter| filter.name() == name)
+        [
+            Self::All,
+            Self::New,
+            Self::NoLocation,
+            Self::Done,
+            Self::LeftOut,
+        ]
+        .into_iter()
+        .find(|filter| filter.name() == name)
     }
 
     fn shows(self, is_done: bool, is_unlocated: bool, is_withheld: bool) -> bool {
@@ -47,6 +56,7 @@ impl Filter {
             Self::New => !is_done && !is_withheld,
             Self::NoLocation => is_unlocated,
             Self::Done => is_done,
+            Self::LeftOut => is_withheld,
         }
     }
 }
@@ -253,6 +263,7 @@ fn withheld_label(withheld: Withheld) -> &'static str {
     match withheld {
         Withheld::Deleted => "Deleted from Immich",
         Withheld::Changed => "Changed after its upload",
+        Withheld::PassedOver => "Not uploaded before",
     }
 }
 
@@ -344,6 +355,9 @@ mod tests {
         let shows = set.predicate();
         let results: Vec<_> = set.iter().map(|(_, marks)| shows(marks)).collect();
         assert_eq!(results, [true, false]);
+        set.set_filter(Filter::LeftOut);
+        let results: Vec<_> = set.iter().map(|(_, marks)| shows(marks)).collect();
+        assert_eq!(results, [false, true]);
         // It was uploaded after all.
         set.mark_done(Path::new("b"));
         assert_eq!(counts(&set), (1, 0, 0));
@@ -351,7 +365,13 @@ mod tests {
 
     #[test]
     fn finds_a_filter_by_its_name() {
-        for filter in [Filter::All, Filter::New, Filter::NoLocation, Filter::Done] {
+        for filter in [
+            Filter::All,
+            Filter::New,
+            Filter::NoLocation,
+            Filter::Done,
+            Filter::LeftOut,
+        ] {
             assert_eq!(Filter::from_name(filter.name()), Some(filter));
         }
         assert_eq!(Filter::from_name("other"), None);

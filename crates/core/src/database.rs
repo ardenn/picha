@@ -32,6 +32,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/4-specials.sql")),
     M::up(include_str!("migrations/5-times.sql")),
     M::up(include_str!("migrations/6-deleted-uploads.sql")),
+    M::up(include_str!("migrations/7-passed-over.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -69,6 +70,8 @@ pub enum Withheld {
     Deleted,
     /// An earlier version of it was uploaded, and another program has changed it since. Immich would keep both.
     Changed,
+    /// The user had left it out of Immich before importing it.
+    PassedOver,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +236,34 @@ impl Database {
                 import_path.to_string_lossy(),
                 moment(imported_at),
             ),
+        )?;
+        Ok(())
+    }
+
+    /// Remembers a file that needs no import, as Immich has it already. It counts as imported from now on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_in_immich(
+        &self,
+        checksum: &Checksum,
+        source_path: &Path,
+        recorded_at: Timestamp,
+    ) -> Result<(), DatabaseError> {
+        // There is no copy in the import folder.
+        self.record_import(checksum, source_path, Path::new(""), recorded_at)
+    }
+
+    /// Remembers that the user had left a file out of Immich before importing it, so that it isn't uploaded by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_passed_over(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO passed_over (sha1) VALUES (?1) ON CONFLICT DO NOTHING",
+            [checksum],
         )?;
         Ok(())
     }
@@ -538,6 +569,13 @@ impl Database {
         if is_deleted {
             return Ok(Some(Withheld::Deleted));
         }
+        let is_passed_over = self
+            .connection
+            .prepare_cached("SELECT 1 FROM passed_over WHERE sha1 = ?1")?
+            .exists([checksum])?;
+        if is_passed_over {
+            return Ok(Some(Withheld::PassedOver));
+        }
         let Some(look) = Look::new(folder, file) else {
             return Ok(None);
         };
@@ -675,6 +713,10 @@ impl Database {
             "INSERT INTO uploads (server, sha1, asset_id, recorded_at, is_deleted)
              SELECT server, ?2, asset_id, recorded_at, 1 FROM uploads WHERE sha1 = ?1 AND is_deleted
              ON CONFLICT DO NOTHING",
+            (edit.old_checksum, edit.new_checksum),
+        )?;
+        self.connection.execute(
+            "INSERT INTO passed_over (sha1) SELECT ?2 FROM passed_over WHERE sha1 = ?1 ON CONFLICT DO NOTHING",
             (edit.old_checksum, edit.new_checksum),
         )?;
         self.save_checksum(import_folder, edit.new_file, &edit.new_checksum)?;

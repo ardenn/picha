@@ -8,7 +8,7 @@ use std::{
     path::{self, Path, PathBuf},
 };
 
-use jiff::ZonedDateTime;
+use jiff::{Timestamp, ZonedDateTime};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -67,6 +67,8 @@ pub enum SkipReason {
     Duplicate,
     /// A sidecar whose photo or video isn't being imported.
     SidecarAlone,
+    /// A comparison found it there.
+    InImmich,
 }
 
 /// Why one file could not be imported.
@@ -103,6 +105,15 @@ pub enum ImportError {
     Database(#[from] DatabaseError),
 }
 
+/// What a comparison with Immich found out about the files of a source, by their paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// Not to be copied, but remembered as imported.
+    pub in_immich: HashSet<PathBuf>,
+    /// To be imported, but not uploaded by themselves.
+    pub passed_over: HashSet<PathBuf>,
+}
+
 /// How many files ended each way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -134,8 +145,36 @@ pub fn import(
     cancel: &CancellationToken,
     on_event: impl FnMut(ImportEvent),
 ) -> Result<Summary, ImportError> {
+    let compared = Compared::default();
+    import_compared(
+        &compared,
+        database,
+        source,
+        import_folder,
+        now,
+        cancel,
+        on_event,
+    )
+}
+
+/// Does the same as [`import`], going by what is known about the files from a comparison with Immich.
+///
+/// Files that are there already still have to be read once, to recognise them later. That is left until the end.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`import`].
+pub fn import_compared(
+    compared: &Compared,
+    database: &Database,
+    source: &Path,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    cancel: &CancellationToken,
+    on_event: impl FnMut(ImportEvent),
+) -> Result<Summary, ImportError> {
     run(
-        Mode::Import,
+        Mode::Import(compared),
         database,
         source,
         import_folder,
@@ -173,13 +212,13 @@ pub fn preview(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Mode {
-    Import,
+enum Mode<'a> {
+    Import(&'a Compared),
     Preview,
 }
 
 fn run(
-    mode: Mode,
+    mode: Mode<'_>,
     database: &Database,
     source: &Path,
     import_folder: &Path,
@@ -207,14 +246,31 @@ fn run(
     };
 
     let files = find_files(&source, &mut progress);
-    let sets = skip_known(database, &source, group_into_sets(files), &mut progress)?;
+    let mut sets = skip_known(database, &source, group_into_sets(files), &mut progress)?;
+    let nothing = HashSet::new();
+    let in_immich = match mode {
+        Mode::Import(compared) => &compared.in_immich,
+        Mode::Preview => &nothing,
+    };
+    // `false` comes first.
+    sets.sort_by_key(|(_, set)| {
+        set.iter()
+            .all(|file| file.kind == MediaKind::Sidecar || in_immich.contains(&file.path))
+    });
     let mut checksums = HashSet::new();
     let mut names = HashSet::new();
     for (stem, set) in sets {
         if progress.should_stop() {
             break;
         }
-        let new = keep_new(database, &source, set, &mut checksums, &mut progress)?;
+        let new = keep_new(
+            database,
+            &source,
+            set,
+            in_immich,
+            &mut checksums,
+            &mut progress,
+        )?;
         if new.is_empty() {
             continue;
         }
@@ -224,10 +280,11 @@ fn run(
         }
         for copy in plan_set(&source, import_folder, now.date(), &stem, new, &mut names)? {
             let event = match mode {
-                Mode::Import => {
+                Mode::Import(compared) => {
                     let path = copy.from.clone();
+                    let is_passed_over = compared.passed_over.contains(&path);
                     progress.report(ImportEvent::Importing { path });
-                    import_and_record(database, import_folder, now, copy)?
+                    import_and_record(database, import_folder, now, copy, is_passed_over)?
                 }
                 Mode::Preview => ImportEvent::Planned {
                     from: copy.from,
@@ -246,6 +303,7 @@ fn import_and_record(
     import_folder: &Path,
     now: &ZonedDateTime,
     PlannedCopy { from, to }: PlannedCopy,
+    is_passed_over: bool,
 ) -> Result<ImportEvent, DatabaseError> {
     let checksum = match import_file(&from, &to) {
         Ok(checksum) => checksum,
@@ -255,6 +313,10 @@ fn import_and_record(
         }
     };
     if MediaKind::from_path(&from) != Some(MediaKind::Sidecar) {
+        // First, so that the file can't end up without it.
+        if is_passed_over {
+            database.record_passed_over(&checksum)?;
+        }
         let import_path = to.strip_prefix(import_folder).unwrap_or(&to);
         database.record_import(&checksum, &from, import_path, now.timestamp())?;
         // Saves the library and the sync from reading the copy again. If this can't look at it, they will.
@@ -358,7 +420,7 @@ fn skip_known(
 }
 
 /// Leaves out the files of a set that were imported before, or that are the same as one checked earlier in this import.
-/// `checksums` holds those of every file checked so far.
+/// `checksums` holds those of every file checked so far. Those of the files `in_immich` are saved as imported.
 ///
 /// Sidecars are kept if any other file in the set is. Their own contents don't matter, because the sidecars of two
 /// photos can be identical.
@@ -366,6 +428,7 @@ fn keep_new(
     database: &Database,
     source: &Path,
     set: Vec<MediaFile>,
+    in_immich: &HashSet<PathBuf>,
     checksums: &mut HashSet<Checksum>,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Result<Vec<PathBuf>, DatabaseError> {
@@ -396,6 +459,10 @@ fn keep_new(
         } else if database.is_imported(&checksum)? {
             let reason = SkipReason::AlreadyImported;
             progress.report(ImportEvent::Skipped { path, reason });
+        } else if in_immich.contains(&path) {
+            database.record_in_immich(&checksum, &path, Timestamp::now())?;
+            let reason = SkipReason::InImmich;
+            progress.report(ImportEvent::Skipped { path, reason });
         } else {
             new.push(path);
         }
@@ -420,6 +487,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::database::Withheld;
 
     /// A temporary folder with a `card` to import from, a `photos` folder to import into, and a database.
     struct Setup {
@@ -640,6 +708,59 @@ mod tests {
         fs::remove_dir_all(setup.photos()).unwrap();
         assert_eq!(setup.import("2026-12-26").0, summary(0, 1, 0));
         assert!(!setup.photos().exists());
+    }
+
+    #[test]
+    fn goes_by_what_a_comparison_found() {
+        let setup = Setup::new(&[
+            ("a.jpg", "a"),
+            ("a.xmp", "about a"),
+            ("b.jpg", "b"),
+            ("c.jpg", "c"),
+        ]);
+        let paths = |name| HashSet::from([setup.card().join(name)]);
+        let compared = Compared {
+            in_immich: paths("a.jpg"),
+            passed_over: paths("b.jpg"),
+        };
+        let mut skipped = Vec::new();
+        let summary = import_compared(
+            &compared,
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
+            &CancellationToken::new(),
+            |event| {
+                if let ImportEvent::Skipped { reason, .. } = event {
+                    skipped.push(reason);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((summary.imported, summary.skipped), (2, 2));
+        assert_eq!(skipped, [SkipReason::InImmich, SkipReason::SidecarAlone]);
+
+        let server = "home".parse().unwrap();
+        let withheld: Vec<_> = scan(&setup.photos())
+            .map(|file| {
+                let file = file.unwrap();
+                let checksum = hash_file(&file.path).unwrap();
+                let photos = setup.photos();
+                setup
+                    .database
+                    .withheld(&server, &photos, &file, &checksum)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(withheld.len(), 2);
+        assert_eq!(
+            withheld.iter().flatten().collect::<Vec<_>>(),
+            [&Withheld::PassedOver]
+        );
+        // Without a comparison this time.
+        let (summary, _) = setup.import("2026-10-12");
+        assert_eq!(summary.imported, 0);
     }
 
     #[test]
