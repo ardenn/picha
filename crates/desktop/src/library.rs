@@ -600,8 +600,8 @@ impl RelmGridItem for Tile {
 
                     #[name = "picture"]
                     add_overlay = &gtk::Picture {
-                        // Shows the whole photo, and doesn't enlarge a small one.
-                        set_content_fit: gtk::ContentFit::ScaleDown,
+                        // Fills the tile, cutting off what doesn't fit.
+                        set_content_fit: gtk::ContentFit::Cover,
                     },
 
                     #[name = "badge"]
