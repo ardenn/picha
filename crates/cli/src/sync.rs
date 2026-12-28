@@ -3,12 +3,12 @@
 use std::{io::Write, path::PathBuf, time::Instant};
 
 use picha_core::{
-    CancellationToken, ServerId,
+    ServerId,
     config::{self, Config},
     connection::find_connection,
     database::Database,
     immich::Client,
-    sync::{Options, Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
+    sync::{Controls, Options, Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
     transfer::Transfer,
 };
 use tokio::sync::mpsc::{self, Receiver};
@@ -46,9 +46,8 @@ pub async fn run(
     let options = Options {
         unlocated: Unlocated::Upload,
         concurrency: config.upload.concurrency(),
+        only: None,
     };
-    // Ctrl+C stops the whole program instead.
-    let never_cancelled = CancellationToken::new();
     let (sender, receiver) = mpsc::channel(100);
     let (result, ()) = tokio::join!(
         sync(
@@ -56,7 +55,8 @@ pub async fn run(
             records,
             &folder,
             &options,
-            &never_cancelled,
+            // Ctrl+C stops the whole program instead.
+            Controls::none(),
             sender
         ),
         show_events(&mut output, receiver)
@@ -96,6 +96,8 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 ));
                 output.progress("Retrying");
             }
+            // Only happens on request.
+            SyncEvent::Requeued { .. } => {}
             SyncEvent::Uploaded { path } => {
                 output.detail(format_args!("Uploaded {}", path.display()));
                 output.file_finished();

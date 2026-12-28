@@ -14,13 +14,13 @@ use picha_core::{
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
     still::{self, Still, StillError},
-    sync::{self, Records, SyncError, SyncEvent, Unlocated, sync},
+    sync::{self, Controls, Records, SyncError, SyncEvent, Unlocated, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
     Sender, adw, gtk, prelude::FactoryVecDeque,
 };
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedSender};
 use tracing::{debug, warn};
 
 use crate::{
@@ -99,6 +99,8 @@ pub struct App {
     job: Option<Job>,
     /// Tells the job that is running to stop. Each job gets a new one.
     cancel: CancellationToken,
+    /// Steers the last upload that was started.
+    commands: Option<UnboundedSender<sync::Command>>,
     /// What the job that is running last said about itself.
     status: String,
     percent: u8,
@@ -139,6 +141,8 @@ pub enum Job {
     Sync {
         server: ServerId,
         unlocated: Unlocated,
+        /// All files but these are left out, if given.
+        only: Option<Vec<PathBuf>>,
     },
     /// Changing metadata.
     Edit,
@@ -149,13 +153,24 @@ impl Job {
     fn covers(&self, other: &Self) -> bool {
         match (self, other) {
             (
-                Self::Sync { server, unlocated },
+                Self::Sync {
+                    server,
+                    unlocated,
+                    only,
+                },
                 Self::Sync {
                     server: other_server,
                     unlocated: other_unlocated,
+                    only: other_only,
                 },
             ) => {
-                server == other_server
+                let has_all = match (only, other_only) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(files), Some(others)) => others.iter().all(|file| files.contains(file)),
+                };
+                has_all
+                    && server == other_server
                     && (unlocated == other_unlocated || *unlocated == Unlocated::Upload)
             }
             // Two changes needn't be about the same files.
@@ -687,6 +702,7 @@ impl Component for App {
             next_job: 0,
             job: None,
             cancel: CancellationToken::new(),
+            commands: None,
             status: String::new(),
             percent: 0,
             toasts: adw::ToastOverlay::new(),
@@ -760,19 +776,8 @@ impl Component for App {
                 sender.spawn_oneshot_command(move || CommandOutput::Sources(sources::add(&source)));
             }
             Input::Toast(message) => self.toasts.add_toast(message.into_toast()),
-            Input::Cancel | Input::JobRow(_, job_row::Output::Cancel) => {
-                self.cancel.cancel();
-                self.tell_running_job(job_row::Input::Stopping);
-            }
-            Input::JobRow(id, job_row::Output::Progress { status, percent }) => {
-                // The last one can arrive after the job has ended.
-                if self.job.is_some() && self.jobs.last().is_some_and(|entry| entry.id == id) {
-                    self.status = status;
-                    self.percent = percent;
-                }
-            }
-            Input::JobRow(id, job_row::Output::Dismiss) => self.remove_jobs(|entry| entry.id == id),
-            Input::JobRow(id, job_row::Output::Retry) => self.retry(id, &sender),
+            Input::Cancel => self.stop_job(),
+            Input::JobRow(id, output) => self.follow_row(id, output, &sender),
             Input::OpenPreferences => self.open_preferences(&sender, root),
             Input::PreferencesChanged(preferences::Output::ImportFolder(folder)) => {
                 self.import_folder = Some(folder);
@@ -787,7 +792,7 @@ impl Component for App {
                 self.update_server_menu();
             }
             Input::Import(source, after) => self.start_import(source, after, &sender),
-            Input::Sync(unlocated) => self.start_sync(unlocated, &sender),
+            Input::Sync(unlocated) => self.start_sync(unlocated, None, &sender),
             Input::Edit { description, edits } => {
                 // Otherwise it isn't started, and can be tried again from there.
                 if self.job.is_none() {
@@ -1316,6 +1321,34 @@ impl App {
         self.cancel = CancellationToken::new();
     }
 
+    fn stop_job(&self) {
+        self.cancel.cancel();
+        self.tell_running_job(job_row::Input::Stopping);
+    }
+
+    /// Does what the row of the job with this ID asks for.
+    fn follow_row(&mut self, id: usize, output: job_row::Output, sender: &ComponentSender<Self>) {
+        match output {
+            job_row::Output::Cancel => self.stop_job(),
+            job_row::Output::Progress { status, percent } => {
+                // The last one can arrive after the job has ended.
+                if self.job.is_some() && self.jobs.last().is_some_and(|entry| entry.id == id) {
+                    self.status = status;
+                    self.percent = percent;
+                }
+            }
+            job_row::Output::Dismiss => self.remove_jobs(|entry| entry.id == id),
+            job_row::Output::Retry => self.retry(id, sender),
+            job_row::Output::RetryFile(file) => self.retry_file(id, file, sender),
+            job_row::Output::Steer(command) => {
+                if let Some(commands) = &self.commands {
+                    // Fails if the upload has just ended.
+                    let _ = commands.send(command);
+                }
+            }
+        }
+    }
+
     fn tell_running_job(&self, input: job_row::Input) {
         if self.job.is_some()
             && let Some(entry) = self.jobs.last()
@@ -1463,8 +1496,22 @@ impl App {
                     self.start_import(source, After::Nothing, sender);
                 }
             }
-            Job::Sync { unlocated, .. } => self.start_sync(unlocated, sender),
+            Job::Sync {
+                unlocated, only, ..
+            } => self.start_sync(unlocated, only, sender),
             Job::Edit => {}
+        }
+    }
+
+    /// Starts an upload of a file that failed in the job with this ID, which has ended.
+    fn retry_file(&mut self, id: usize, file: PathBuf, sender: &ComponentSender<Self>) {
+        let Some(entry) = self.jobs.iter().find(|entry| entry.id == id) else {
+            return;
+        };
+        if let Job::Sync { unlocated, .. } = entry.job
+            && self.can_start(&entry.job)
+        {
+            self.start_sync(unlocated, Some(vec![file]), sender);
         }
     }
 
@@ -1492,7 +1539,12 @@ impl App {
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
-    fn start_sync(&mut self, unlocated: Unlocated, sender: &ComponentSender<Self>) {
+    fn start_sync(
+        &mut self,
+        unlocated: Unlocated,
+        only: Option<Vec<PathBuf>>,
+        sender: &ComponentSender<Self>,
+    ) {
         // A second click can arrive before the buttons are disabled.
         if self.job.is_some() {
             return;
@@ -1509,17 +1561,24 @@ impl App {
         let job = Job::Sync {
             server: id.clone(),
             unlocated,
+            only: only.clone(),
         };
         let options = sync::Options {
             unlocated,
             concurrency: upload_config().concurrency(),
+            only,
         };
         self.start_job(job, kind, sender);
 
-        let cancel = self.cancel.clone();
+        let (commands_sender, commands) = mpsc::unbounded_channel();
+        self.commands = Some(commands_sender);
+        let controls = Controls {
+            cancel: self.cancel.clone(),
+            commands,
+        };
         sender.command(move |output, shutdown| {
             shutdown
-                .register(run_sync(client, id, folder, options, cancel, output))
+                .register(run_sync(client, id, folder, options, controls, output))
                 .drop_on_shutdown()
         });
     }
@@ -1562,7 +1621,7 @@ async fn run_sync(
     server: ServerId,
     folder: PathBuf,
     options: sync::Options,
-    cancel: CancellationToken,
+    controls: Controls,
     output: Sender<CommandOutput>,
 ) {
     // Any other problem with the folder is reported by the sync.
@@ -1584,7 +1643,7 @@ async fn run_sync(
         }
     };
     let (result, ()) = tokio::join!(
-        sync(&client, records, &folder, &options, &cancel, events),
+        sync(&client, records, &folder, &options, controls, events),
         forward
     );
     output.emit(CommandOutput::SyncEnded(result));

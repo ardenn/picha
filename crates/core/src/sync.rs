@@ -1,13 +1,14 @@
 //! Uploading everything new in a folder.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     future::pending,
     io,
     num::NonZeroUsize,
     panic,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +16,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 use tokio::{
     fs,
-    sync::{mpsc::Sender, watch},
+    sync::{
+        Notify,
+        mpsc::{self, Sender, UnboundedReceiver},
+        watch,
+    },
     task,
     time::sleep,
 };
@@ -78,6 +83,12 @@ pub enum SyncEvent {
     Uploaded {
         path: PathBuf,
     },
+    /// A file that failed will be uploaded once more after all, so it no longer counts as failed.
+    Requeued {
+        path: PathBuf,
+        /// In bytes.
+        size: u64,
+    },
     Skipped {
         path: PathBuf,
         reason: SkipReason,
@@ -110,6 +121,38 @@ pub struct Options {
     pub unlocated: Unlocated,
     /// How many files to upload at once.
     pub concurrency: NonZeroUsize,
+    /// Leaves out all files but these, if given.
+    pub only: Option<Vec<PathBuf>>,
+}
+
+/// Something to do differently while files are being uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Start nothing new. Files that are being sent are finished, as the server can't continue half a file later.
+    Pause,
+    Resume,
+    /// Upload this file now, if it waits for another attempt, or once more, if that failed.
+    Retry(PathBuf),
+}
+
+/// Steers a sync that is running.
+#[derive(Debug)]
+pub struct Controls {
+    pub cancel: CancellationToken,
+    /// Read once the uploads start. It is fine to close it early.
+    pub commands: UnboundedReceiver<Command>,
+}
+
+impl Controls {
+    /// Controls for a sync that is left to run to its end.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            cancel: CancellationToken::new(),
+            // The sender is dropped here, which closes the channel.
+            commands: mpsc::unbounded_channel().1,
+        }
+    }
 }
 
 /// Why one file could not be synced.
@@ -207,7 +250,7 @@ pub async fn sync(
     records: Records,
     folder: &Path,
     options: &Options,
-    cancel: &CancellationToken,
+    controls: Controls,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
     sync_with_retry_delays(
@@ -215,7 +258,7 @@ pub async fn sync(
         records,
         folder,
         options,
-        cancel,
+        controls,
         events,
         &RETRY_DELAYS,
     )
@@ -227,7 +270,7 @@ async fn sync_with_retry_delays(
     records: Records,
     folder: &Path,
     options: &Options,
-    cancel: &CancellationToken,
+    controls: Controls,
     events: Sender<SyncEvent>,
     retry_delays: &[Duration],
 ) -> Result<Summary, SyncError> {
@@ -236,14 +279,15 @@ async fn sync_with_retry_delays(
         let path = folder.to_owned();
         return Err(SyncError::Folder { path, source });
     }
+    let Controls { cancel, commands } = controls;
     let mut progress = Progress {
         records,
         events,
-        cancel,
+        cancel: &cancel,
         summary: Summary::default(),
     };
 
-    let files = find_files(folder, &mut progress).await;
+    let files = find_files(folder, options.only.as_deref(), &mut progress).await;
     let hashed = hash_files(folder, files, &mut progress).await?;
     if progress.should_stop() {
         return Ok(progress.summary);
@@ -286,7 +330,15 @@ async fn sync_with_retry_delays(
     };
     progress.report(event).await;
 
-    upload_all(client, to_upload, options, retry_delays, &mut progress).await?;
+    upload_all(
+        client,
+        to_upload,
+        options.concurrency,
+        retry_delays,
+        commands,
+        &mut progress,
+    )
+    .await?;
     Ok(progress.summary)
 }
 
@@ -296,26 +348,39 @@ async fn sync_with_retry_delays(
 async fn upload_all(
     client: &Client,
     files: Vec<(MediaFile, Checksum)>,
-    options: &Options,
+    concurrency: NonZeroUsize,
     retry_delays: &[Duration],
+    mut commands: UnboundedReceiver<Command>,
     progress: &mut Progress<'_>,
 ) -> Result<(), SyncError> {
     let cancel = progress.cancel;
     let events = progress.events.clone();
+    let (paused_sender, paused) = watch::channel(false);
     let mut waiting = VecDeque::from(files);
+    // Wakes up each upload in progress, in case it waits for another attempt.
+    let mut wakers: HashMap<PathBuf, Arc<Notify>> = HashMap::new();
+    let mut failed: HashMap<PathBuf, (MediaFile, Checksum)> = HashMap::new();
     // Holds the uploads in progress, which only move on while this is awaited. Dropping it ends them.
     let mut uploads = FuturesUnordered::new();
     loop {
-        while uploads.len() < options.concurrency.get()
+        while uploads.len() < concurrency.get()
+            && !*paused.borrow()
             && !cancel.is_cancelled()
             && let Some((file, checksum)) = waiting.pop_front()
         {
-            uploads.push(sync_file(client, file, checksum, retry_delays, &events));
+            let waker = Arc::new(Notify::new());
+            wakers.insert(file.path.clone(), Arc::clone(&waker));
+            let attempts = Attempts {
+                retry_delays,
+                waker,
+                paused: paused.clone(),
+            };
+            uploads.push(sync_file(client, file, checksum, attempts, &events));
         }
         if uploads.is_empty() && waiting.is_empty() {
             return Ok(());
         }
-        let (checksum, outcome) = tokio::select! {
+        let (file, checksum, outcome) = tokio::select! {
             // Checked in this order, as an upload that has just finished should still be counted.
             biased;
             Some(finished) = uploads.next() => finished,
@@ -323,9 +388,27 @@ async fn upload_all(
                 progress.summary.is_cancelled = true;
                 return Ok(());
             }
+            Some(command) = commands.recv() => {
+                match command {
+                    Command::Pause => _ = paused_sender.send_replace(true),
+                    Command::Resume => _ = paused_sender.send_replace(false),
+                    Command::Retry(path) => {
+                        if let Some(waker) = wakers.get(&path) {
+                            waker.notify_waiters();
+                        } else if let Some((file, checksum)) = failed.remove(&path) {
+                            let size = file.size;
+                            waiting.push_front((file, checksum));
+                            progress.report(SyncEvent::Requeued { path, size }).await;
+                        }
+                    }
+                }
+                continue;
+            }
         };
+        wakers.remove(&file.path);
+        let path = file.path.clone();
         let event = match outcome {
-            Outcome::Done(path, upload) => {
+            Outcome::Done(upload) => {
                 let Records { database, server } = &progress.records;
                 database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
                 match upload.status {
@@ -337,7 +420,10 @@ async fn upload_all(
                     },
                 }
             }
-            Outcome::Failed(error) => SyncEvent::Failed { error },
+            Outcome::Failed(error) => {
+                failed.insert(path, (file, checksum));
+                SyncEvent::Failed { error }
+            }
             Outcome::Lost(source) => {
                 let uploaded = progress.summary.uploaded;
                 return Err(SyncError::Lost { uploaded, source });
@@ -364,6 +450,7 @@ impl Progress<'_> {
                 self.summary.held_back += usize::from(reason == SkipReason::NoLocation);
             }
             SyncEvent::Failed { .. } => self.summary.failed += 1,
+            SyncEvent::Requeued { .. } => self.summary.failed -= 1,
             SyncEvent::Found { .. }
             | SyncEvent::Hashing { .. }
             | SyncEvent::Checked { .. }
@@ -382,10 +469,16 @@ impl Progress<'_> {
     }
 }
 
-/// Scans `folder` for files that can be uploaded.
-async fn find_files(folder: &Path, progress: &mut Progress<'_>) -> Vec<MediaFile> {
-    let folder = folder.to_owned();
-    let results: Vec<_> = run_blocking(move || scan(&folder).collect()).await;
+/// Scans `folder` for files that can be uploaded, or only looks at the files in `only`.
+async fn find_files(
+    folder: &Path,
+    only: Option<&[PathBuf]>,
+    progress: &mut Progress<'_>,
+) -> Vec<MediaFile> {
+    // Scanning a file finds just that file.
+    let roots = only.map_or_else(|| vec![folder.to_owned()], <[_]>::to_vec);
+    let results: Vec<_> =
+        run_blocking(move || roots.iter().flat_map(|root| scan(root)).collect()).await;
 
     let mut files = Vec::new();
     for result in results {
@@ -478,22 +571,32 @@ async fn find_unlocated(
 
 /// How the upload of one file ended.
 enum Outcome {
-    Done(PathBuf, Upload),
+    Done(Upload),
     Failed(FileError),
     /// The server can't be reached any more, so there is no point in going on to the next file.
     Lost(ImmichError),
 }
 
-/// Uploads a file. Its checksum is returned as well, to tell which one this was.
+/// How to try again if an upload fails.
+struct Attempts<'a> {
+    /// How long to wait before each new attempt.
+    retry_delays: &'a [Duration],
+    /// Ends the current wait early.
+    waker: Arc<Notify>,
+    /// There are no new attempts while this is `true`.
+    paused: watch::Receiver<bool>,
+}
+
+/// Uploads a file. Returns it as well, to tell which one this was.
 async fn sync_file(
     client: &Client,
     file: MediaFile,
     checksum: Checksum,
-    retry_delays: &[Duration],
+    attempts: Attempts<'_>,
     events: &Sender<SyncEvent>,
-) -> (Checksum, Outcome) {
-    let outcome = match upload_with_retries(client, &file, checksum, retry_delays, events).await {
-        Ok(upload) => Outcome::Done(file.path, upload),
+) -> (MediaFile, Checksum, Outcome) {
+    let outcome = match upload_with_retries(client, &file, checksum, attempts, events).await {
+        Ok(upload) => Outcome::Done(upload),
         Err(error) if error.is_temporary() => {
             // Any request will do, to tell a problem with this file from one that every other file would have too.
             match client.find_existing(&[checksum]).await {
@@ -503,20 +606,20 @@ async fn sync_file(
         }
         Err(error) => Outcome::Failed(error),
     };
-    (checksum, outcome)
+    (file, checksum, outcome)
 }
 
-/// Uploads a file. If that fails for a reason that may pass, tries again after each of `retry_delays`.
+/// Uploads a file. If that fails for a reason that may pass, tries again a few times.
 async fn upload_with_retries(
     client: &Client,
     file: &MediaFile,
     checksum: Checksum,
-    retry_delays: &[Duration],
+    mut attempts: Attempts<'_>,
     events: &Sender<SyncEvent>,
 ) -> Result<Upload, FileError> {
     // Fails only if nobody is listening any more, which is no reason to stop uploading.
     let report = async |event| _ = events.send(event).await;
-    let mut retry_delays = retry_delays.iter();
+    let mut retry_delays = attempts.retry_delays.iter();
     loop {
         let (path, size) = (file.path.clone(), file.size);
         report(SyncEvent::Uploading { path, size }).await;
@@ -529,7 +632,12 @@ async fn upload_with_retries(
             Err(FileError::Upload { path, source }) if source.is_temporary() => {
                 let reason = source;
                 report(SyncEvent::Retrying { path, wait, reason }).await;
-                sleep(wait).await;
+                tokio::select! {
+                    () = sleep(wait) => {}
+                    () = attempts.waker.notified() => {}
+                }
+                // Only fails if the sync is gone, and this with it.
+                let _ = attempts.paused.wait_for(|is_paused| !is_paused).await;
             }
             result => return result,
         }
@@ -597,7 +705,6 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 mod tests {
     use serde_json::json;
     use tempfile::TempDir;
-    use tokio::sync::mpsc;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{body_string_contains, method, path},
@@ -630,6 +737,14 @@ mod tests {
         Options {
             unlocated,
             concurrency: NonZeroUsize::MIN,
+            only: None,
+        }
+    }
+
+    fn cancelled_by(cancel: &CancellationToken) -> Controls {
+        Controls {
+            cancel: cancel.clone(),
+            ..Controls::none()
         }
     }
 
@@ -681,7 +796,7 @@ mod tests {
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
-            &CancellationToken::new(),
+            Controls::none(),
             sender,
             &[Duration::from_millis(1); 2],
         )
@@ -709,6 +824,7 @@ mod tests {
                 format!("retrying {}: {reason}", name(path))
             }
             SyncEvent::Sending { path, sent } => format!("sent {sent} of {}", name(path)),
+            SyncEvent::Requeued { path, .. } => format!("requeued {}", name(path)),
             SyncEvent::Uploaded { path } => format!("uploaded {}", name(path)),
             SyncEvent::Skipped { path, reason } => format!("skipped {}: {reason:?}", name(path)),
             SyncEvent::Failed {
@@ -787,7 +903,7 @@ mod tests {
             records_at(&state),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
-            &CancellationToken::new(),
+            Controls::none(),
             sender,
         )
         .await
@@ -912,7 +1028,7 @@ mod tests {
                 new_records(),
                 folder.path(),
                 &options,
-                &cancel,
+                cancelled_by(&cancel),
                 sender,
                 &delays
             ),
@@ -962,7 +1078,7 @@ mod tests {
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::HoldBack),
-            &CancellationToken::new(),
+            Controls::none(),
             sender,
         )
         .await
@@ -986,7 +1102,7 @@ mod tests {
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
-            &CancellationToken::new(),
+            Controls::none(),
             sender,
         )
         .await;
@@ -1021,7 +1137,7 @@ mod tests {
                 new_records(),
                 folder.path(),
                 &options,
-                &cancel,
+                cancelled_by(&cancel),
                 sender
             ),
             cancel_on_upload
@@ -1045,7 +1161,7 @@ mod tests {
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
-            &cancel,
+            cancelled_by(&cancel),
             sender,
         )
         .await;
@@ -1070,7 +1186,7 @@ mod tests {
             new_records(),
             folder.path(),
             &options,
-            &CancellationToken::new(),
+            Controls::none(),
             sender,
         )
         .await
@@ -1086,5 +1202,160 @@ mod tests {
             most = most.max(active);
         }
         assert_eq!((summary.uploaded, most), (3, 2));
+    }
+
+    #[tokio::test]
+    async fn can_leave_out_all_but_some_files() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "b.jpg", uploaded_as("created")).await;
+
+        let (sender, mut receiver) = mpsc::channel(100);
+        let options = Options {
+            only: Some(vec![
+                folder.path().join("b.jpg"),
+                folder.path().join("gone.jpg"),
+            ]),
+            ..one_at_a_time(Unlocated::Upload)
+        };
+        let client = client(&server.uri());
+        let summary = sync(
+            &client,
+            new_records(),
+            folder.path(),
+            &options,
+            Controls::none(),
+            sender,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((summary.uploaded, summary.failed), (1, 1));
+        while let Some(event) = receiver.recv().await {
+            assert!(!describe(&event).contains("a.jpg"));
+        }
+    }
+
+    /// Runs a sync while `react` answers each event with a command, or with none. Retries come after an hour. Returns
+    /// the events as well.
+    async fn run_steered(
+        server: &MockServer,
+        folder: &TempDir,
+        concurrency: usize,
+        mut react: impl FnMut(&str) -> Option<Command>,
+    ) -> (Summary, Vec<String>) {
+        let (command_sender, commands) = mpsc::unbounded_channel();
+        let controls = Controls {
+            commands,
+            ..Controls::none()
+        };
+        let options = Options {
+            concurrency: NonZeroUsize::new(concurrency).unwrap(),
+            ..one_at_a_time(Unlocated::Upload)
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut events = Vec::new();
+        let steer = async {
+            while let Some(event) = receiver.recv().await {
+                if matches!(event, SyncEvent::Sending { .. }) {
+                    continue;
+                }
+                let event = describe(&event);
+                if let Some(command) = react(&event) {
+                    // Gives the uploads time to get going.
+                    sleep(Duration::from_millis(50)).await;
+                    command_sender.send(command).unwrap();
+                }
+                events.push(event);
+            }
+        };
+        let delays = [Duration::from_hours(1)];
+        let client = client(&server.uri());
+        let (result, ()) = tokio::join!(
+            sync_with_retry_delays(
+                &client,
+                new_records(),
+                folder.path(),
+                &options,
+                controls,
+                sender,
+                &delays,
+            ),
+            steer
+        );
+        (result.unwrap(), events)
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_another_attempt_can_be_skipped() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = server_with(&[]).await;
+        Mock::given(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+
+        let file = folder.path().join("a.jpg");
+        let (summary, _) = run_steered(&server, &folder, 1, |event| {
+            event
+                .starts_with("retrying")
+                .then(|| Command::Retry(file.clone()))
+        })
+        .await;
+        assert_eq!((summary.uploaded, summary.failed), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_failed_can_be_uploaded_after_all() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = server_with(&[]).await;
+        Mock::given(path("/api/assets"))
+            .and(body_string_contains("a.jpg"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        // Still busy when the command arrives.
+        let slow = uploaded_as("created").set_delay(Duration::from_millis(500));
+        answer_upload(&server, "b.jpg", slow).await;
+
+        let file = folder.path().join("a.jpg");
+        let (summary, events) = run_steered(&server, &folder, 1, |event| {
+            (event == "failed a.jpg").then(|| Command::Retry(file.clone()))
+        })
+        .await;
+        assert_eq!((summary.uploaded, summary.failed), (2, 0));
+        assert!(events.contains(&"requeued a.jpg".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn pausing_finishes_the_uploads_in_progress() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b"), ("c.jpg", "c")]);
+        let server = server_with(&[]).await;
+        let slow = uploaded_as("created").set_delay(Duration::from_millis(300));
+        answer_upload(&server, ".jpg", slow).await;
+
+        let mut uploaded = 0;
+        let (summary, events) = run_steered(&server, &folder, 2, |event| {
+            uploaded += usize::from(event.starts_with("uploaded"));
+            match event {
+                "uploading b.jpg" => Some(Command::Pause),
+                _ if uploaded == 2 && event.starts_with("uploaded") => Some(Command::Resume),
+                _ => None,
+            }
+        })
+        .await;
+        assert_eq!(summary.uploaded, 3);
+        // It would have started as soon as one of the others was done.
+        let started = events.iter().position(|event| event == "uploading c.jpg");
+        let done = |name| {
+            events
+                .iter()
+                .position(|event| *event == format!("uploaded {name}"))
+        };
+        assert!(started > done("a.jpg") && started > done("b.jpg"));
     }
 }

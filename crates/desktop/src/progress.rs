@@ -1,13 +1,16 @@
 //! What the window shows about a job, such as a sync or an import.
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use picha_core::{
     edit::EditEvent,
     import::{self, ImportEvent},
     media::MediaKind,
     sync::{self, SyncEvent},
-    transfer::Transfer,
+    transfer::{ActiveUpload, Transfer},
 };
 
 /// The status of a job that has only just started.
@@ -39,6 +42,9 @@ pub struct Progress {
     is_total_known: bool,
     /// How much was uploaded, in bytes. `None` for other jobs, and until the files have been checked.
     pub transfer: Option<Transfer>,
+    /// Files that will be uploaded once more after a wait.
+    pub waiting: Vec<Waiting>,
+    is_paused: bool,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
@@ -92,9 +98,22 @@ impl Activity {
     }
 }
 
+/// A file that waits for another attempt at uploading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    pub path: PathBuf,
+    pub reason: String,
+    /// When that will be.
+    pub until: Instant,
+}
+
 /// A file that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    /// The file or folder, if it can be tried again by itself.
+    pub path: Option<PathBuf>,
+    /// Whether that is possible before the job has ended.
+    pub can_rejoin: bool,
     /// The name of the file, or of a folder that couldn't be read.
     pub name: String,
     pub reason: String,
@@ -103,6 +122,8 @@ pub struct Failure {
 impl Failure {
     fn new(name: Option<String>, error: impl Into<anyhow::Error>) -> Self {
         Self {
+            path: None,
+            can_rejoin: false,
             name: name.unwrap_or_else(|| "Unknown file".to_owned()),
             reason: format!("{:#}", error.into()),
         }
@@ -124,6 +145,9 @@ impl Progress {
         if let Some(transfer) = &mut self.transfer {
             transfer.apply(&event, Instant::now());
         }
+        if let Some(path) = attempted(&event) {
+            self.waiting.retain(|waiting| waiting.path != path);
+        }
         match event {
             SyncEvent::Found { files } => self.found(files, SYNC_CHECK_SHARE),
             SyncEvent::Hashing { path } => {
@@ -140,12 +164,14 @@ impl Progress {
             // Counted by `transfer`.
             SyncEvent::Sending { .. } => {}
             SyncEvent::Uploading { path, .. } => {
-                self.status = format!("Uploading {} of {}", self.processed + 1, self.files);
                 self.file = name(&path);
             }
-            SyncEvent::Retrying { .. } => {
-                self.status = "Lost contact, trying again…".into();
-            }
+            SyncEvent::Retrying { path, wait, reason } => self.waiting.push(Waiting {
+                path,
+                reason: capitalised(&reason.to_string()),
+                until: Instant::now() + wait,
+            }),
+            SyncEvent::Requeued { path, .. } => self.remove_failure(&path),
             SyncEvent::Uploaded { .. } => {
                 self.succeeded += 1;
                 self.processed += 1;
@@ -158,12 +184,70 @@ impl Progress {
                 // Before that, they aren't part of the total.
                 self.processed += usize::from(self.is_total_known);
             }
-            SyncEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
+            SyncEvent::Failed { error } => {
+                let failure = Failure {
+                    path: error.path().map(Path::to_owned),
+                    can_rejoin: matches!(error, sync::FileError::Upload { .. }),
+                    ..Failure::new(error.path().map(name), error)
+                };
+                self.failed(failure);
+            }
             // Not part of the total.
             SyncEvent::Skipped {
                 reason: sync::SkipReason::Sidecar,
                 ..
             } => self.skipped += 1,
+        }
+        self.update_sync_status();
+    }
+
+    /// Says what the uploads are doing, once they have started.
+    fn update_sync_status(&mut self) {
+        let Some(transfer) = &self.transfer else {
+            return;
+        };
+        let active = transfer.active().len();
+        let is_sending = active > self.waiting.len();
+        self.status = match (self.is_paused, is_sending) {
+            (true, true) => "Pausing…".to_owned(),
+            (true, false) => "Paused".to_owned(),
+            (false, false) if active > 0 => "Lost contact, trying again…".to_owned(),
+            (false, true) => format!("Uploading {} of {}", self.processed + 1, self.files),
+            // Between two files, or at the end.
+            (false, false) => return,
+        };
+    }
+
+    /// Whether no new uploads are to be started.
+    pub fn is_paused(&self) -> bool {
+        self.is_paused
+    }
+
+    pub fn set_paused(&mut self, is_paused: bool) {
+        self.is_paused = is_paused;
+        if let Some(transfer) = &mut self.transfer {
+            transfer.restart_clock(Instant::now());
+        }
+        self.update_sync_status();
+    }
+
+    /// The files that are being sent now.
+    pub fn sending(&self) -> impl Iterator<Item = &ActiveUpload> {
+        let is_waiting = |path: &Path| self.waiting.iter().any(|waiting| waiting.path == path);
+        self.transfer
+            .iter()
+            .flat_map(Transfer::active)
+            .filter(move |upload| !is_waiting(&upload.path))
+    }
+
+    /// Forgets that this file failed, as it is being tried again.
+    pub fn remove_failure(&mut self, path: &Path) {
+        let is_it = |failure: &Failure| failure.path.as_deref() == Some(path);
+        if let Some(index) = self.failures.iter().position(is_it) {
+            self.failures.remove(index);
+            // Those from the scan were never counted.
+            self.processed = self.processed.saturating_sub(1);
+            self.failed = self.failed.saturating_sub(1);
         }
     }
 
@@ -300,16 +384,36 @@ fn ratio(done: usize, total: usize) -> f64 {
     ratio.min(1.0)
 }
 
-fn name(path: &Path) -> String {
+/// The file whose wait for another attempt is over with this event, if it was waiting.
+fn attempted(event: &SyncEvent) -> Option<&Path> {
+    match event {
+        SyncEvent::Uploading { path, .. }
+        | SyncEvent::Uploaded { path }
+        | SyncEvent::Skipped { path, .. } => Some(path),
+        SyncEvent::Failed { error } => error.path(),
+        _ => None,
+    }
+}
+
+/// Starts a sentence with this text.
+fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// The name of a file, without its folder.
+pub fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.display().to_string()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{io, path::PathBuf};
+    use std::{io, time::Duration};
 
-    use picha_core::{edit::Original, sync::FileError};
+    use picha_core::{edit::Original, immich::ImmichError, sync::FileError};
 
     use super::*;
 
@@ -404,6 +508,73 @@ mod tests {
         assert_eq!(progress.skipped(), 2);
     }
 
+    /// Two files of 100 bytes to upload, the first of which has started.
+    fn uploading() -> Progress {
+        after([
+            SyncEvent::Found { files: 2 },
+            SyncEvent::Checked {
+                to_upload: 2,
+                bytes: 200,
+            },
+            SyncEvent::Uploading {
+                path: path(),
+                size: 100,
+            },
+        ])
+    }
+
+    #[test]
+    fn a_file_waits_until_its_next_attempt() {
+        let mut progress = uploading();
+        progress.apply_sync(SyncEvent::Retrying {
+            path: path(),
+            wait: Duration::from_secs(4),
+            reason: ImmichError::Stalled,
+        });
+        assert_eq!(progress.waiting[0].reason, "The upload stopped moving");
+        assert_eq!(progress.status, "Lost contact, trying again…");
+        assert_eq!(progress.sending().count(), 0);
+
+        progress.apply_sync(SyncEvent::Uploading {
+            path: path(),
+            size: 100,
+        });
+        assert!(progress.waiting.is_empty());
+        assert_eq!(progress.status, "Uploading 1 of 2");
+        assert_eq!(progress.sending().count(), 1);
+    }
+
+    #[test]
+    fn pausing_waits_for_what_is_being_sent() {
+        let mut progress = uploading();
+        progress.set_paused(true);
+        assert_eq!(progress.status, "Pausing…");
+        progress.apply_sync(SyncEvent::Uploaded { path: path() });
+        assert_eq!(progress.status, "Paused");
+    }
+
+    #[test]
+    fn a_file_that_is_tried_again_has_not_failed() {
+        let mut progress = uploading();
+        let source = ImmichError::Stalled;
+        let error = FileError::Upload {
+            path: path(),
+            source,
+        };
+        progress.apply_sync(SyncEvent::Failed { error });
+        assert!(progress.failures[0].can_rejoin);
+        assert_eq!(progress.done_of_total(), "0 of 2");
+        assert_fraction(&progress, 0.9 * 0.5);
+
+        progress.apply_sync(SyncEvent::Requeued {
+            path: path(),
+            size: 100,
+        });
+        assert!(progress.failures.is_empty());
+        assert_eq!(progress.done_of_total(), "0 of 2");
+        assert_fraction(&progress, 0.0);
+    }
+
     #[test]
     fn having_nothing_to_upload_completes_the_bar() {
         let progress = after([
@@ -450,6 +621,8 @@ mod tests {
         ]);
         assert_fraction(&progress, 1.0);
         let failure = Failure {
+            path: Some(path()),
+            can_rejoin: false,
             name: "a.jpg".into(),
             reason: "could not read DCIM/a.jpg: bad sector".into(),
         };

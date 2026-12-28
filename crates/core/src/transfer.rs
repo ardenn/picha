@@ -79,8 +79,18 @@ impl Transfer {
                     self.finish(path);
                 }
             }
+            // It was part of `finished`.
+            SyncEvent::Requeued { size, .. } => {
+                self.finished = self.finished.saturating_sub(*size);
+            }
             SyncEvent::Found { .. } | SyncEvent::Hashing { .. } | SyncEvent::Retrying { .. } => {}
         }
+    }
+
+    /// Forgets the speed. To be called when a pause starts or ends, as the pause would count as slow.
+    pub fn restart_clock(&mut self, now: Instant) {
+        self.samples.clear();
+        self.samples.push_back((now, self.sent));
     }
 
     fn find(&mut self, path: &Path) -> Option<&mut ActiveUpload> {
@@ -245,6 +255,33 @@ mod tests {
             transfer.apply(&sending("a", 1000 + (second - 10) * 300), after(second));
         }
         assert_eq!(transfer.speed(after(30)), Some(300));
+    }
+
+    #[test]
+    fn a_file_that_is_tried_once_more_is_not_done() {
+        let now = Instant::now();
+        let mut transfer = Transfer::default();
+        for event in [checked(100), uploading("a", 60)] {
+            transfer.apply(&event, now);
+        }
+        transfer.finish(Path::new("a"));
+        assert_eq!(transfer.done(), 60);
+        let path = "a".into();
+        transfer.apply(&SyncEvent::Requeued { path, size: 60 }, now);
+        assert_eq!(transfer.done(), 0);
+    }
+
+    #[test]
+    fn a_pause_does_not_count_as_slow() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut transfer = Transfer::default();
+        transfer.apply(&checked(10_000), start);
+        transfer.apply(&uploading("a", 10_000), start);
+        transfer.restart_clock(after(10));
+        assert_eq!(transfer.speed(after(11)), None);
+        transfer.apply(&sending("a", 500), after(15));
+        assert_eq!(transfer.speed(after(15)), Some(100));
     }
 
     #[test]

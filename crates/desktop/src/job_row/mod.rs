@@ -1,22 +1,27 @@
 //! A job in the sidebar, such as an import, and the dialog with its details.
 
-use std::path::Path;
+mod files;
 
-use adw::prelude::*;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
-    media::MediaKind,
     sync::{self, SyncError, SyncEvent},
 };
 use relm4::{
-    Component, ComponentParts, ComponentSender, FactorySender, RelmWidgetExt, Sender, adw, gtk,
-    prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
+    Component, ComponentParts, ComponentSender, RelmWidgetExt, Sender, adw, gtk,
+    prelude::FactoryVecDeque,
 };
 use tracing::{info, warn};
 
-use crate::progress::{Failure, Progress};
+use self::files::{FailureRow, Retries, Retry, SendingRow, WaitingRow, file_icon};
+use crate::progress::Progress;
 
 /// Every row is a set of widgets that stays in memory, and a card that is pulled out can fail thousands of files.
 const MAX_FAILURE_ROWS: usize = 100;
@@ -66,6 +71,17 @@ pub struct JobRow {
     can_retry: bool,
     /// The rows for the first failures in `progress`.
     failures: FactoryVecDeque<FailureRow>,
+    /// The rows for the files that are being uploaded.
+    sending: FactoryVecDeque<SendingRow>,
+    /// The rows for the files that wait for another attempt.
+    waiting: FactoryVecDeque<WaitingRow>,
+    /// What `failures` was last told.
+    retries: Retries,
+    /// How fast an upload goes, and how long the rest will take. Only changes once a second, or it couldn't be read.
+    speed: Option<String>,
+    time_left: Option<String>,
+    /// Sends `Input::Tick` every second while an upload is running.
+    clock: Option<glib::SourceId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +152,12 @@ pub enum Input {
     Stopping,
     Ended(Outcome),
     CanRetry(bool),
+    /// Pause an upload, or carry on.
+    TogglePause,
+    /// Try this file again.
+    RetryFile(PathBuf),
+    /// A second has passed.
+    Tick,
     /// Show the details.
     Open,
 }
@@ -146,6 +168,10 @@ pub enum Output {
     Cancel,
     /// Start the job again.
     Retry,
+    /// Upload just this file, now that the job has ended.
+    RetryFile(PathBuf),
+    /// Tell the upload that is running to do this.
+    Steer(sync::Command),
     /// The row isn't needed any more.
     Dismiss,
     /// The status or the percentage has changed.
@@ -286,7 +312,7 @@ impl Component for JobRow {
                                     gtk::Label {
                                         add_css_class: "dim-label",
                                         #[watch]
-                                        set_label: &model.ending(),
+                                        set_label: model.pace_or_ending().as_str(),
                                     },
                                 },
 
@@ -312,9 +338,11 @@ impl Component for JobRow {
                                     add_css_class: "caption",
                                     add_css_class: "dim-label",
                                     #[watch]
-                                    set_visible: model.progress.skipped() > 0,
+                                    add_css_class: "numeric",
                                     #[watch]
-                                    set_label: &format!("{} skipped", model.progress.skipped()),
+                                    set_visible: !model.numbers().is_empty(),
+                                    #[watch]
+                                    set_label: &model.numbers(),
                                 },
                             },
                         },
@@ -323,7 +351,7 @@ impl Component for JobRow {
                         adw::PreferencesGroup {
                             set_title: "In Progress",
                             #[watch]
-                            set_visible: model.is_active() && !model.progress.file.is_empty(),
+                            set_visible: model.is_active() && model.progress.transfer.is_none() && !model.progress.file.is_empty(),
 
                             // A list row with a title and subtitle, and room for widgets at either end.
                             adw::ActionRow {
@@ -336,20 +364,38 @@ impl Component for JobRow {
 
                                 add_prefix = &gtk::Image {
                                     #[watch]
-                                    set_icon_name: Some(file_icon(&model.progress.file)),
+                                    set_icon_name: Some(file_icon(Path::new(&model.progress.file))),
                                 },
                             },
+                        },
+
+                        #[local_ref]
+                        sending -> adw::PreferencesGroup {
+                            set_title: "In Progress",
+                            #[watch]
+                            set_visible: model.is_active() && !model.sending.is_empty(),
                         },
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
                             set_spacing: 12,
                             #[watch]
-                            set_visible: !model.progress.failures.is_empty(),
+                            set_visible: model.is_waiting() || !model.progress.failures.is_empty(),
+
+                            #[local_ref]
+                            waiting -> adw::PreferencesGroup {
+                                set_title: "Needs Attention",
+                                #[watch]
+                                set_visible: model.is_waiting(),
+                            },
 
                             #[local_ref]
                             failures -> adw::PreferencesGroup {
-                                set_title: "Needs Attention",
+                                // Continues the group above, if that is there.
+                                #[watch]
+                                set_title: if model.is_waiting() { "" } else { "Needs Attention" },
+                                #[watch]
+                                set_visible: !model.progress.failures.is_empty(),
                             },
 
                             gtk::Label {
@@ -365,6 +411,19 @@ impl Component for JobRow {
                         gtk::Box {
                             set_spacing: 8,
                             set_halign: gtk::Align::End,
+
+                            gtk::Button {
+                                #[watch]
+                                set_visible: model.is_active() && model.progress.transfer.is_some(),
+                                #[watch]
+                                set_sensitive: model.state == State::Running,
+                                #[watch]
+                                set_label: if model.progress.is_paused() { "Resume" } else { "Pause" },
+                                #[watch]
+                                set_tooltip_text: (!model.progress.is_paused())
+                                    .then_some("Files that are being sent are finished first"),
+                                connect_clicked => Input::TogglePause,
+                            },
 
                             gtk::Button {
                                 #[watch]
@@ -410,6 +469,15 @@ impl Component for JobRow {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let is_upload = matches!(kind, Kind::Sync(_));
+        let clock = is_upload.then(|| {
+            let sender = sender.input_sender().clone();
+            glib::timeout_add_seconds_local(1, move || {
+                sender.emit(Input::Tick);
+                glib::ControlFlow::Continue
+            })
+        });
+        let retry_file = |Retry(path)| Input::RetryFile(path);
         let model = JobRow {
             kind,
             progress: Progress::new(),
@@ -417,10 +485,22 @@ impl Component for JobRow {
             can_retry: false,
             failures: FactoryVecDeque::builder()
                 .launch(adw::PreferencesGroup::default())
+                .forward(sender.input_sender(), retry_file),
+            sending: FactoryVecDeque::builder()
+                .launch(adw::PreferencesGroup::default())
                 .detach(),
+            waiting: FactoryVecDeque::builder()
+                .launch(adw::PreferencesGroup::default())
+                .forward(sender.input_sender(), retry_file),
+            retries: Retries::None,
+            speed: None,
+            time_left: None,
+            clock,
         };
         info!("{}", model.title());
         let failures = model.failures.widget();
+        let sending = model.sending.widget();
+        let waiting = model.waiting.widget();
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -457,19 +537,40 @@ impl Component for JobRow {
                     self.title(),
                     self.progress.outcome(self.kind.verb())
                 );
+                self.stop_clock();
                 self.state = State::Ended {
                     outcome,
                     at: ZonedDateTime::now().strftime("%H:%M").to_string(),
                 }
             }
             Input::CanRetry(can_retry) => self.can_retry = can_retry,
+            Input::TogglePause => {
+                // The job may have ended, or been told to stop, just before the click arrived.
+                if self.state == State::Running {
+                    let is_paused = !self.progress.is_paused();
+                    self.advance(&sender, |progress| progress.set_paused(is_paused));
+                    self.measure();
+                    let _ = sender.output(Output::Steer(if is_paused {
+                        sync::Command::Pause
+                    } else {
+                        sync::Command::Resume
+                    }));
+                }
+            }
+            Input::RetryFile(path) => self.retry_file(path, &sender),
+            Input::Tick => {
+                self.measure();
+                self.update_waiting_rows();
+            }
             Input::Open => widgets.dialog.present(Some(root)),
         }
+        self.update_retries();
         self.update_view(widgets, sender);
     }
 
     /// Runs when the row is removed, which also has to take its dialog away.
     fn shutdown(&mut self, widgets: &mut Self::Widgets, _output: Sender<Output>) {
+        self.stop_clock();
         widgets.dialog.force_close();
     }
 }
@@ -481,7 +582,8 @@ impl JobRow {
         let status = self.progress.status.clone();
         let failed = self.progress.failures.len();
         apply(&mut self.progress);
-        for failure in &self.progress.failures[failed..] {
+        // There can also be fewer than before.
+        for failure in self.progress.failures.iter().skip(failed) {
             warn!("{}: {}", failure.name, failure.reason);
         }
         if percent != self.progress.percent() || status != self.progress.status {
@@ -491,7 +593,9 @@ impl JobRow {
                 percent: self.progress.percent(),
             });
         }
-        self.add_failure_rows();
+        self.update_failure_rows();
+        self.update_sending_rows();
+        self.update_waiting_rows();
     }
 
     /// Whether the job is still running.
@@ -549,12 +653,158 @@ impl JobRow {
         }
     }
 
-    /// Adds rows for the failures that don't have one yet, while there is room.
-    fn add_failure_rows(&mut self) {
-        let shown = self.failures.len();
-        let new = self.progress.failures.iter().take(MAX_FAILURE_ROWS);
-        for failure in new.skip(shown) {
-            self.failures.guard().push_back(failure.clone());
+    /// How long the rest will take, or how the job ended.
+    fn pace_or_ending(&self) -> String {
+        if !self.is_active() {
+            self.ending()
+        } else if self.progress.is_paused() {
+            self.progress.status.clone()
+        } else {
+            self.time_left.clone().unwrap_or_default()
+        }
+    }
+
+    /// How much was uploaded and how fast, and how many files were skipped.
+    fn numbers(&self) -> String {
+        let bytes = self.progress.transfer.as_ref().map(|transfer| {
+            let [done, total] = [transfer.done(), transfer.total()].map(glib::format_size);
+            format!("{done} of {total}")
+        });
+        let skipped = self.progress.skipped();
+        let skipped = (skipped > 0).then(|| format!("{skipped} skipped"));
+        let parts = [bytes, self.speed.clone(), skipped];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+
+    /// Works out how fast an upload goes at the moment.
+    fn measure(&mut self) {
+        let now = Instant::now();
+        let transfer = self.progress.transfer.as_ref();
+        let transfer = transfer.filter(|_| self.is_active() && !self.progress.is_paused());
+        let speed = transfer.and_then(|transfer| transfer.speed(now));
+        let left = transfer.and_then(|transfer| transfer.time_left(now));
+        self.speed = speed.map(|speed| format!("{}/s", glib::format_size(speed)));
+        self.time_left = left.map(time_left);
+    }
+
+    fn stop_clock(&mut self) {
+        if let Some(clock) = self.clock.take() {
+            clock.remove();
+        }
+        self.speed = None;
+        self.time_left = None;
+    }
+
+    /// Has the upload that is running try a file again, or starts a new one for it.
+    fn retry_file(&mut self, path: PathBuf, sender: &ComponentSender<Self>) {
+        match self.state {
+            // Any row about it changes once the upload says so.
+            State::Running => {
+                let _ = sender.output(Output::Steer(sync::Command::Retry(path)));
+            }
+            State::Ended { .. } if self.can_retry => {
+                self.progress.remove_failure(&path);
+                self.update_failure_rows();
+                let _ = sender.output(Output::RetryFile(path));
+                if self.progress.failures.is_empty() && self.error().is_none() {
+                    let _ = sender.output(Output::Dismiss);
+                }
+            }
+            State::Stopping | State::Ended { .. } => {}
+        }
+    }
+
+    /// Whether any file waits for another attempt.
+    fn is_waiting(&self) -> bool {
+        self.is_active() && !self.waiting.is_empty()
+    }
+
+    /// Tells the rows about failures whether they can be tried again, if that has changed.
+    fn update_retries(&mut self) {
+        let retries = match self.state {
+            State::Running => Retries::Rejoining,
+            State::Ended { .. } if self.can_retry => Retries::All,
+            State::Stopping | State::Ended { .. } => Retries::None,
+        };
+        if self.retries != retries {
+            self.retries = retries;
+            self.failures.broadcast(retries);
+        }
+    }
+
+    fn update_sending_rows(&mut self) {
+        let uploads: Vec<_> = self.progress.sending().cloned().collect();
+        if self.sending.iter().map(|row| &row.upload).eq(&uploads) {
+            return;
+        }
+        // The rows change once this is dropped.
+        let mut rows = self.sending.guard();
+        for index in (0..rows.len()).rev() {
+            let is_sent = |row: &SendingRow| uploads.iter().all(|one| one.path != row.upload.path);
+            if rows.get(index).is_some_and(is_sent) {
+                rows.remove(index);
+            }
+        }
+        for upload in uploads {
+            let index = rows.iter().position(|row| row.upload.path == upload.path);
+            match index.and_then(|index| rows.get_mut(index)) {
+                Some(row) => row.upload = upload,
+                None => _ = rows.push_back(upload),
+            }
+        }
+    }
+
+    fn update_waiting_rows(&mut self) {
+        let waiting = &self.progress.waiting;
+        let mut rows = self.waiting.guard();
+        for index in (0..rows.len()).rev() {
+            if rows
+                .get(index)
+                .is_some_and(|row| !waiting.contains(&row.waiting))
+            {
+                rows.remove(index);
+            }
+        }
+        for one in waiting {
+            let seconds = WaitingRow::seconds_left(one);
+            let index = rows.iter().position(|row| row.waiting == *one);
+            match index {
+                Some(index) => {
+                    if rows.get(index).is_some_and(|row| row.seconds != seconds)
+                        && let Some(row) = rows.get_mut(index)
+                    {
+                        row.seconds = seconds;
+                    }
+                }
+                None => _ = rows.push_back(one.clone()),
+            }
+        }
+    }
+
+    /// Removes the rows of files that are being tried again, and adds rows for new failures while there is room.
+    fn update_failure_rows(&mut self) {
+        let failures = &self.progress.failures;
+        let shown = failures.len().min(MAX_FAILURE_ROWS);
+        if self
+            .failures
+            .iter()
+            .map(|row| &row.failure)
+            .eq(&failures[..shown])
+        {
+            return;
+        }
+        let mut rows = self.failures.guard();
+        // The rows are in the same order as the failures, so the first difference is a failure that has gone.
+        let mut index = 0;
+        while let Some(row) = rows.get(index) {
+            if failures.get(index) == Some(&row.failure) {
+                index += 1;
+            } else {
+                rows.remove(index);
+            }
+        }
+        for failure in &failures[index..shown] {
+            rows.push_back((failure.clone(), self.retries));
         }
     }
 
@@ -566,44 +816,14 @@ impl JobRow {
     }
 }
 
-fn file_icon(name: &str) -> &'static str {
-    match MediaKind::from_path(Path::new(name)) {
-        Some(MediaKind::Video) => "video-x-generic-symbolic",
-        _ => "image-x-generic-symbolic",
-    }
-}
-
-/// A file that failed, and why.
-struct FailureRow {
-    failure: Failure,
-}
-
-#[relm4::factory]
-impl FactoryComponent for FailureRow {
-    type Init = Failure;
-    type Input = ();
-    type Output = ();
-    type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
-
-    view! {
-        // A list row with a title and subtitle, and room for widgets at either end.
-        adw::ActionRow {
-            // Otherwise an `&` in a name would be read as markup.
-            set_use_markup: false,
-            set_title: &self.failure.name,
-            set_subtitle: &self.failure.reason,
-            set_subtitle_selectable: true,
-
-            add_prefix = &gtk::Image {
-                set_icon_name: Some("dialog-warning-symbolic"),
-                add_css_class: "error",
-            },
-        }
-    }
-
-    fn init_model(failure: Failure, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
-        Self { failure }
+/// Says how long an upload will take, as roughly as it is known.
+fn time_left(left: Duration) -> String {
+    let minutes = (left.as_secs() + 30) / 60;
+    match minutes {
+        0 => "Less than a minute left".to_owned(),
+        1 => "About a minute left".to_owned(),
+        2..90 => format!("About {minutes} minutes left"),
+        _ => format!("About {} hours left", (minutes + 30) / 60),
     }
 }
 
@@ -620,5 +840,17 @@ mod tests {
             ..summary
         };
         assert_eq!(Outcome::from(Ok(summary)), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn says_roughly_how_long_it_will_take() {
+        for (seconds, expected) in [
+            (10, "Less than a minute left"),
+            (80, "About a minute left"),
+            (230, "About 4 minutes left"),
+            (2 * 3600, "About 2 hours left"),
+        ] {
+            assert_eq!(time_left(Duration::from_secs(seconds)), expected);
+        }
     }
 }
