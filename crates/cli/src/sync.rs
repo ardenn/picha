@@ -6,7 +6,7 @@ use picha_core::{
     ServerId,
     config::{self, Config},
     connection::find_connection,
-    database::Database,
+    database::{Database, Withheld},
     immich::Client,
     sync::{Controls, Options, Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
     transfer::Transfer,
@@ -67,6 +67,18 @@ pub async fn run(
         "{} uploaded, {} skipped, {} failed",
         summary.uploaded, summary.skipped, summary.failed
     ));
+    if summary.deleted > 0 {
+        output.line(format_args!(
+            "{} deleted from Immich, not uploaded again",
+            summary.deleted
+        ));
+    }
+    if summary.changed > 0 {
+        output.line(format_args!(
+            "{} changed after their upload, held back",
+            summary.changed
+        ));
+    }
     output.finish()?;
     Ok(summary)
 }
@@ -107,6 +119,8 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                     SkipReason::AlreadyInImmich => "already in Immich",
                     SkipReason::Sidecar => "Immich doesn't accept sidecars",
                     SkipReason::NoLocation => "it has no location",
+                    SkipReason::Withheld(Withheld::Deleted) => "it was deleted from Immich",
+                    SkipReason::Withheld(Withheld::Changed) => "it was changed after its upload",
                 };
                 output.detail(format_args!("Skipped {}: {reason}", path.display()));
                 output.file_finished();

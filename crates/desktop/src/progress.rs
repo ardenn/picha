@@ -182,7 +182,10 @@ impl Progress {
                 self.processed += 1;
             }
             SyncEvent::Skipped {
-                reason: sync::SkipReason::AlreadyInImmich | sync::SkipReason::NoLocation,
+                reason:
+                    sync::SkipReason::AlreadyInImmich
+                    | sync::SkipReason::NoLocation
+                    | sync::SkipReason::Withheld(_),
                 ..
             } => {
                 self.skipped += 1;

@@ -93,6 +93,7 @@ impl SourceFiles {
         Some(Selected {
             file: row.file.clone(),
             is_done: row.marks.is_done.clone(),
+            withheld: row.marks.withheld.clone(),
         })
     }
 
@@ -146,6 +147,7 @@ impl SourceFiles {
             is_done: listed.is_imported,
             // Only matters once it is in the library.
             is_unlocated: false,
+            withheld: None,
             // The list shows when each was modified.
             taken: None,
         });

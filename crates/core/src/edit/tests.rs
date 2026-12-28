@@ -1,4 +1,4 @@
-use std::{fs, os::unix::fs::MetadataExt, process::Command};
+use std::{collections::HashMap, fs, os::unix::fs::MetadataExt, process::Command};
 
 use image::RgbImage;
 use jiff::{SignedDuration, ZonedDateTime, civil::date, tz::Offset};
@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::{
-    database::{EditBatch, EditState, Source},
+    database::{EditBatch, EditState, Source, Withheld},
     hash::hash_file,
     import, library,
     metadata::{self, Position},
@@ -343,6 +343,29 @@ async fn refuses_files_that_are_uploaded() {
     let (summary, _) = fixture.apply(planned).await;
     assert_eq!((summary.changed, summary.failed), (1, 1));
     assert_eq!(hash_file(file).unwrap(), checksum);
+}
+
+#[tokio::test]
+async fn a_changed_file_stays_deleted_from_the_server() {
+    let fixture = Fixture::new(&["a.jpg"]);
+    let old = hash_file(&fixture.files()[0].path).unwrap();
+    let server = "work".parse().unwrap();
+    let (database, now) = (fixture.database(), Timestamp::now());
+    database.record_upload(&server, &old, "1", now).unwrap();
+    database
+        .record_existing(&server, &[old], &HashMap::new(), now)
+        .unwrap();
+
+    let planned = fixture.plan(FORWARD).await;
+    let (summary, _) = fixture.apply(planned).await;
+    assert_eq!(summary.changed, 1);
+
+    let file = &fixture.files()[0];
+    let new = hash_file(&file.path).unwrap();
+    assert_ne!(new, old);
+    let folder = file.path.parent().unwrap();
+    let withheld = database.withheld(&server, folder, file, &new).unwrap();
+    assert_eq!(withheld, Some(Withheld::Deleted));
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/3-edits.sql")),
     M::up(include_str!("migrations/4-specials.sql")),
     M::up(include_str!("migrations/5-times.sql")),
+    M::up(include_str!("migrations/6-deleted-uploads.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -59,6 +60,15 @@ impl Source {
             folder,
         }
     }
+}
+
+/// Why a file that isn't on a server is only uploaded there if the user picks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// The server had it, and it was deleted there.
+    Deleted,
+    /// An earlier version of it was uploaded, and another program has changed it since. Immich would keep both.
+    Changed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -452,14 +462,15 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let mut statement = self.connection.prepare_cached(
             "INSERT INTO uploads (server, sha1, asset_id, recorded_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT DO UPDATE SET asset_id = excluded.asset_id, recorded_at = excluded.recorded_at",
+             ON CONFLICT DO UPDATE SET asset_id = excluded.asset_id, recorded_at = excluded.recorded_at,
+                 is_deleted = 0",
         )?;
         statement.execute((server.to_string(), checksum, asset_id, moment(recorded_at)))?;
         Ok(())
     }
 
     /// Remembers what `server` answered when asked about `checksums`: `existing` has the ones it has, with what it calls
-    /// them. The rest are forgotten, as they may have been deleted there.
+    /// them. Any others that it used to have were deleted there.
     ///
     /// # Errors
     ///
@@ -477,14 +488,60 @@ impl Database {
             if let Some(asset_id) = existing.get(checksum) {
                 self.record_upload(server, checksum, asset_id, recorded_at)?;
             } else {
-                let mut statement = self
-                    .connection
-                    .prepare_cached("DELETE FROM uploads WHERE server = ?1 AND sha1 = ?2")?;
+                let mut statement = self.connection.prepare_cached(
+                    "UPDATE uploads SET is_deleted = 1 WHERE server = ?1 AND sha1 = ?2",
+                )?;
                 statement.execute((server.to_string(), checksum))?;
             }
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Forgets everything about what `server` has, for a new server that gets the ID of an old one.
+    pub(crate) fn forget_uploads(&self, server: &ServerId) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "DELETE FROM uploads WHERE server = ?1",
+            [server.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Says why a file in `folder` with these contents shouldn't be uploaded to `server` by itself, if there is a
+    /// reason. Only for files that the server doesn't have.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn withheld(
+        &self,
+        server: &ServerId,
+        folder: &Path,
+        file: &MediaFile,
+        checksum: &Checksum,
+    ) -> Result<Option<Withheld>, DatabaseError> {
+        let server = server.to_string();
+        let is_deleted = self
+            .connection
+            .prepare_cached("SELECT 1 FROM uploads WHERE server = ?1 AND sha1 = ?2 AND is_deleted")?
+            .exists((&server, checksum))?;
+        if is_deleted {
+            return Ok(Some(Withheld::Deleted));
+        }
+        let Some(look) = Look::new(folder, file) else {
+            return Ok(None);
+        };
+        // Whatever Picha imports or changes itself is in `imports`, so a new photo that took the name of an old one
+        // doesn't count as changed.
+        let is_changed = self
+            .connection
+            .prepare_cached(
+                "SELECT 1 FROM file_checksums JOIN uploads USING (sha1)
+                 WHERE path = ?1 AND server = ?2 AND sha1 != ?3
+                   AND NOT EXISTS (SELECT 1 FROM imports WHERE imports.sha1 = ?3)",
+            )?
+            .exists((look.path, &server, checksum))?;
+        Ok(is_changed.then_some(Withheld::Changed))
     }
 
     /// Whether `server` had this file in `folder` at the last sync. Also `false` if the file has changed since it was last
@@ -502,9 +559,9 @@ impl Database {
         let Some(checksum) = self.saved_checksum(folder, file)? else {
             return Ok(false);
         };
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT 1 FROM uploads WHERE server = ?1 AND sha1 = ?2")?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT 1 FROM uploads WHERE server = ?1 AND sha1 = ?2 AND NOT is_deleted",
+        )?;
         Ok(statement.exists((server.to_string(), checksum))?)
     }
 
@@ -529,7 +586,7 @@ impl Database {
     pub(crate) fn is_on_any_server(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
         let mut statement = self
             .connection
-            .prepare_cached("SELECT 1 FROM uploads WHERE sha1 = ?1")?;
+            .prepare_cached("SELECT 1 FROM uploads WHERE sha1 = ?1 AND NOT is_deleted")?;
         Ok(statement.exists([checksum])?)
     }
 
@@ -600,6 +657,13 @@ impl Database {
         self.connection.execute(
             "INSERT INTO imports (sha1, source_path, import_path, imported_at)
              SELECT ?2, source_path, import_path, imported_at FROM imports WHERE sha1 = ?1
+             ON CONFLICT DO NOTHING",
+            (edit.old_checksum, edit.new_checksum),
+        )?;
+        // A photo that was deleted from a server stays deleted there.
+        self.connection.execute(
+            "INSERT INTO uploads (server, sha1, asset_id, recorded_at, is_deleted)
+             SELECT server, ?2, asset_id, recorded_at, 1 FROM uploads WHERE sha1 = ?1 AND is_deleted
              ON CONFLICT DO NOTHING",
             (edit.old_checksum, edit.new_checksum),
         )?;
@@ -713,7 +777,7 @@ impl Database {
                  JOIN edit_batches AS undo ON undo.id = undone.batch
                  WHERE undo.undoes = edited.batch AND undone.path = edited.path
                )) AS undone,
-               max(EXISTS (SELECT 1 FROM uploads WHERE sha1 = edited.new_sha1)) AS is_uploaded
+               max(EXISTS (SELECT 1 FROM uploads WHERE sha1 = edited.new_sha1 AND NOT is_deleted)) AS is_uploaded
              FROM edit_batches JOIN edited_files AS edited ON edited.batch = edit_batches.id
              GROUP BY edit_batches.id ORDER BY edit_batches.id DESC",
         )?;
@@ -965,6 +1029,35 @@ mod tests {
             .unwrap();
         assert!(!is_uploaded(&database, &home, &a));
         assert!(is_uploaded(&database, &home, &b));
+        assert!(!database.is_uploaded_anywhere(folder, &a).unwrap());
+
+        let withheld = |server| database.withheld(server, folder, &a, &sum_a).unwrap();
+        assert_eq!(withheld(&home), Some(Withheld::Deleted));
+        assert_eq!(withheld(&work), None);
+        database.forget_uploads(&home).unwrap();
+        assert_eq!(withheld(&home), None);
+    }
+
+    #[test]
+    fn withholds_files_that_another_program_changed() {
+        let (_folder, database) = new_database();
+        let home: ServerId = "home".parse().unwrap();
+        let folder = Path::new("/photos");
+        let a = photo("/photos/a.jpg");
+        let [old, new] = ["old", "new"].map(|text| hash_reader(text.as_bytes()).unwrap());
+        let now = Timestamp::UNIX_EPOCH;
+        let withheld = || database.withheld(&home, folder, &a, &new).unwrap();
+
+        database.save_checksum(folder, &a, &old).unwrap();
+        assert_eq!(withheld(), None);
+        database.record_upload(&home, &old, "1", now).unwrap();
+        assert_eq!(withheld(), Some(Withheld::Changed));
+
+        // Another photo was imported to the same place.
+        database
+            .record_import(&new, Path::new("/card/a.jpg"), Path::new("a.jpg"), now)
+            .unwrap();
+        assert_eq!(withheld(), None);
     }
 
     #[test]

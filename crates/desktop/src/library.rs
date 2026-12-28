@@ -830,18 +830,22 @@ impl Library {
         unlocated.map(|(file, _)| file.clone()).collect()
     }
 
-    /// The selected files that aren't on this server yet.
-    fn selected_new(&self) -> impl Iterator<Item = (&MediaFile, &Marks)> {
+    /// The selected files that can be uploaded to this server. Withheld ones only count if there are no new ones among
+    /// them, so that selecting everything doesn't bring back what was deleted from Immich.
+    fn selected_to_upload(&self) -> Vec<(&MediaFile, &Marks)> {
         let selected: HashSet<&PathBuf> = self.shown.iter().map(|file| &file.path).collect();
-        self.files
+        let (withheld, new): (Vec<_>, Vec<_>) = self
+            .files
             .iter()
-            .filter(move |(file, marks)| !marks.is_done.value() && selected.contains(&file.path))
+            .filter(|(file, marks)| !marks.is_done.value() && selected.contains(&file.path))
+            .partition(|(_, marks)| marks.is_withheld());
+        if new.is_empty() { withheld } else { new }
     }
 
     /// Uploads the selected files, after a question if some are photos without a location.
     fn upload_selected(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
         let (mut unlocated, mut files) = (0, Vec::new());
-        for (file, marks) in self.selected_new() {
+        for (file, marks) in self.selected_to_upload() {
             unlocated += usize::from(marks.is_unlocated.value());
             files.push(file.path.clone());
         }
@@ -893,6 +897,7 @@ impl Library {
                 Some(Selected {
                     file: tile.file.clone(),
                     is_done: tile.marks.is_done.clone(),
+                    withheld: tile.marks.withheld.clone(),
                 })
             })
             .collect()
@@ -926,7 +931,7 @@ impl Library {
         self.details.emit(details::Input::Locked(Locked {
             uploaded: self.shown.iter().filter(is_uploaded).count(),
             can_upload: if self.can_sync {
-                self.selected_new().count()
+                self.selected_to_upload().len()
             } else {
                 0
             },
@@ -1037,6 +1042,11 @@ impl Library {
                 title: "Nothing Uploaded Yet",
                 text: "Files get here once they are in Immich.",
             },
+            Filter::New | Filter::All if self.files.withheld_files() > 0 => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing New to Upload",
+                text: "Some files were deleted from Immich or changed after their upload. They are under All.",
+            },
             Filter::New | Filter::All => Message {
                 icon: "object-select-symbolic",
                 title: "Everything Is in Immich",
@@ -1057,6 +1067,7 @@ impl Library {
             self.files.len(),
             self.files.new_files(),
             self.files.unlocated_files(),
+            self.files.withheld_files(),
         )
     }
 
@@ -1196,12 +1207,13 @@ fn unlocated_message(items: usize) -> String {
     }
 }
 
-fn counts(files: usize, new: usize, unlocated: usize) -> String {
+fn counts(files: usize, new: usize, unlocated: usize, withheld: usize) -> String {
     if unlocated > 0 {
         return format!("{new} new · {unlocated} no location");
     }
     let files = items(files);
     match new {
+        0 if withheld > 0 => format!("{files} · nothing new"),
         0 => format!("{files} · everything uploaded"),
         _ => format!("{files} · {new} not uploaded"),
     }
@@ -1239,6 +1251,11 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
         };
         database.is_uploaded(server, folder, file).unwrap_or(false)
     };
+    let withheld = |file: &MediaFile| {
+        let (database, server) = (database.as_ref()?, server?);
+        let checksum = database.saved_checksum(folder, file).ok()??;
+        database.withheld(server, folder, file, &checksum).ok()?
+    };
     let has_location = |file: &MediaFile| database.as_ref()?.saved_location(folder, file).ok()?;
 
     let is_uploaded = |file: &MediaFile| {
@@ -1261,8 +1278,9 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
             if is_uploaded(&file) {
                 uploaded.insert(file.path.clone());
             }
+            let withheld = if is_done { None } else { withheld(&file) };
             let mut is_unlocated = false;
-            if !is_done && location::is_expected(file.kind) {
+            if !is_done && withheld.is_none() && location::is_expected(file.kind) {
                 match has_location(&file) {
                     Some(has_location) => is_unlocated = !has_location,
                     None => to_locate.push(file.clone()),
@@ -1273,6 +1291,7 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
                 file,
                 is_done,
                 is_unlocated,
+                withheld,
             }
         })
         .collect();
@@ -1318,6 +1337,8 @@ struct TileWidgets {
     done: gtk::Image,
     /// Says that the photo has no location. It never shows along with `done`.
     warning: gtk::Image,
+    /// Says why the file isn't uploaded with the rest. It never shows along with the other two.
+    withheld: gtk::Image,
     /// Says what stands out about a video.
     special: gtk::Label,
     /// Make the marks follow the tile.
@@ -1389,6 +1410,17 @@ impl RelmGridItem for Tile {
                         add_css_class: "warning",
                     },
 
+                    #[name = "withheld"]
+                    add_overlay = &gtk::Image {
+                        set_icon_name: Some("media-playback-pause-symbolic"),
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Start,
+                        set_margin_all: 6,
+                        // Both are in `style.css`.
+                        add_css_class: "mark",
+                        add_css_class: "warning",
+                    },
+
                     #[name = "special"]
                     add_overlay = &gtk::Label {
                         set_halign: gtk::Align::End,
@@ -1415,6 +1447,7 @@ impl RelmGridItem for Tile {
             picture,
             done,
             warning,
+            withheld,
             special,
             bindings: Vec::new(),
             name,
@@ -1442,13 +1475,22 @@ impl RelmGridItem for Tile {
             .map(|(mark, image)| mark.bind_property("value", image, "visible"))
             .map(|binding| binding.sync_create().build())
             .into();
-        let label = &self.marks.label;
-        let binding = label.bind_property("value", &widgets.special, "label");
-        widgets.bindings.push(binding.sync_create().build());
-        let binding = label
-            .bind_property("value", &widgets.special, "visible")
-            .transform_to(|_, label: &str| Some(!label.is_empty()));
-        widgets.bindings.push(binding.sync_create().build());
+        let texts: [(_, &gtk::Widget, _); 2] = [
+            (&self.marks.label, widgets.special.upcast_ref(), "label"),
+            (
+                &self.marks.withheld,
+                widgets.withheld.upcast_ref(),
+                "tooltip-text",
+            ),
+        ];
+        for (text, widget, property) in texts {
+            let binding = text.bind_property("value", widget, property);
+            widgets.bindings.push(binding.sync_create().build());
+            let binding = text
+                .bind_property("value", widget, "visible")
+                .transform_to(|_, text: &str| Some(!text.is_empty()));
+            widgets.bindings.push(binding.sync_create().build());
+        }
 
         let position = widgets.item.position();
         let receiver = self.thumbnails.request(&self.folder, &self.file, position);
@@ -1492,9 +1534,10 @@ mod tests {
 
     #[test]
     fn counts_items() {
-        assert_eq!(counts(1240, 52, 0), "1240 items · 52 not uploaded");
-        assert_eq!(counts(1, 0, 0), "1 item · everything uploaded");
-        assert_eq!(counts(1625, 437, 2), "437 new · 2 no location");
+        assert_eq!(counts(1240, 52, 0, 1), "1240 items · 52 not uploaded");
+        assert_eq!(counts(1, 0, 0, 0), "1 item · everything uploaded");
+        assert_eq!(counts(2, 0, 0, 1), "2 items · nothing new");
+        assert_eq!(counts(1625, 437, 2, 0), "437 new · 2 no location");
     }
 
     #[test]

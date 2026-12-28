@@ -1962,13 +1962,21 @@ fn upload_message(summary: &sync::Summary) -> String {
     if summary.is_cancelled {
         return format!("Upload cancelled · {uploaded} uploaded");
     }
-    match (uploaded, summary.held_back) {
-        (0, 0) => "Nothing new to upload".to_owned(),
-        (_, 0) => format!("{uploaded} uploaded"),
-        (_, held_back) => {
-            format!("{uploaded} uploaded · {held_back} without a location held back")
+    let mut parts = vec![if uploaded == 0 && summary.held_back == 0 {
+        "Nothing new to upload".to_owned()
+    } else {
+        format!("{uploaded} uploaded")
+    }];
+    for (count, what) in [
+        (summary.held_back, "without a location held back"),
+        (summary.changed, "changed after upload"),
+        (summary.deleted, "deleted from Immich"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {what}"));
         }
     }
+    parts.join(" · ")
 }
 
 /// Lets the menu and Ctrl+, open the preferences.
@@ -2039,6 +2047,15 @@ mod tests {
         };
         let body = |result| upload_notification(&result).map(|(_, body)| body);
         assert_eq!(body(Ok(summary)).as_deref(), Some("3 uploaded"));
+        let withheld = sync::Summary {
+            deleted: 2,
+            changed: 1,
+            ..sync::Summary::default()
+        };
+        assert_eq!(
+            body(Ok(withheld)).as_deref(),
+            Some("Nothing new to upload · 1 changed after upload · 2 deleted from Immich")
+        );
         let failed = sync::Summary {
             failed: 1,
             ..summary

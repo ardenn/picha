@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ServerId,
-    database::{Database, DatabaseError},
+    database::{Database, DatabaseError, Withheld},
     hash::{Checksum, hash_file},
     immich::{Client, ImmichError, Upload, UploadStatus},
     location::{self, LocationError},
@@ -106,6 +106,7 @@ pub enum SkipReason {
     Sidecar,
     /// It is a photo without a location, and those are held back.
     NoLocation,
+    Withheld(Withheld),
 }
 
 /// What to do with new photos that have no location. Immich can't show those on its map.
@@ -121,7 +122,8 @@ pub struct Options {
     pub unlocated: Unlocated,
     /// How many files to upload at once.
     pub concurrency: NonZeroUsize,
-    /// Leaves out all files but these, if given.
+    /// Leaves out all files but these, if given. As the user picked them, they are uploaded even if they would otherwise
+    /// be withheld.
     pub only: Option<Vec<PathBuf>>,
 }
 
@@ -208,10 +210,14 @@ pub enum SyncError {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub uploaded: usize,
-    /// Includes those in `held_back`.
+    /// Includes those in `held_back`, `deleted` and `changed`.
     pub skipped: usize,
     /// How many photos were left for later, as they have no location.
     pub held_back: usize,
+    /// How many weren't uploaded again, as they were deleted from the server.
+    pub deleted: usize,
+    /// How many weren't uploaded, as another program changed them after their upload.
+    pub changed: usize,
     pub failed: usize,
     /// Whether it was cancelled before every file was dealt with.
     pub is_cancelled: bool,
@@ -230,7 +236,8 @@ pub struct Records {
 /// What the server has is saved in `records`, along with the checksum of each file, so that a file that still looks the
 /// same isn't read again by the next sync.
 ///
-/// New photos without a location are skipped if `options` say so.
+/// New photos without a location are skipped if `options` say so. Files that were deleted from the server are skipped
+/// too, and so are those that another program changed after their upload.
 ///
 /// Cancelling stops it straight away, even during uploads. Those files are left for the next sync, which skips any that
 /// the server got all of after all.
@@ -298,11 +305,24 @@ async fn sync_with_retry_delays(
     let Records { database, server } = &progress.records;
     database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
+    let mut withheld = HashMap::new();
+    if options.only.is_none() {
+        for (file, checksum) in &hashed {
+            if !existing.contains_key(checksum)
+                && let Some(reason) = database.withheld(server, folder, file, checksum)?
+            {
+                withheld.insert(file.path.clone(), reason);
+            }
+        }
+    }
+
     let held_back = match options.unlocated {
         Unlocated::HoldBack => {
             let new = hashed
                 .iter()
-                .filter(|(_, checksum)| !existing.contains_key(checksum))
+                .filter(|(file, checksum)| {
+                    !existing.contains_key(checksum) && !withheld.contains_key(&file.path)
+                })
                 .map(|(file, _)| file);
             find_unlocated(folder, new, &mut progress)
                 .await
@@ -315,6 +335,8 @@ async fn sync_with_retry_delays(
     for (file, checksum) in hashed {
         let reason = if existing.contains_key(&checksum) {
             SkipReason::AlreadyInImmich
+        } else if let Some(reason) = withheld.get(&file.path) {
+            SkipReason::Withheld(*reason)
         } else if held_back.contains(&file.path) {
             SkipReason::NoLocation
         } else {
@@ -447,7 +469,12 @@ impl Progress<'_> {
             SyncEvent::Uploaded { .. } => self.summary.uploaded += 1,
             SyncEvent::Skipped { reason, .. } => {
                 self.summary.skipped += 1;
-                self.summary.held_back += usize::from(reason == SkipReason::NoLocation);
+                match reason {
+                    SkipReason::NoLocation => self.summary.held_back += 1,
+                    SkipReason::Withheld(Withheld::Deleted) => self.summary.deleted += 1,
+                    SkipReason::Withheld(Withheld::Changed) => self.summary.changed += 1,
+                    SkipReason::AlreadyInImmich | SkipReason::Sidecar => {}
+                }
             }
             SyncEvent::Failed { .. } => self.summary.failed += 1,
             SyncEvent::Requeued { .. } => self.summary.failed -= 1,
@@ -858,9 +885,7 @@ mod tests {
         let expected = Summary {
             uploaded: 1,
             skipped: 2,
-            held_back: 0,
-            failed: 0,
-            is_cancelled: false,
+            ..Summary::default()
         };
         assert_eq!(summary, expected);
     }
@@ -1091,6 +1116,48 @@ mod tests {
             ..Summary::default()
         };
         assert_eq!(summary, expected);
+    }
+
+    #[tokio::test]
+    async fn uploads_withheld_files_only_when_picked() {
+        let folder = folder_with(&[("changed.jpg", "before"), ("deleted.jpg", "deleted")]);
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().join("state.db");
+        let run = async |only: Option<Vec<PathBuf>>| {
+            let server = server_with(&[]).await;
+            answer_upload(&server, "", uploaded_as("created")).await;
+            let (sender, _receiver) = mpsc::channel(100);
+            let options = Options {
+                only,
+                ..one_at_a_time(Unlocated::Upload)
+            };
+            sync(
+                &client(&server.uri()),
+                records_at(&state),
+                folder.path(),
+                &options,
+                Controls::none(),
+                sender,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(run(None).await.uploaded, 2);
+
+        // This server has neither of them any more.
+        let changed = folder.path().join("changed.jpg");
+        std::fs::write(&changed, "after, and longer").unwrap();
+        let expected = Summary {
+            skipped: 2,
+            deleted: 1,
+            changed: 1,
+            ..Summary::default()
+        };
+        assert_eq!(run(None).await, expected);
+        assert_eq!(run(None).await, expected);
+
+        let picked = vec![changed, folder.path().join("deleted.jpg")];
+        assert_eq!(run(Some(picked)).await.uploaded, 2);
     }
 
     #[tokio::test]

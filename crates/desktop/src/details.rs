@@ -18,7 +18,9 @@ use picha_core::{
     thumbnail,
 };
 use relm4::{
-    Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, binding::BoolBinding, gtk,
+    Component, ComponentParts, ComponentSender, RelmWidgetExt, adw,
+    binding::{BoolBinding, StringBinding},
+    gtk,
 };
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -89,6 +91,8 @@ pub struct Locked {
 pub struct Selected {
     pub file: MediaFile,
     pub is_done: BoolBinding,
+    /// Why it isn't uploaded with the rest, in words, or nothing.
+    pub withheld: StringBinding,
 }
 
 #[derive(Debug)]
@@ -264,7 +268,7 @@ impl Component for Details {
                         set_title: model.labels.title,
                         add_css_class: "property",
                         #[watch]
-                        set_subtitle: model.status(),
+                        set_subtitle: &model.status(),
                     },
                 },
 
@@ -660,10 +664,11 @@ impl Details {
         )
     }
 
-    fn status(&self) -> &'static str {
+    fn status(&self) -> String {
         match &self.selected {
-            Some(selected) if selected.is_done.value() => self.labels.done,
-            _ => self.labels.not_done,
+            Some(selected) if selected.is_done.value() => self.labels.done.to_owned(),
+            Some(selected) if !selected.withheld.value().is_empty() => selected.withheld.value(),
+            _ => self.labels.not_done.to_owned(),
         }
     }
 }

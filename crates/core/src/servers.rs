@@ -6,6 +6,7 @@ use crate::{
     ServerId,
     config::{self, Config, ConfigError, ServerConfig, UnknownServer},
     connection::{Connection, api_key_from_env},
+    database::{Database, DatabaseError},
     keyring::{KeyringError, delete_api_key, save_api_key},
 };
 
@@ -21,19 +22,28 @@ pub enum ServerError {
     SaveKey { id: ServerId, source: KeyringError },
     #[error("could not delete the API key from the keyring")]
     DeleteKey(#[source] KeyringError),
+    #[error(
+        "the server was added, but what was known about an older one with its ID couldn't be cleared"
+    )]
+    Forget(#[source] DatabaseError),
     #[error(transparent)]
     Config(#[from] ConfigError),
 }
 
 /// Sets up a new server. The first one becomes the default. The connection isn't tested first.
 ///
+/// Forgets what an older server with the same ID had, or those files would seem to have been deleted from this one.
+///
 /// The key goes in the keyring, unless it is given by the server's environment variable.
 ///
 /// # Errors
 ///
-/// Returns an error if the ID is taken, or the key or settings can't be saved.
+/// Returns an error if the ID is taken, or the key, settings or database can't be changed.
 pub async fn add_server(connection: &Connection) -> Result<(), ServerError> {
-    add_to(&config::default_path()?, connection, save_key).await
+    add_to(&config::default_path()?, connection, save_key).await?;
+    Database::open_default()
+        .and_then(|database| database.forget_uploads(&connection.id))
+        .map_err(ServerError::Forget)
 }
 
 /// Replaces the name, address and key of the server with the ID `connection.id`. The connection isn't tested first.
