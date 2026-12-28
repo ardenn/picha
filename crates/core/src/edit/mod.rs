@@ -1,7 +1,7 @@
 //! Correcting the metadata of files in the import folder, in a way that can be undone.
 
 mod jpeg;
-mod plan;
+pub(crate) mod plan;
 mod write;
 
 use std::{

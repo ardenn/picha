@@ -13,6 +13,7 @@ use picha_core::{
     exiftool::Exiftool,
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
+    still::{self, Still, StillError},
     sync::{self, Records, SyncError, SyncEvent, Unlocated, sync},
 };
 use relm4::{
@@ -290,6 +291,8 @@ pub enum Input {
     /// Open the viewer.
     View(viewer::Init),
     CloseViewer,
+    /// Save a frame of a video in the library.
+    SaveStill(Still),
     /// Whether the window fills the screen has changed.
     Fullscreen(bool),
     /// Undo a change to metadata. The description is that of the change.
@@ -325,6 +328,8 @@ pub enum CommandOutput {
         /// What was done, if it wasn't itself to undo something.
         description: Option<String>,
     },
+    /// A frame of a video was saved as this photo.
+    StillSaved(Result<PathBuf, StillError>),
 }
 
 #[relm4::component(pub)]
@@ -792,6 +797,7 @@ impl Component for App {
             Input::Geotag(photos) => self.open_geotag(photos, &sender),
             Input::CloseGeotag => self.close_geotag(),
             Input::View(files) => self.open_viewer(files, &sender),
+            Input::SaveStill(still) => self.save_still(still, &sender),
             Input::CloseViewer => self.go_back_from_viewer(),
             Input::Fullscreen(is_fullscreen) => self.set_fullscreen(is_fullscreen),
             Input::Undo { batch, description } => {
@@ -876,6 +882,15 @@ impl Component for App {
                 }
                 self.end_job(Outcome::from(result), has_failures);
             }
+            CommandOutput::StillSaved(Ok(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                toast::show(format!("Saved {name} to the library"));
+                self.load_library();
+            }
+            CommandOutput::StillSaved(Err(StillError::Exists(_))) => {
+                toast::show("This frame is already in the library");
+            }
+            CommandOutput::StillSaved(Err(error)) => toast::show_error(error),
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
             CommandOutput::EditEnded {
                 result,
@@ -1168,12 +1183,24 @@ impl App {
         self.close_viewer();
         let viewer = Viewer::builder()
             .launch(files)
-            .forward(sender.input_sender(), |viewer::Output::Close| {
-                Input::CloseViewer
+            .forward(sender.input_sender(), |output| match output {
+                viewer::Output::Close => Input::CloseViewer,
+                viewer::Output::Save(still) => Input::SaveStill(still),
             });
         viewer.emit(viewer::Input::Fullscreen(self.is_fullscreen));
         self.pages.add_named(viewer.widget(), Some("viewer"));
         self.viewer = Some(viewer);
+    }
+
+    fn save_still(&self, still: Still, sender: &ComponentSender<Self>) {
+        let Some(folder) = self.import_folder.clone() else {
+            toast::show("The import folder isn’t known, so nothing was saved");
+            return;
+        };
+        let exiftool = self.exiftool.clone();
+        sender.oneshot_command(async move {
+            CommandOutput::StillSaved(still::save(&exiftool, &folder, still).await)
+        });
     }
 
     fn set_fullscreen(&mut self, is_fullscreen: bool) {

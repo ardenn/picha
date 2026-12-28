@@ -368,7 +368,7 @@ fn read_offset(text: &str) -> Option<Offset> {
 }
 
 /// Writes an offset such as "+03:00".
-fn write_offset(offset: Offset) -> String {
+pub(crate) fn write_offset(offset: Offset) -> String {
     let minutes = offset.seconds() / 60;
     let sign = if minutes < 0 { '-' } else { '+' };
     let minutes = minutes.abs();

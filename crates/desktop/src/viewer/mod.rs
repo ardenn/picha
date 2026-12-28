@@ -6,7 +6,7 @@ use std::{cell::Cell, collections::HashMap, path::Path, time::Duration};
 
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::ZonedDateTime;
-use picha_core::{media::MediaKind, scan::MediaFile};
+use picha_core::{media::MediaKind, scan::MediaFile, still::Still};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
     adw, gtk,
@@ -87,6 +87,8 @@ pub enum Input {
 pub enum Output {
     /// Go back to the page it was opened from.
     Close,
+    /// Save a frame of a video as a photo.
+    Save(Still),
 }
 
 #[derive(Debug)]
@@ -312,6 +314,19 @@ impl Component for Viewer {
             Input::PointerRests if self.is_pointer_on_controls() => self.wait_for_rest(&sender),
             Input::PointerRests => self.is_resting = self.is_fullscreen,
             Input::Video(video::Output::ToggleFullscreen) => sender.input(Input::ToggleFullscreen),
+            Input::Video(video::Output::SaveFrame {
+                path,
+                frame,
+                position,
+            }) => {
+                if let Some(video) = self.files.iter().find(|file| file.path == path) {
+                    let _ = sender.output(Output::Save(Still {
+                        video: video.clone(),
+                        frame,
+                        position,
+                    }));
+                }
+            }
             // Another file may have been opened since.
             Input::Video(video::Output::Unplayable(path)) if self.file().path == path => {
                 self.images.insert(self.index, None);
@@ -527,6 +542,7 @@ fn shortcuts(sender: &ComponentSender<Viewer>) -> gtk::EventControllerKey {
             // Does nothing while a photo is shown.
             gdk::Key::space => Input::ControlVideo(video::Input::TogglePlaying),
             gdk::Key::comma => Input::ControlVideo(video::Input::PreviousFrame),
+            gdk::Key::s => Input::ControlVideo(video::Input::SaveFrame),
             gdk::Key::period => Input::ControlVideo(video::Input::NextFrame),
             _ => return glib::Propagation::Proceed,
         });

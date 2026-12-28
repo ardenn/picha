@@ -3,7 +3,7 @@
 //! Clapper does the playing, and shows the picture in a widget that the viewer puts on its stage. The component itself is
 //! the row of controls below it.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use adw::{gio, glib, prelude::*};
 use clapper_player::{MediaItem, Player, PlayerSeekMethod, PlayerState, VideoStream};
@@ -82,6 +82,8 @@ pub enum Input {
     Pause,
     PreviousFrame,
     NextFrame,
+    /// Stop at the frame that is shown, and save it as a photo.
+    SaveFrame,
     /// The slider was moved to this position, in seconds.
     Seek(f64),
     Speed(Speed),
@@ -102,6 +104,14 @@ pub enum Output {
         width: i32,
         height: i32,
         frame_rate: f64,
+    },
+    /// Save this frame as a photo.
+    SaveFrame {
+        path: PathBuf,
+        /// Its number, counting from 0.
+        frame: u32,
+        /// The middle of the time it is shown.
+        position: Duration,
     },
     /// This video can't be played.
     Unplayable(PathBuf),
@@ -187,15 +197,16 @@ impl Component for Video {
                     add_css_class: "flat",
                     connect_clicked => Input::NextFrame,
                 },
-                gtk::Label {
-                    set_label: "Frame by frame",
-                    set_xalign: 0.0,
-                    set_hexpand: true,
-                    set_ellipsize: gtk::pango::EllipsizeMode::End,
-                    add_css_class: "caption",
-                    add_css_class: "dim-label",
+                gtk::Button {
+                    set_label: "Save Frame",
+                    set_tooltip_text: Some("Save this frame as a photo in the library (S)"),
+                    set_focus_on_click: false,
+                    add_css_class: "flat",
+                    connect_clicked => Input::SaveFrame,
                 },
                 gtk::Label {
+                    set_xalign: 1.0,
+                    set_hexpand: true,
                     set_margin_end: 6,
                     set_ellipsize: gtk::pango::EllipsizeMode::End,
                     add_css_class: "caption",
@@ -281,6 +292,7 @@ impl Component for Video {
             // Much quicker than a seek, but only works from a standstill.
             Input::NextFrame if self.is_paused() && !self.is_seeking => self.player.advance_frame(),
             Input::NextFrame => self.show_frame(self.frame() + 1.0),
+            Input::SaveFrame => self.save_frame(&sender),
             Input::Seek(position) => self.seek(position.clamp(0.0, self.duration)),
             Input::Speed(speed) => {
                 self.speed = speed;
@@ -415,6 +427,28 @@ impl Video {
         self.player.pause();
         let frame = frame.clamp(0.0, self.last_frame());
         self.seek(middle_of(frame, self.frame_rate()));
+    }
+
+    fn save_frame(&mut self, sender: &ComponentSender<Self>) {
+        // Nothing is known about the frames yet.
+        let Some(frame_rate) = self.frame_rate.filter(|_| self.duration > 0.0) else {
+            return;
+        };
+        let frame = self.frame().clamp(0.0, self.last_frame());
+        // So that what is saved is also what stays on screen.
+        if !self.is_paused() {
+            self.show_frame(frame);
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let _ = sender.output(Output::SaveFrame {
+            path,
+            // A whole number that isn't negative, and far below the limit.
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            frame: frame as u32,
+            position: Duration::from_secs_f64(middle_of(frame, frame_rate)),
+        });
     }
 
     fn set_speed(&self) {
