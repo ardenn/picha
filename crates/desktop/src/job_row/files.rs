@@ -77,6 +77,8 @@ pub struct WaitingRow {
     pub waiting: Waiting,
     /// How many seconds are left.
     pub seconds: u64,
+    /// Whether the upload is paused, so that there is no new attempt until that ends.
+    pub is_paused: bool,
 }
 
 impl WaitingRow {
@@ -89,7 +91,7 @@ impl WaitingRow {
     fn subtitle(&self) -> String {
         let reason = &self.waiting.reason;
         match self.seconds {
-            // It may be held up by a pause.
+            _ if self.is_paused => format!("{reason} · trying again after the pause"),
             0 => format!("{reason} · trying again soon"),
             seconds => format!("{reason} · trying again in {seconds} s"),
         }
@@ -98,7 +100,8 @@ impl WaitingRow {
 
 #[relm4::factory(pub)]
 impl FactoryComponent for WaitingRow {
-    type Init = Waiting;
+    /// The file, and whether the upload is paused.
+    type Init = (Waiting, bool);
     type Input = ();
     type Output = Retry;
     type CommandOutput = ();
@@ -119,6 +122,8 @@ impl FactoryComponent for WaitingRow {
             add_suffix = &gtk::Button {
                 set_label: "Retry Now",
                 set_valign: gtk::Align::Center,
+                #[watch]
+                set_sensitive: !self.is_paused,
                 connect_clicked[sender, path = self.waiting.path.clone()] => move |_| {
                     // Only fails if the window has been closed.
                     let _ = sender.output(Retry(path.clone()));
@@ -127,9 +132,17 @@ impl FactoryComponent for WaitingRow {
         }
     }
 
-    fn init_model(waiting: Waiting, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+    fn init_model(
+        (waiting, is_paused): Self::Init,
+        _index: &DynamicIndex,
+        _sender: FactorySender<Self>,
+    ) -> Self {
         let seconds = Self::seconds_left(&waiting);
-        Self { waiting, seconds }
+        Self {
+            waiting,
+            seconds,
+            is_paused,
+        }
     }
 }
 

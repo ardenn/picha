@@ -448,7 +448,8 @@ impl Component for JobRow {
                             },
 
                             gtk::Button {
-                                set_label: "Retry",
+                                // Each file has a button of its own if it can be tried again by itself.
+                                set_label: if matches!(model.kind, Kind::Sync(_)) { "Retry All" } else { "Retry" },
                                 #[watch]
                                 set_visible: !model.is_active() && model.kind.can_repeat(),
                                 #[watch]
@@ -756,6 +757,7 @@ impl JobRow {
 
     fn update_waiting_rows(&mut self) {
         let waiting = &self.progress.waiting;
+        let is_paused = self.progress.is_paused();
         let mut rows = self.waiting.guard();
         for index in (0..rows.len()).rev() {
             if rows
@@ -770,13 +772,16 @@ impl JobRow {
             let index = rows.iter().position(|row| row.waiting == *one);
             match index {
                 Some(index) => {
-                    if rows.get(index).is_some_and(|row| row.seconds != seconds)
+                    if rows
+                        .get(index)
+                        .is_some_and(|row| (row.seconds, row.is_paused) != (seconds, is_paused))
                         && let Some(row) = rows.get_mut(index)
                     {
                         row.seconds = seconds;
+                        row.is_paused = is_paused;
                     }
                 }
-                None => _ = rows.push_back(one.clone()),
+                None => _ = rows.push_back((one.clone(), is_paused)),
             }
         }
     }

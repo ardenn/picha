@@ -1103,7 +1103,11 @@ fn ask_about_unlocated(
     question.add_response("cancel", "Cancel");
     question.add_response("all", "Upload All Without Locations");
     if others > 0 {
-        question.add_response("others", &format!("Upload the Other {others}"));
+        let label = match others {
+            1 => "Upload the Other File".to_owned(),
+            _ => format!("Upload the Other {others}"),
+        };
+        question.add_response("others", &label);
     }
     question.add_response("locate", "Add Locations");
     question.set_response_appearance("locate", adw::ResponseAppearance::Suggested);

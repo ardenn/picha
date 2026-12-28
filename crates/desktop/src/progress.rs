@@ -125,7 +125,7 @@ impl Failure {
             path: None,
             can_rejoin: false,
             name: name.unwrap_or_else(|| "Unknown file".to_owned()),
-            reason: format!("{:#}", error.into()),
+            reason: capitalised(&format!("{:#}", error.into())),
         }
     }
 }
@@ -185,12 +185,19 @@ impl Progress {
                 self.processed += usize::from(self.is_total_known);
             }
             SyncEvent::Failed { error } => {
-                let failure = Failure {
-                    path: error.path().map(Path::to_owned),
-                    can_rejoin: matches!(error, sync::FileError::Upload { .. }),
-                    ..Failure::new(error.path().map(name), error)
+                let can_rejoin = matches!(error, sync::FileError::Upload { .. });
+                let path = error.path().map(Path::to_owned);
+                let name = path.as_deref().map(name);
+                let failure = match error {
+                    // The rest of the error only names the file again.
+                    sync::FileError::Upload { source, .. } => Failure::new(name, source),
+                    error => Failure::new(name, error),
                 };
-                self.failed(failure);
+                self.failed(Failure {
+                    path,
+                    can_rejoin,
+                    ..failure
+                });
             }
             // Not part of the total.
             SyncEvent::Skipped {
@@ -563,6 +570,7 @@ mod tests {
         };
         progress.apply_sync(SyncEvent::Failed { error });
         assert!(progress.failures[0].can_rejoin);
+        assert_eq!(progress.failures[0].reason, "The upload stopped moving");
         assert_eq!(progress.done_of_total(), "0 of 2");
         assert_fraction(&progress, 0.9 * 0.5);
 
@@ -624,7 +632,7 @@ mod tests {
             path: Some(path()),
             can_rejoin: false,
             name: "a.jpg".into(),
-            reason: "could not read DCIM/a.jpg: bad sector".into(),
+            reason: "Could not read DCIM/a.jpg: bad sector".into(),
         };
         assert_eq!(progress.failures, [failure]);
         assert_eq!(progress.done_of_total(), "0 of 1");
