@@ -111,6 +111,12 @@ impl Component for Viewer {
                     set_tooltip_text: Some("Full Screen"),
                     connect_clicked => Input::ToggleFullscreen,
                 },
+
+                pack_end = &gtk::Button {
+                    set_icon_name: "document-open-symbolic",
+                    set_tooltip_text: Some("Open With…"),
+                    connect_clicked => Input::OpenWith,
+                },
             },
 
             // Draws widgets on top of its child, which decides the size.
