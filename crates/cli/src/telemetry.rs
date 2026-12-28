@@ -2,14 +2,12 @@
 
 use std::{
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Write},
     path::Path,
 };
 
 use anyhow::{Context, bail};
-use picha_telemetry::{Recording, chapters::find_chapters, export};
-
-type Export = fn(&Recording, &mut BufWriter<File>) -> io::Result<()>;
+use picha_telemetry::{Recording, chapters::find_chapters, export::Format, track::totals};
 
 pub fn run(
     video: &Path,
@@ -27,30 +25,30 @@ pub fn run(
     }
     println!("{}", describe(&recording, chapters.len()));
 
-    let tracks = [
-        (gpx, export::write_gpx as Export),
-        (geojson, export::write_geojson),
-    ];
-    for (path, write) in tracks {
-        let Some(path) = path else { continue };
-        // Neither format can have a line with fewer points.
-        if recording.reliable_gps().nth(1).is_none() {
-            bail!("the camera never knew where it was, so there is no track to save");
-        }
-        save(&recording, path, write)?;
+    // Only CSV has the points where the camera wasn't sure.
+    if (gpx.is_some() || geojson.is_some()) && recording.stretches().is_empty() {
+        bail!("the camera never knew where it was, so there is no track to save");
     }
-    if let Some(path) = csv {
-        save(&recording, path, export::write_csv)?;
+    let files = [
+        (gpx, Format::Gpx),
+        (geojson, Format::GeoJson),
+        (csv, Format::Csv),
+    ];
+    for (path, format) in files {
+        if let Some(path) = path {
+            save(&recording, path, format)?;
+        }
     }
     Ok(())
 }
 
-fn save(recording: &Recording, path: &Path, write: Export) -> anyhow::Result<()> {
+fn save(recording: &Recording, path: &Path, format: Format) -> anyhow::Result<()> {
     // Fails if there is a file already, which could even be the video.
     let file =
         File::create_new(path).with_context(|| format!("could not create {}", path.display()))?;
     let mut file = BufWriter::new(file);
-    write(recording, &mut file)
+    format
+        .write(recording, &mut file)
         .and_then(|()| file.flush())
         .with_context(|| format!("could not write {}", path.display()))?;
     println!("Saved {}", path.display());
@@ -66,11 +64,17 @@ fn describe(recording: &Recording, chapters: usize) -> String {
         _ => format!("{camera}, {length} in {chapters} chapters"),
     }];
 
-    let reliable: Vec<_> = recording.reliable_gps().collect();
+    let stretches = recording.stretches();
+    let reliable: Vec<_> = stretches.iter().flatten().collect();
     let all = recording.gps.len();
     lines.push(format!("GPS points: {all}, {} reliable", reliable.len()));
     if let [first, .., last] = reliable[..] {
         lines.push(format!("From {:.0} to {:.0}", first.time, last.time));
+    }
+    if let Some(totals) = totals(&stretches) {
+        lines.push(format!("Distance: {:.1} km", totals.distance / 1000.0));
+        lines.push(format!("Highest speed: {:.1} km/h", totals.max_speed * 3.6));
+        lines.push(format!("Elevation gain: {:.0} m", totals.climb));
     }
 
     let readings = recording.acceleration.len();
@@ -94,9 +98,9 @@ mod tests {
     fn never_replaces_a_file() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("ride.csv");
-        save(&Recording::default(), &path, export::write_csv).unwrap();
+        save(&Recording::default(), &path, Format::Csv).unwrap();
         fs::write(&path, "something else").unwrap();
-        save(&Recording::default(), &path, export::write_csv).unwrap_err();
+        save(&Recording::default(), &path, Format::Csv).unwrap_err();
         assert_eq!(fs::read_to_string(&path).unwrap(), "something else");
     }
 

@@ -5,13 +5,14 @@
 use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
-use picha_telemetry::{Recording, export};
+use picha_telemetry::{Recording, export::Format, track::totals};
 
 fuzz_target!(|video: &[u8]| {
     if let Ok(mut recording) = Recording::read(&mut Cursor::new(video)) {
         recording.append(recording.clone());
-        export::write_gpx(&recording, &mut Vec::new()).unwrap();
-        export::write_csv(&recording, &mut Vec::new()).unwrap();
-        export::write_geojson(&recording, &mut Vec::new()).unwrap();
+        for format in [Format::Gpx, Format::Csv, Format::GeoJson] {
+            format.write(&recording, &mut Vec::new()).unwrap();
+        }
+        let _ = totals(&recording.stretches());
     }
 });

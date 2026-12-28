@@ -1,12 +1,52 @@
 //! Writing the GPS points of a recording for other programs.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
 use serde_json::json;
 
 use crate::{Fix, Recording};
 
-/// Writes the reliable points as a GPX track.
+/// A kind of file to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Where it went, for maps and for geotagging.
+    Gpx,
+    /// All points, for spreadsheets.
+    Csv,
+    /// Where it went, for maps.
+    GeoJson,
+}
+
+impl Format {
+    /// Goes by the extension, or returns `None` if it is another one.
+    #[must_use]
+    pub fn from_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_lowercase().as_str() {
+            "gpx" => Some(Self::Gpx),
+            "csv" => Some(Self::Csv),
+            "geojson" | "json" => Some(Self::GeoJson),
+            _ => None,
+        }
+    }
+
+    /// Writes a recording in this format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `file` can't be written to.
+    pub fn write(self, recording: &Recording, file: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Gpx => write_gpx(recording, file),
+            Self::Csv => write_csv(recording, file),
+            Self::GeoJson => write_geojson(recording, file),
+        }
+    }
+}
+
+/// Writes where it went as a GPX track, with a segment for each stretch.
 ///
 /// # Errors
 ///
@@ -17,15 +57,19 @@ pub fn write_gpx(recording: &Recording, file: &mut impl Write) -> io::Result<()>
         file,
         r#"<gpx version="1.1" creator="Picha" xmlns="http://www.topografix.com/GPX/1/1">"#
     )?;
-    writeln!(file, "<trk><trkseg>")?;
-    for point in recording.reliable_gps() {
-        writeln!(
-            file,
-            r#"<trkpt lat="{}" lon="{}"><ele>{}</ele><time>{}</time><hdop>{}</hdop></trkpt>"#,
-            point.latitude, point.longitude, point.altitude, point.time, point.dilution
-        )?;
+    writeln!(file, "<trk>")?;
+    for stretch in recording.stretches() {
+        writeln!(file, "<trkseg>")?;
+        for point in stretch {
+            writeln!(
+                file,
+                r#"<trkpt lat="{}" lon="{}"><ele>{}</ele><time>{}</time><hdop>{}</hdop></trkpt>"#,
+                point.latitude, point.longitude, point.altitude, point.time, point.dilution
+            )?;
+        }
+        writeln!(file, "</trkseg>")?;
     }
-    writeln!(file, "</trkseg></trk>")?;
+    writeln!(file, "</trk>")?;
     writeln!(file, "</gpx>")
 }
 
@@ -61,89 +105,96 @@ pub fn write_csv(recording: &Recording, file: &mut impl Write) -> io::Result<()>
     Ok(())
 }
 
-/// Writes the reliable points as one line in GeoJSON.
+/// Writes where it went as `GeoJSON`, with a line for each stretch.
 ///
 /// # Errors
 ///
 /// Returns an error if `file` can't be written to.
 pub fn write_geojson(recording: &Recording, file: &mut impl Write) -> io::Result<()> {
+    let stretches = recording.stretches();
     // Longitude comes first, unlike in most other places.
-    let places: Vec<[f64; 3]> = recording
-        .reliable_gps()
-        .map(|point| [point.longitude, point.latitude, point.altitude])
+    let lines: Vec<Vec<[f64; 3]>> = stretches
+        .iter()
+        .map(|stretch| {
+            let points = stretch.iter();
+            points
+                .map(|point| [point.longitude, point.latitude, point.altitude])
+                .collect()
+        })
         .collect();
-    let times: Vec<String> = recording
-        .reliable_gps()
-        .map(|point| point.time.to_string())
+    let times: Vec<Vec<String>> = stretches
+        .iter()
+        .map(|stretch| stretch.iter().map(|point| point.time.to_string()).collect())
         .collect();
-    let line = json!({
+    let feature = json!({
         "type": "Feature",
         // The format has no times of its own. This is where most programs put them.
         "properties": { "coordTimes": times },
-        "geometry": { "type": "LineString", "coordinates": places },
+        "geometry": { "type": "MultiLineString", "coordinates": lines },
     });
-    serde_json::to_writer(&mut *file, &line)?;
+    serde_json::to_writer(&mut *file, &feature)?;
     writeln!(file)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
-    use crate::GpsPoint;
+    use crate::{GpsPoint, track::tests::point};
 
-    /// One reliable point, and one without a fix.
+    /// Two stretches, with a point without a fix in between.
     fn recording() -> Recording {
-        let point = GpsPoint {
-            video_time: Duration::from_millis(1500),
-            time: "2026-01-04T12:00:00.1Z".parse().unwrap(),
-            latitude: -1.2864,
-            longitude: 36.8172,
-            altitude: 1795.0,
-            speed: 5.0,
-            speed_3d: 5.1,
-            dilution: 1.5,
-            fix: Fix::ThreeD,
-        };
         let lost = GpsPoint {
             fix: Fix::None,
-            ..point
+            ..point(5)
         };
+        let mut gps: Vec<_> = (0..4).chain(10..14).map(point).collect();
+        gps.insert(4, lost);
         Recording {
-            gps: vec![point, lost],
+            gps,
             ..Recording::default()
         }
     }
 
-    fn written(write: impl Fn(&Recording, &mut Vec<u8>) -> io::Result<()>) -> String {
+    fn written(format: Format) -> String {
         let mut file = Vec::new();
-        write(&recording(), &mut file).unwrap();
+        format.write(&recording(), &mut file).unwrap();
         String::from_utf8(file).unwrap()
     }
 
     #[test]
-    fn writes_reliable_points_as_gpx() {
-        let gpx = written(write_gpx);
-        assert_eq!(gpx.matches("<trkpt").count(), 1);
-        let point = r#"<trkpt lat="-1.2864" lon="36.8172"><ele>1795</ele><time>2026-01-04T12:00:00.1Z</time>"#;
+    fn writes_stretches_as_gpx() {
+        let gpx = written(Format::Gpx);
+        assert_eq!(gpx.matches("<trkseg>").count(), 2);
+        assert_eq!(gpx.matches("<trkpt").count(), 8);
+        let point = r#"<trkpt lat="0" lon="36"><ele>100</ele><time>1970-01-01T00:00:00Z</time>"#;
         assert!(gpx.contains(point), "{gpx}");
     }
 
     #[test]
     fn writes_all_points_as_csv() {
-        let csv = written(write_csv);
+        let csv = written(Format::Csv);
         let lines: Vec<&str> = csv.lines().skip(1).collect();
-        let point = "1.500,2026-01-04T12:00:00.1Z,-1.2864,36.8172,1795,5,5.1,1.5";
-        assert_eq!(lines, [format!("{point},3d"), format!("{point},none")]);
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[0], "0.000,1970-01-01T00:00:00Z,0,36,100,10,10,1,3d");
+        assert!(lines[4].ends_with(",none"), "{csv}");
     }
 
     #[test]
-    fn writes_reliable_points_as_geojson() {
-        let line: serde_json::Value = serde_json::from_str(&written(write_geojson)).unwrap();
-        let places = &line["geometry"]["coordinates"];
-        assert_eq!(*places, json!([[36.8172, -1.2864, 1795.0]]));
-        let times = &line["properties"]["coordTimes"];
-        assert_eq!(*times, json!(["2026-01-04T12:00:00.1Z"]));
+    fn writes_stretches_as_geojson() {
+        let feature: serde_json::Value = serde_json::from_str(&written(Format::GeoJson)).unwrap();
+        let lines = feature["geometry"]["coordinates"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0][0], json!([36.0, 0.0, 100.0]));
+        let times = &feature["properties"]["coordTimes"];
+        assert_eq!(times[1][0], "1970-01-01T00:00:10Z");
+    }
+
+    #[test]
+    fn goes_by_the_extension() {
+        let format = |name: &str| Format::from_path(Path::new(name));
+        assert_eq!(format("ride.GPX"), Some(Format::Gpx));
+        assert_eq!(format("ride.geojson"), Some(Format::GeoJson));
+        assert_eq!(format("GX010001.MP4"), None);
+        assert_eq!(format("ride"), None);
     }
 }

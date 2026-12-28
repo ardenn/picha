@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp, civil::DateTime, tz::TimeZone};
 use crate::{
     gpmf::{Damaged, Items, read_items},
     mp4::{Mp4Error, Packet, find_packets},
+    track,
 };
 
 /// The dates of GPS points are counted in days from 1 January 2000.
@@ -49,7 +50,7 @@ pub struct GpsPoint {
     /// In metres. Above sea level for recent cameras, but above the ellipsoid of WGS 84 for older ones, which can be
     /// tens of metres different.
     pub altitude: f64,
-    /// Over the ground, in m/s. It can jump for a moment, even in reliable points.
+    /// Over the ground, in m/s. It can jump for a moment, even in reliable points, but not in [`Recording::stretches`].
     pub speed: f64,
     /// The same, but with going up and down.
     pub speed_3d: f64,
@@ -150,9 +151,11 @@ impl Recording {
         self.camera = self.camera.take().or(next.camera);
     }
 
-    /// The points where the camera was sure where it was, in order.
-    pub fn reliable_gps(&self) -> impl Iterator<Item = &GpsPoint> {
-        self.gps.iter().filter(|point| point.is_reliable())
+    /// Where it went, in stretches with nothing in between. Leaves out unreliable points, and also those that don't agree
+    /// with the ones around them.
+    #[must_use]
+    pub fn stretches(&self) -> Vec<Vec<GpsPoint>> {
+        track::stretches(self.gps.iter().filter(|point| point.is_reliable()))
     }
 
     /// Adds what is in a packet. If it is damaged, everything before the damage is kept.
