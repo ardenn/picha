@@ -56,8 +56,8 @@ pub struct Still {
 /// Saves a frame as a PNG in full resolution, and returns its path. PNG loses nothing, unlike JPEG.
 /// A video with more than 8 bits for each colour gives a PNG with 16.
 ///
-/// It goes beside the video if that is in `import_folder`, and otherwise in the folder for today, as with an import. It gets the camera and
-/// location of the video, and the time at which the frame was filmed.
+/// It goes beside the video if that is in `import_folder`, and otherwise in the folder for today, as with an import. It
+/// gets the camera and location of the video, and the time at which the frame was filmed.
 ///
 /// # Errors
 ///
@@ -93,8 +93,8 @@ pub async fn save(
         return Err(StillError::Write(answer.messages));
     }
 
-    // `exiftool` has replaced the file, so it has to be opened again. With the time of the video, the library shows them
-    // together.
+    // `exiftool` has replaced the file, so it has to be opened again. With the time of the video, the library shows
+    // them together.
     File::options()
         .write(true)
         .open(&photo)

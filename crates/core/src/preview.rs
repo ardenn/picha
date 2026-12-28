@@ -1,8 +1,8 @@
 //! Opening any photo or video as an image, to make a thumbnail of.
 //!
 //! What the `image` crate can't read is left to other programs: `exiftool` for raw photos, and GNOME's
-//! `glycin-thumbnailer` for HEIC. Videos are left to `GStreamer`, or else `ffmpeg`. Any of these may not be installed, or may
-//! lack the codec for a file.
+//! `glycin-thumbnailer` for HEIC. Videos are left to `GStreamer`, or else `ffmpeg`. Any of these may not be installed,
+//! or may lack the codec for a file.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -50,8 +50,8 @@ pub(crate) struct Preview {
     pub orientation: Orientation,
 }
 
-/// Opens `file` as an image, going by its extension. The image can be smaller than the original, but its longest side is
-/// at least `min_side` pixels if the original's is.
+/// Opens `file` as an image, going by its extension. The image can be smaller than the original, but its longest side
+/// is at least `min_side` pixels if the original's is.
 ///
 /// For a raw photo, that depends on the preview the camera put in it.
 pub(crate) fn open(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
@@ -97,7 +97,8 @@ fn decode(reader: ImageReader<impl BufRead + Seek>, file: &Path) -> Result<Previ
     Ok(Preview { image, orientation })
 }
 
-/// Opens the JPEG that cameras put in a raw photo for their own screen. Developing the photo itself would take far longer.
+/// Opens the JPEG that cameras put in a raw photo for their own screen. Developing the photo itself would take far
+/// longer.
 fn open_raw(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
     let mut largest: Option<Preview> = None;
     let side = |preview: &Preview| preview.image.width().max(preview.image.height());
@@ -152,8 +153,8 @@ fn open_video(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
             // It is already turned the right way up.
             orientation: Orientation::NoTransforms,
         }),
-        // `ffmpeg` can have a codec that GStreamer lacks. If it fails too, the first error says more, as the player also
-        // uses GStreamer.
+        // `ffmpeg` can have a codec that GStreamer lacks. If it fails too, the first error says more, as the player
+        // also uses GStreamer.
         Err(error) => open_with_ffmpeg(file, min_side).map_err(|_| error.into()),
     }
 }
