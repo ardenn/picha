@@ -341,7 +341,10 @@ impl Component for Viewer {
 
                 // Holds the map. Hidden when that is, as it would take up columns.
                 #[name = "map"]
-                attach[3, 0, 2, 1] = &adw::Bin {},
+                attach[3, 0, 2, 1] = &adw::Bin {
+                    #[watch]
+                    set_visible: model.shows_map() && !model.is_fullscreen,
+                },
             },
         }
     }
@@ -582,11 +585,9 @@ impl Viewer {
     fn arrange(&self) {
         if let Some(telemetry) = &self.telemetry {
             let shows_map = self.shows_map();
-            let is_beside = shows_map && !self.is_fullscreen;
-            telemetry.widget().set_visible(is_beside);
-            if let Some(place) = telemetry.model().map().parent() {
-                place.set_visible(is_beside);
-            }
+            telemetry
+                .widget()
+                .set_visible(shows_map && !self.is_fullscreen);
             telemetry.model().chips().set_visible(shows_map);
         }
     }
@@ -838,6 +839,29 @@ mod tests {
         wait_for("has none for a photo", &|_, telemetry, _| {
             !telemetry.map().is_mapped() && !telemetry.chips().is_visible()
         });
+    }
+
+    #[test]
+    #[ignore = "needs a desktop"]
+    fn a_photo_fills_the_page_without_any_videos() {
+        adw::init().unwrap();
+        let files = ["a.jpg", "b.jpg"].map(file);
+        let viewer = Viewer::builder()
+            .launch(Init::new(files.into_iter(), Path::new("a.jpg")).unwrap())
+            .detach();
+        let window = adw::Window::builder()
+            .default_width(1100)
+            .default_height(860)
+            .content(viewer.widget())
+            .build();
+        window.present();
+        let stage = viewer.widgets().stage.clone();
+        let start = Instant::now();
+        while stage.width() == 0 {
+            glib::MainContext::default().iteration(false);
+            assert!(start.elapsed().as_secs() < 15, "shows the page");
+        }
+        assert_eq!(stage.width(), stage.parent().unwrap().width());
     }
 
     #[test]
