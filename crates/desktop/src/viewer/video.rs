@@ -88,7 +88,7 @@ pub enum Input {
     Pause,
     PreviousFrame,
     NextFrame,
-    /// Stop at the frame that is shown, and save it as a photo.
+    /// Save the frame that is shown as a photo. While playing, this only pauses, so that it can be seen first.
     SaveFrame,
     /// The slider was moved to this position, in seconds.
     Seek(f64),
@@ -205,7 +205,14 @@ impl Component for Video {
                 },
                 gtk::Button {
                     set_label: "Save Frame",
-                    set_tooltip_text: Some("Save this frame as a photo in the library (S)"),
+                    #[watch]
+                    set_tooltip_text: Some(if model.is_playing {
+                        "Pause the video to save a frame"
+                    } else {
+                        "Save this frame as a photo in the library (S)"
+                    }),
+                    #[watch]
+                    set_sensitive: !model.is_playing,
                     set_focus_on_click: false,
                     add_css_class: "flat",
                     connect_clicked => Input::SaveFrame,
@@ -288,7 +295,7 @@ impl Component for Video {
             // The player can still have something to say about the video that was open.
             _ if self.path.is_none() => {}
             Input::Pause => self.player.pause(),
-            Input::TogglePlaying if self.is_playing => self.player.pause(),
+            Input::TogglePlaying | Input::SaveFrame if self.is_playing => self.player.pause(),
             Input::TogglePlaying => {
                 // At the end, the player would stay there.
                 if self.frame() >= self.last_frame() {
@@ -312,8 +319,14 @@ impl Component for Video {
                 }
             }
             Input::StateChanged => {
+                let was_playing = self.is_playing;
                 self.is_playing = self.player.state() == PlayerState::Playing;
                 self.find_format(&sender);
+                // The player stops with the next frame already on screen, one after the position that it gives.
+                if was_playing && self.is_paused() {
+                    self.position = self.player.position();
+                    self.show_frame(self.frame());
+                }
                 // It is ready, but doesn't say how many frames it has.
                 if self.is_paused() {
                     self.start();
@@ -447,20 +460,18 @@ impl Video {
     /// Stops at the frame with this number, or at the first or last if there is none.
     fn show_frame(&mut self, frame: f64) {
         self.player.pause();
+        // The frame is settled now, so it isn't worked out again once the player has stopped.
+        self.is_playing = false;
         let frame = frame.clamp(0.0, self.last_frame());
         self.seek(middle_of(frame, self.frame_rate()));
     }
 
-    fn save_frame(&mut self, sender: &ComponentSender<Self>) {
+    fn save_frame(&self, sender: &ComponentSender<Self>) {
         // Nothing is known about the frames yet.
         let Some(frame_rate) = self.frame_rate.filter(|_| self.duration > 0.0) else {
             return;
         };
         let frame = self.frame().clamp(0.0, self.last_frame());
-        // So that what is saved is also what stays on screen.
-        if !self.is_paused() {
-            self.show_frame(frame);
-        }
         let Some(path) = self.path.clone() else {
             return;
         };
