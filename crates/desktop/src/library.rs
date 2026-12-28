@@ -29,7 +29,9 @@ use picha_core::{
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-    adw, gtk,
+    adw,
+    binding::BoolBinding,
+    gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
 use tracing::{debug, warn};
@@ -37,6 +39,7 @@ use tracing::{debug, warn};
 use crate::{
     details::{self, Details, Labels, Locked, Selected, items},
     file_set::{FileSet, Filter, Listed, Marks, newest_first},
+    filter_menu::{self, FilterMenu},
     kinds::Kinds,
     progress::Activity,
     shift_time::{self, ShiftTime},
@@ -63,6 +66,9 @@ pub struct Library {
     files: FileSet,
     /// Shared with the function that GTK calls for each tile, to ask whether to show it.
     kinds: Rc<Cell<Kinds>>,
+    filter_menu: FilterMenu,
+    /// Whether the tiles say why their files are left out.
+    shows_reasons: BoolBinding,
     /// Whether a folder has been read.
     is_loaded: bool,
     grid: TypedGridView<Tile, gtk::MultiSelection>,
@@ -129,6 +135,12 @@ pub enum Input {
     Unselect,
     /// A filter was chosen.
     Filter(Filter),
+    /// Show the new photos without a location.
+    ShowUnlocated,
+    /// Show the only part of the filter that is in the menu, or all of the filter again.
+    TogglePart,
+    /// Undo what was chosen in the menu.
+    ClearMenu,
     /// Other kinds of file were chosen.
     Kinds(Kinds),
     /// Show everything that is new.
@@ -260,10 +272,6 @@ impl Component for Library {
                         set_label: Some("New"),
                     },
                     add = adw::Toggle {
-                        set_name: Some(Filter::NoLocation.name()),
-                        set_label: Some("No Location"),
-                    },
-                    add = adw::Toggle {
                         set_name: Some(Filter::Done.name()),
                         set_label: Some("Uploaded"),
                     },
@@ -331,6 +339,9 @@ impl Component for Library {
                     set_title: &unlocated_message(model.files.unlocated_files()),
                     #[watch]
                     set_revealed: model.files.unlocated_files() > 0,
+                    #[watch]
+                    set_button_label: (model.files.filter() != Filter::NoLocation).then_some("Show"),
+                    connect_button_clicked => Input::ShowUnlocated,
                 },
 
                 // Tells its breakpoints how wide it is.
@@ -362,67 +373,6 @@ impl Component for Library {
                         set_content = &gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
 
-                            // Narrows down the filter above.
-                            adw::ToggleGroup {
-                                add_css_class: "filters",
-                                add_css_class: "flat",
-                                set_halign: gtk::Align::Start,
-                                set_margin_top: 12,
-                                set_margin_start: 12,
-                                #[watch]
-                                set_visible: model.files.filter().group() == Filter::Done
-                                    && model.files.matched_files() > 0,
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::Done.name()),
-                                    set_label: Some("All Uploaded"),
-                                },
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::Matched.name()),
-                                    set_label: Some("Matched"),
-                                    set_tooltip: "Immich has another version of these",
-                                },
-                                #[watch]
-                                #[block_signal(uploaded_chosen)]
-                                set_active_name: Some(model.files.filter().within(Filter::Done).name()),
-                                connect_active_name_notify[sender] => move |group| {
-                                    choose_filter(group, &sender);
-                                } @uploaded_chosen,
-                            },
-                            adw::ToggleGroup {
-                                add_css_class: "filters",
-                                add_css_class: "flat",
-                                set_halign: gtk::Align::Start,
-                                set_margin_top: 12,
-                                set_margin_start: 12,
-                                #[watch]
-                                set_visible: model.files.filter().group() == Filter::LeftOut,
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::LeftOut.name()),
-                                    set_label: Some("All Left Out"),
-                                },
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::Withheld(Withheld::PassedOver).name()),
-                                    set_label: Some("Passed Over"),
-                                    set_tooltip: "Left out of Immich before they were imported",
-                                },
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::Withheld(Withheld::Deleted).name()),
-                                    set_label: Some("Deleted"),
-                                    set_tooltip: "Deleted from Immich",
-                                },
-                                add = adw::Toggle {
-                                    set_name: Some(Filter::Withheld(Withheld::Changed).name()),
-                                    set_label: Some("Changed"),
-                                    set_tooltip: "Changed after their upload",
-                                },
-                                #[watch]
-                                #[block_signal(left_out_chosen)]
-                                set_active_name: Some(model.files.filter().within(Filter::LeftOut).name()),
-                                connect_active_name_notify[sender] => move |group| {
-                                    choose_filter(group, &sender);
-                                } @left_out_chosen,
-                            },
-
                             // Has a widget at either end.
                             gtk::CenterBox {
                                 set_margin_top: 12,
@@ -442,36 +392,23 @@ impl Component for Library {
                                 },
 
                                 #[wrap(Some)]
-                                set_end_widget = &adw::ToggleGroup {
-                                    add_css_class: "filters",
-                                    // Without a background of its own.
-                                    add_css_class: "flat",
-                                    add = adw::Toggle {
-                                        set_name: Some(Kinds::All.name()),
-                                        set_label: Some("All"),
+                                set_end_widget = &gtk::Box {
+                                    gtk::MenuButton {
+                                        add_css_class: "flat",
+                                        #[watch]
+                                        set_label: &filter_menu::label(model.files.filter(), model.kinds.get()),
+                                        set_tooltip_text: Some("Narrow down what is shown"),
+                                        set_menu_model: Some(&model.filter_menu.menu),
                                     },
-                                    add = adw::Toggle {
-                                        set_name: Some(Kinds::Photos.name()),
-                                        set_label: Some("Photos"),
+                                    gtk::Button {
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_icon_name: "window-close-symbolic",
+                                        set_tooltip_text: Some("Clear the Filter"),
+                                        #[watch]
+                                        set_visible: model.is_narrowed(),
+                                        connect_clicked => Input::ClearMenu,
                                     },
-                                    add = adw::Toggle {
-                                        set_name: Some(Kinds::Videos.name()),
-                                        set_label: Some("Videos"),
-                                    },
-                                    add = adw::Toggle {
-                                        set_name: Some(Kinds::Frames.name()),
-                                        set_label: Some("Frames"),
-                                        set_tooltip: "Photos Saved from Videos",
-                                    },
-                                    #[watch]
-                                    #[block_signal(kinds_chosen)]
-                                    set_active_name: Some(model.kinds.get().name()),
-                                    connect_active_name_notify[sender] => move |group| {
-                                        let name = group.active_name();
-                                        if let Some(kinds) = name.and_then(|name| Kinds::from_name(&name)) {
-                                            sender.input(Input::Kinds(kinds));
-                                        }
-                                    } @kinds_chosen,
                                 },
                             },
 
@@ -516,6 +453,7 @@ impl Component for Library {
     /// Runs at the end of each update of the widgets. The last filter is only there while it is of use, as there is little
     /// room beside the title.
     fn post_view() {
+        model.filter_menu.update(&model.files, model.kinds.get());
         let name = Filter::LeftOut.name();
         let is_chosen = model.files.filter().group() == Filter::LeftOut;
         let is_needed = is_chosen || model.files.withheld_files() > 0;
@@ -578,6 +516,8 @@ impl Component for Library {
             server: None,
             files,
             kinds,
+            filter_menu: FilterMenu::new(&sender),
+            shows_reasons: BoolBinding::default(),
             is_loaded: false,
             grid,
             thumbnails: Thumbnails::new(),
@@ -596,6 +536,8 @@ impl Component for Library {
             activity: Activity::Idle,
         };
         let grid = &model.grid.view;
+        // Lets the items of the menu find their actions.
+        root.insert_action_group(filter_menu::GROUP, Some(&model.filter_menu.actions));
         let widgets = view_output!();
         details::overlay_when_narrow(&widgets.bin, &widgets.split);
         // How far the grid is scrolled.
@@ -658,6 +600,19 @@ impl Component for Library {
             Input::Opening => self.set_filter(self.files.filter()),
             Input::Filter(filter) => self.set_filter(filter),
             Input::Kinds(kinds) => self.set_kinds(kinds),
+            Input::ShowUnlocated => {
+                self.set_kinds(Kinds::All);
+                self.set_filter(Filter::NoLocation);
+            }
+            Input::TogglePart => self.set_filter(match self.files.filter() {
+                Filter::New => Filter::NoLocation,
+                Filter::Done => Filter::Matched,
+                other => other.group(),
+            }),
+            Input::ClearMenu => {
+                self.set_kinds(Kinds::All);
+                self.set_filter(self.files.filter().group());
+            }
             Input::ShowNew => {
                 self.set_kinds(Kinds::All);
                 self.set_filter(Filter::New);
@@ -814,6 +769,7 @@ impl Library {
                 file: file.clone(),
                 folder: Rc::clone(&folder),
                 marks: marks.clone(),
+                shows_reason: self.shows_reasons.clone(),
                 thumbnails: self.thumbnails.clone(),
             }));
         self.select(&selected);
@@ -986,8 +942,16 @@ impl Library {
         self.files.new_files() > 0 && self.files.unlocated_files() == 0
     }
 
+    /// Whether something was chosen in the menu.
+    fn is_narrowed(&self) -> bool {
+        let filter = self.files.filter();
+        filter != filter.group() || self.kinds.get() != Kinds::All
+    }
+
     fn set_filter(&mut self, filter: Filter) {
         self.files.set_filter(filter);
+        self.shows_reasons
+            .set_value(filter.group() == Filter::LeftOut);
         self.grid.notify_filter_changed(STATE_FILTER);
     }
 
@@ -1158,7 +1122,7 @@ impl Library {
                     Kinds::Frames => "No Saved Frames",
                     Kinds::Photos | Kinds::All => "No Photos",
                 },
-                text: "None match the filter above.",
+                text: "None match the filters above.",
             };
         }
         match self.files.filter() {
@@ -1482,6 +1446,8 @@ struct Tile {
     folder: Rc<Path>,
     /// Done means that it is in Immich.
     marks: Marks,
+    /// Whether to say why the file is left out. All tiles share it.
+    shows_reason: BoolBinding,
     thumbnails: Thumbnails,
 }
 
@@ -1503,6 +1469,8 @@ struct TileWidgets {
     /// Make the marks follow the tile.
     bindings: Vec<glib::Binding>,
     name: gtk::Label,
+    /// Says the same as the tooltip of `withheld`.
+    reason: gtk::Label,
     /// Waits for the thumbnail.
     waiting: Option<glib::JoinHandle<()>>,
 }
@@ -1598,6 +1566,15 @@ impl RelmGridItem for Tile {
                     set_hexpand: true,
                     add_css_class: "caption",
                 },
+
+                #[name = "reason"]
+                gtk::Label {
+                    set_ellipsize: gtk::pango::EllipsizeMode::End,
+                    set_max_width_chars: 1,
+                    set_hexpand: true,
+                    add_css_class: "caption",
+                    add_css_class: "dim-label",
+                },
             }
         }
         let widgets = TileWidgets {
@@ -1610,6 +1587,7 @@ impl RelmGridItem for Tile {
             special,
             bindings: Vec::new(),
             name,
+            reason,
             waiting: None,
         };
         (root, widgets)
@@ -1626,12 +1604,13 @@ impl RelmGridItem for Tile {
         widgets.name.set_label(&name.to_string_lossy());
 
         // Copies the value now, and again each time it changes.
-        let images = [
-            (&self.marks.is_done, &widgets.done),
-            (&self.marks.is_unlocated, &widgets.warning),
+        let images: [(_, &gtk::Widget); 3] = [
+            (&self.marks.is_done, widgets.done.upcast_ref()),
+            (&self.marks.is_unlocated, widgets.warning.upcast_ref()),
+            (&self.shows_reason, widgets.reason.upcast_ref()),
         ];
         widgets.bindings = images
-            .map(|(mark, image)| mark.bind_property("value", image, "visible"))
+            .map(|(mark, widget)| mark.bind_property("value", widget, "visible"))
             .map(|binding| binding.sync_create().build())
             .into();
         let texts: [(_, &gtk::Widget, _); 2] = [
@@ -1642,6 +1621,9 @@ impl RelmGridItem for Tile {
                 "tooltip-text",
             ),
         ];
+        let reason = &self.marks.withheld;
+        let reason = reason.bind_property("value", &widgets.reason, "label");
+        widgets.bindings.push(reason.sync_create().build());
         for (text, widget, property) in texts {
             let binding = text.bind_property("value", widget, property);
             widgets.bindings.push(binding.sync_create().build());

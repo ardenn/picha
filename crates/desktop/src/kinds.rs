@@ -13,7 +13,19 @@ pub enum Kinds {
 }
 
 impl Kinds {
-    /// The name of its button.
+    pub const EVERY: [Self; 4] = [Self::All, Self::Photos, Self::Videos, Self::Frames];
+
+    /// What the menu calls it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::All => "Everything",
+            Self::Photos => "Photos",
+            Self::Videos => "Videos",
+            Self::Frames => "Saved Frames",
+        }
+    }
+
+    /// What the action of the menu calls it.
     pub fn name(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -24,9 +36,7 @@ impl Kinds {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::All, Self::Photos, Self::Videos, Self::Frames]
-            .into_iter()
-            .find(|kinds| kinds.name() == name)
+        Self::EVERY.into_iter().find(|kinds| kinds.name() == name)
     }
 
     pub fn shows(self, file: &MediaFile) -> bool {
@@ -69,7 +79,7 @@ mod tests {
 
     #[test]
     fn finds_kinds_by_their_name() {
-        for kinds in [Kinds::All, Kinds::Photos, Kinds::Videos, Kinds::Frames] {
+        for kinds in Kinds::EVERY {
             assert_eq!(Kinds::from_name(kinds.name()), Some(kinds));
         }
     }

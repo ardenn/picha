@@ -6,6 +6,7 @@ mod app;
 mod compare;
 mod details;
 mod file_set;
+mod filter_menu;
 mod folder_chooser;
 mod geotag;
 mod history;

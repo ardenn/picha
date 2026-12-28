@@ -43,7 +43,7 @@ impl Filter {
         (Self::Withheld(Withheld::Changed), "changed"),
     ];
 
-    /// The name of its button.
+    /// The name of its button, or what the action of the menu calls it.
     pub fn name(self) -> &'static str {
         let named = Self::NAMES.into_iter().find(|(filter, _)| *filter == self);
         named.map_or("", |(_, name)| name)
@@ -52,15 +52,11 @@ impl Filter {
     /// The filter that this one narrows down further, or itself.
     pub fn group(self) -> Self {
         match self {
+            Self::NoLocation => Self::New,
             Self::Matched => Self::Done,
             Self::Withheld(_) => Self::LeftOut,
             _ => self,
         }
-    }
-
-    /// This filter if it narrows down `group`, or else `group` itself.
-    pub fn within(self, group: Self) -> Self {
-        if self.group() == group { self } else { group }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -170,6 +166,14 @@ impl FileSet {
     /// How many files aren't uploaded with the rest.
     pub fn withheld_files(&self) -> usize {
         self.withheld
+    }
+
+    /// How many files aren't for this reason.
+    pub fn withheld_for(&self, reason: Withheld) -> usize {
+        let marks = self.marks.values();
+        marks
+            .filter(|marks| marks.reason.get() == Some(reason))
+            .count()
     }
 
     /// How many files are done because Immich has another version of them.
@@ -296,8 +300,8 @@ impl FileSet {
 fn withheld_label(withheld: Withheld) -> &'static str {
     match withheld {
         Withheld::Deleted => "Deleted from Immich",
-        Withheld::Changed => "Changed after its upload",
-        Withheld::PassedOver => "Left out before it was imported",
+        Withheld::Changed => "Changed after upload",
+        Withheld::PassedOver => "Passed over",
     }
 }
 
@@ -420,10 +424,8 @@ mod tests {
         for (filter, name) in Filter::NAMES {
             assert_eq!(filter.name(), name);
             assert_eq!(Filter::from_name(name), Some(filter));
-            assert_eq!(filter.within(filter.group()), filter);
         }
         assert_eq!(Filter::from_name("other"), None);
-        assert_eq!(Filter::Matched.within(Filter::LeftOut), Filter::LeftOut);
     }
 
     #[test]
