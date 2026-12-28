@@ -2,6 +2,7 @@
 
 mod chart;
 mod follow;
+mod route;
 mod telemetry;
 mod track_map;
 mod video;

@@ -329,7 +329,7 @@ impl Telemetry {
         self.altitude.show(series(|point| point.altitude), duration);
         self.force.show(force, duration);
         self.totals = totals(&stretches);
-        self.map.show(stretches.concat(), is_read);
+        self.map.show(&stretches, is_read);
         self.recording = recording.map(Arc::new);
         self.set_position(self.position);
     }

@@ -5,36 +5,28 @@ use std::{
     rc::Rc,
 };
 
-use adw::{gdk, glib};
+use adw::glib;
 use picha_core::metadata::Position;
 use picha_telemetry::GpsPoint;
 use relm4::{adw, gtk};
 use shumate::prelude::*;
 
-use super::follow::Follow;
+use super::{follow::Follow, route::Route};
 use crate::geotag::map::{is_click, new_map};
 
-/// The most points of the track to draw.
-const MAX_NODES: usize = 1500;
 /// How far from the track a click can be, in pixels.
 const NEAR: f64 = 40.0;
 
 pub struct TrackMap {
     pub widget: gtk::Overlay,
     map: shumate::Map,
-    /// The part of the track that has been played.
-    played: shumate::PathLayer,
-    whole: shumate::PathLayer,
+    route: Route,
     markers: shumate::MarkerLayer,
     marker: shumate::Marker,
     /// Says so if there is no track.
     empty: gtk::Label,
     follow: Rc<Follow>,
     points: Rc<RefCell<Vec<GpsPoint>>>,
-    /// The points that are drawn, each with its time in the video, in seconds.
-    nodes: Vec<(f64, shumate::Coordinate)>,
-    /// How many of them `played` has.
-    count: Cell<usize>,
 }
 
 impl TrackMap {
@@ -43,16 +35,9 @@ impl TrackMap {
         let simple = new_map();
         let map = simple.map().expect("a simple map has a map");
         let viewport = simple.viewport().expect("a simple map has a viewport");
-        let layer = |opacity| {
-            let layer = shumate::PathLayer::new(&viewport);
-            layer.set_stroke_color(Some(&gdk::RGBA::new(0.18, 0.44, 0.45, opacity)));
-            layer.set_stroke_width(4.0);
-            simple.add_overlay_layer(&layer);
-            layer
-        };
-        let (whole, played) = (layer(0.4), layer(1.0));
         let markers = shumate::MarkerLayer::new(&viewport);
         simple.add_overlay_layer(&markers);
+        let route = Route::new(&map, &viewport, &markers);
         let marker = shumate::Marker::new();
         let dot = gtk::Label::new(None);
         // In `style.css`.
@@ -80,36 +65,21 @@ impl TrackMap {
         Self {
             widget,
             map,
-            played,
-            whole,
+            route,
             markers,
             marker,
             empty,
             follow,
             points,
-            nodes: Vec::new(),
-            count: Cell::new(0),
         }
     }
 
-    /// Shows this track, from the start. If it has no points, it says so once the video `is_read`.
-    pub fn show(&mut self, points: Vec<GpsPoint>, is_read: bool) {
-        self.whole.remove_all();
-        self.played.remove_all();
+    /// Shows this track, from the start. If it is empty, it says so once the video `is_read`.
+    pub fn show(&mut self, stretches: &[Vec<GpsPoint>], is_read: bool) {
+        let points = stretches.concat();
+        self.route.show(stretches);
         self.markers.remove_all();
-        self.count.set(0);
         self.empty.set_visible(is_read && points.is_empty());
-        self.nodes = points
-            .iter()
-            .step_by(points.len().div_ceil(MAX_NODES).max(1))
-            .map(|point| {
-                let place = shumate::Coordinate::new_full(point.latitude, point.longitude);
-                (point.video_time.as_secs_f64(), place)
-            })
-            .collect();
-        for (_, place) in &self.nodes {
-            self.whole.add_node(place);
-        }
         self.follow.stop();
         let follow = Rc::clone(&self.follow);
         let positions: Vec<_> = points.iter().map(position).collect();
@@ -131,21 +101,13 @@ impl TrackMap {
     /// Moves the marker to where the camera was at this time, in seconds.
     pub fn set_position(&self, time: f64) {
         let points = self.points.borrow();
-        let after = points.partition_point(|point| point.video_time.as_secs_f64() < time);
-        if let Some(point) = points.get(after).or(points.last()) {
+        let passed = points.partition_point(|point| point.video_time.as_secs_f64() <= time);
+        // In a gap, that is the last place that is known.
+        if let Some(point) = points.get(passed.saturating_sub(1)) {
             self.marker.set_location(point.latitude, point.longitude);
+            self.route.move_to(point);
             self.follow.move_to(position(point));
         }
-        let count = self.nodes.partition_point(|(other, _)| *other <= time);
-        // Points can only be added at the end, so going back starts again.
-        if count < self.count.get() {
-            self.played.remove_all();
-            self.count.set(0);
-        }
-        for (_, place) in &self.nodes[self.count.get()..count] {
-            self.played.add_node(place);
-        }
-        self.count.set(count);
     }
 }
 
@@ -235,8 +197,18 @@ mod tests {
         let away = |map: &TrackMap| (viewport.latitude() - map.marker.latitude()).abs();
         let button = map.follow.button.clone();
 
-        map.show(ride(3000), true);
+        map.show(&[ride(3000)], true);
         wait();
+        // The line has to be where the map is.
+        let area = map.route.area();
+        assert_eq!(
+            (area.width(), area.height()),
+            (map.map.width(), map.map.height())
+        );
+        let place = |widget: &gtk::Widget| {
+            viewport.location_to_widget_coords(widget, map.marker.latitude(), 36.0)
+        };
+        assert_eq!(place(area.upcast_ref()), place(map.map.upcast_ref()));
         let (whole, middle) = (viewport.zoom_level(), viewport.latitude());
         for time in [0.0, 1000.0, 2999.0] {
             map.set_position(time);
