@@ -701,11 +701,18 @@ impl JobRow {
         }
     }
 
-    /// How much was uploaded and how fast, and how many files were skipped.
+    /// How much there is left to upload, or was uploaded in the end, how fast that goes, and how many files were skipped.
     fn numbers(&self) -> String {
         let bytes = self.progress.transfer.as_ref().map(|transfer| {
-            let [done, total] = [transfer.done(), transfer.total()].map(glib::format_size);
-            format!("{done} of {total}")
+            let (done, total) = (transfer.done(), transfer.total());
+            if self.is_active() {
+                // Near the end, what is done would round to the total.
+                let [left, total] = [total - done, total].map(glib::format_size);
+                format!("{left} of {total} left")
+            } else {
+                let [done, total] = [done, total].map(glib::format_size);
+                format!("{done} of {total}")
+            }
         });
         let skipped = self.progress.skipped();
         let skipped = (skipped > 0).then(|| format!("{skipped} skipped"));

@@ -20,6 +20,9 @@ pub const FIRST_STATUS: &str = "Looking for files…";
 const IMPORT_CHECK_SHARE: f64 = 0.5;
 /// Most files were checked by an earlier sync, and an upload takes far longer than a check.
 const SYNC_CHECK_SHARE: f64 = 0.1;
+/// As far as the bar goes before the last file is done, which leaves a gap that can be seen. The last files can be tiny
+/// next to the others.
+const ALMOST_DONE: f64 = 0.98;
 
 /// How far a job has got, built up from its events.
 #[derive(Debug, Default)]
@@ -403,8 +406,13 @@ impl Progress {
             .transfer
             .as_ref()
             .map_or_else(|| ratio(self.processed, self.files), Transfer::fraction);
-        self.check_share * ratio(self.checked, self.to_check)
-            + (1.0 - self.check_share) * dealt_with
+        let fraction = self.check_share * ratio(self.checked, self.to_check)
+            + (1.0 - self.check_share) * dealt_with;
+        if self.processed < self.files {
+            fraction.min(ALMOST_DONE)
+        } else {
+            fraction
+        }
     }
 }
 
@@ -566,6 +574,32 @@ mod tests {
                 size: 100,
             },
         ])
+    }
+
+    #[test]
+    fn the_bar_is_not_full_before_the_last_file_is_done() {
+        let (video, photo) = (PathBuf::from("a.mp4"), PathBuf::from("b.jpg"));
+        let (large, small) = (1_000_000, 1);
+        let mut progress = after([
+            SyncEvent::Found { files: 2 },
+            SyncEvent::Checked {
+                to_upload: 2,
+                bytes: large + small,
+            },
+            SyncEvent::Uploading {
+                path: video.clone(),
+                size: large,
+            },
+            SyncEvent::Uploaded { path: video },
+            SyncEvent::Uploading {
+                path: photo.clone(),
+                size: small,
+            },
+        ]);
+        progress.checked = 2;
+        assert_fraction(&progress, ALMOST_DONE);
+        progress.apply_sync(SyncEvent::Uploaded { path: photo });
+        assert_fraction(&progress, 1.0);
     }
 
     #[test]
