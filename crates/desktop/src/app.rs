@@ -719,7 +719,8 @@ impl Component for App {
                 };
                 self.start_edit(work, description, &sender);
             }
-            Input::Undo { batch, description } => {
+            Input::Undo { batch, description }
+            | Input::PreferencesChanged(preferences::Output::Undo { batch, description }) => {
                 let title = edit::undo_description(&description);
                 self.start_edit(EditWork::Undo(batch), title, &sender);
             }

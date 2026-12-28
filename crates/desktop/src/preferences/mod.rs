@@ -1,5 +1,6 @@
 //! The preferences dialog. Each change is saved as soon as it is made.
 
+mod history_entry;
 mod server_entry;
 mod source_entry;
 
@@ -10,7 +11,7 @@ use picha_core::{
     ServerId,
     config::{self, Config, ConfigError, ServerConfig},
     connection::Connection,
-    database::{Database, DatabaseError, Source},
+    database::{Database, DatabaseError, EditBatch, Source},
     servers::{ServerError, remove_server, rename_server, set_default_server},
 };
 use relm4::{
@@ -19,6 +20,7 @@ use relm4::{
 };
 
 use self::{
+    history_entry::HistoryEntry,
     server_entry::{Others, ServerEntry},
     source_entry::SourceEntry,
 };
@@ -28,8 +30,13 @@ use crate::{
     toast,
 };
 
+/// Every row is a set of widgets that stays in memory.
+const MAX_HISTORY: usize = 100;
+
 pub struct Preferences {
     import_folder: Option<PathBuf>,
+    /// The changes to metadata, newest first.
+    history: FactoryVecDeque<HistoryEntry>,
     sources: FactoryVecDeque<SourceEntry>,
     servers: FactoryVecDeque<ServerEntry>,
     default_server: Option<ServerId>,
@@ -55,10 +62,12 @@ pub enum Input {
     ServerAdded(Connection),
     Server(server_entry::Output),
     RemoveServer(ServerId),
+    Undo(EditBatch),
 }
 
 #[derive(Debug)]
 pub enum CommandOutput {
+    History(Result<Vec<EditBatch>, DatabaseError>),
     SourceRenamed(Result<(), DatabaseError>),
     /// The source with this folder was removed, or couldn't be.
     SourceRemoved {
@@ -80,6 +89,11 @@ pub enum Output {
     /// A server was added or renamed, or made the default.
     Servers,
     ServerRemoved(ServerId),
+    /// Undo this change to metadata.
+    Undo {
+        batch: i64,
+        description: String,
+    },
 }
 
 #[relm4::component(pub)]
@@ -96,6 +110,10 @@ impl Component for Preferences {
 
             // A scrolling page of `PreferencesGroup`s.
             add = &adw::PreferencesPage {
+                // Shown as a tab.
+                set_title: "General",
+                set_icon_name: Some("preferences-system-symbolic"),
+
                 // A titled list of rows, drawn as one rounded box.
                 #[local_ref]
                 servers_group -> adw::PreferencesGroup {
@@ -145,6 +163,23 @@ impl Component for Preferences {
                     set_visible: !model.sources.is_empty(),
                 },
             },
+
+            add = &adw::PreferencesPage {
+                set_title: "History",
+                set_icon_name: Some("document-open-recent-symbolic"),
+
+                #[local_ref]
+                history_group -> adw::PreferencesGroup {
+                    set_title: "Metadata Changes",
+                    #[watch]
+                    set_description: Some(if model.history.is_empty() {
+                        "Nothing has been changed yet."
+                    } else {
+                        "Undo the newest first if several are about the same files. Once a file is uploaded, its \
+                         changes can't be undone."
+                    }),
+                },
+            },
         }
     }
 
@@ -163,8 +198,16 @@ impl Component for Preferences {
         let servers = FactoryVecDeque::builder()
             .launch(adw::PreferencesGroup::default())
             .forward(sender.input_sender(), Input::Server);
+        let history = FactoryVecDeque::builder()
+            .launch(adw::PreferencesGroup::default())
+            .forward(
+                sender.input_sender(),
+                |history_entry::Output::Undo(batch)| Input::Undo(batch),
+            );
+        sender.spawn_oneshot_command(|| CommandOutput::History(load_history()));
         let mut model = Preferences {
             import_folder: settings.import_folder,
+            history,
             sources,
             servers,
             default_server: None,
@@ -176,6 +219,7 @@ impl Component for Preferences {
         }
         let servers_group = model.servers.widget();
         let sources_group = model.sources.widget();
+        let history_group = model.history.widget();
         let widgets: PreferencesWidgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -232,6 +276,14 @@ impl Component for Preferences {
                 let _ = sender.output(Output::Servers);
             }
             Input::Server(output) => self.change_server(output, &sender, root),
+            Input::Undo(batch) => {
+                let _ = sender.output(Output::Undo {
+                    batch: batch.id,
+                    description: batch.description,
+                });
+                // The window shows how it goes, and the settings can't be changed meanwhile.
+                root.close();
+            }
             Input::RemoveServer(id) => sender.oneshot_command(async move {
                 let result = remove_server(&id).await;
                 CommandOutput::ServerRemoved { id, result }
@@ -246,6 +298,9 @@ impl Component for Preferences {
         root: &Self::Root,
     ) {
         match output {
+            CommandOutput::History(Ok(batches)) => {
+                self.history.extend(batches.into_iter().take(MAX_HISTORY));
+            }
             CommandOutput::SourceRenamed(Ok(())) => {
                 let _ = sender.output(Output::Sources);
             }
@@ -260,7 +315,8 @@ impl Component for Preferences {
                 self.remove_server_entry(&id);
                 let _ = sender.output(Output::ServerRemoved(id));
             }
-            CommandOutput::SourceRenamed(Err(error))
+            CommandOutput::History(Err(error))
+            | CommandOutput::SourceRenamed(Err(error))
             | CommandOutput::SourceRemoved {
                 result: Err(error), ..
             } => show_error(root, error),
@@ -415,6 +471,10 @@ fn save_import_folder(config_path: &Path, folder: &Path) -> Result<(), ConfigErr
     let mut config = Config::load(config_path)?;
     config.import.folder = Some(folder.to_owned());
     config.save(config_path)
+}
+
+fn load_history() -> Result<Vec<EditBatch>, DatabaseError> {
+    Database::open_default()?.edit_history()
 }
 
 fn rename(source: &Source) -> Result<(), DatabaseError> {
