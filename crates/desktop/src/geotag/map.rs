@@ -334,7 +334,7 @@ fn group(pins: &[Pin]) -> Vec<(Vec<&Pin>, &Pin)> {
 }
 
 /// The south-west and north-east corners of the area that holds all of these.
-fn bounds(positions: &[Position]) -> Option<(Position, Position)> {
+pub fn bounds(positions: &[Position]) -> Option<(Position, Position)> {
     let first = *positions.first()?;
     let corners = positions.iter().fold((first, first), |(low, high), next| {
         (
