@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    fmt,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -20,6 +21,12 @@ const MAX_WORKERS: usize = 4;
 #[derive(Clone)]
 pub struct Thumbnails {
     shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Thumbnails {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.debug_struct("Thumbnails").finish_non_exhaustive()
+    }
 }
 
 struct Shared {

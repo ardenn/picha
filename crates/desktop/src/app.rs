@@ -26,6 +26,7 @@ use crate::{
     add_source::{self, AddSource},
     details::items,
     folder_chooser::choose_folder,
+    geotag::{self, Geotag},
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
     preferences::{self, Preferences, Settings},
@@ -56,6 +57,10 @@ pub struct App {
     /// The grid of photos.
     library: Controller<Library>,
     source_page: Controller<SourcePage>,
+    /// The page to add locations, which takes the place of the library while it is open.
+    geotag: Option<Controller<Geotag>>,
+    /// Holds the pages.
+    pages: gtk::Stack,
     /// The row for the library. A list of its own, as the sources can be replaced.
     pages_list: gtk::ListBox,
     /// The page that is open.
@@ -266,6 +271,9 @@ pub enum Input {
         description: String,
         edits: Vec<PlannedEdit>,
     },
+    /// Add locations to photos in the library.
+    Geotag(library::Geotag),
+    CloseGeotag,
     /// Undo a change to metadata. The description is that of the change.
     Undo {
         batch: i64,
@@ -533,11 +541,13 @@ impl Component for App {
 
                             // Shows one of its children at a time.
                             #[wrap(Some)]
-                            set_child = &gtk::Stack {
+                            #[local_ref]
+                            set_child = pages -> gtk::Stack {
                                 add_named: (model.library.widget(), Some("library")),
                                 add_named: (model.source_page.widget(), Some("source")),
                                 #[watch]
                                 set_visible_child_name: match model.page {
+                                    Page::Library if model.geotag.is_some() => "geotag",
                                     Page::Library => "library",
                                     Page::Source(_) => "source",
                                 },
@@ -586,6 +596,7 @@ impl Component for App {
                     library::Output::Edit { description, edits } => {
                         Input::Edit { description, edits }
                     }
+                    library::Output::Geotag(photos) => Input::Geotag(photos),
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
@@ -599,6 +610,8 @@ impl Component for App {
                     source_page::Output::Review => Input::Review,
                 },
             ),
+            geotag: None,
+            pages: gtk::Stack::default(),
             pages_list: gtk::ListBox::default(),
             page: Page::Library,
             page_state: PageState::default(),
@@ -627,6 +640,7 @@ impl Component for App {
         let welcome_form = model.welcome_form.widget();
         let sources_list = model.sources.widget();
         let toasts = &model.toasts;
+        let pages = &model.pages;
         let pages_list = &model.pages_list;
         let jobs_box = &model.jobs_box;
         let widgets = view_output!();
@@ -713,12 +727,18 @@ impl Component for App {
             Input::Import(source, after) => self.start_import(source, after, &sender),
             Input::Sync(unlocated) => self.start_sync(unlocated, &sender),
             Input::Edit { description, edits } => {
+                // Otherwise it isn't started, and can be tried again from there.
+                if self.job.is_none() {
+                    self.close_geotag();
+                }
                 let work = EditWork::Apply {
                     description: description.clone(),
                     edits,
                 };
                 self.start_edit(work, description, &sender);
             }
+            Input::Geotag(photos) => self.open_geotag(photos, &sender),
+            Input::CloseGeotag => self.close_geotag(),
             Input::Undo { batch, description }
             | Input::PreferencesChanged(preferences::Output::Undo { batch, description }) => {
                 let title = edit::undo_description(&description);
@@ -1050,6 +1070,36 @@ impl App {
             .forward(sender.input_sender(), Input::PreferencesChanged);
         dialog.widget().present(Some(window));
         self.preferences = Some(dialog);
+    }
+
+    fn open_geotag(&mut self, photos: library::Geotag, sender: &ComponentSender<Self>) {
+        let Some(folder) = self.import_folder.clone() else {
+            return;
+        };
+        self.close_geotag();
+        let page = Geotag::builder()
+            .launch(geotag::Init {
+                folder,
+                exiftool: self.exiftool.clone(),
+                thumbnails: photos.thumbnails,
+                files: photos.files,
+                paired: photos.paired,
+            })
+            .forward(sender.input_sender(), |output| match output {
+                geotag::Output::Close => Input::CloseGeotag,
+                geotag::Output::Write { description, edits } => Input::Edit { description, edits },
+            });
+        self.pages.add_named(page.widget(), Some("geotag"));
+        self.geotag = Some(page);
+        self.show_page(Page::Library);
+    }
+
+    fn close_geotag(&mut self) {
+        if let Some(page) = self.geotag.take() {
+            // Otherwise nothing would be shown once the page is gone.
+            self.pages.set_visible_child_name("library");
+            self.pages.remove(page.widget());
+        }
     }
 
     fn can_sync(&self) -> bool {

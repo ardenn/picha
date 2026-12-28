@@ -90,6 +90,8 @@ pub enum Output {
     Close,
     /// Correct when the selected files were taken.
     ShiftTime,
+    /// Say where the selected files were taken.
+    Geotag,
 }
 
 #[relm4::component(pub)]
@@ -231,6 +233,16 @@ impl Component for Details {
                         },
                     },
                     gtk::Button {
+                        set_label: "Location…",
+                        set_tooltip_text: Some("Add or change where it was taken"),
+                        set_visible: model.labels.can_edit,
+                        #[watch]
+                        set_sensitive: model.can_edit() && !model.is_video(),
+                        connect_clicked[sender] => move |_| {
+                            let _ = sender.output(Output::Geotag);
+                        },
+                    },
+                    gtk::Button {
                         set_label: "All Tags",
                         #[watch]
                         set_visible: model.several.is_none(),
@@ -358,6 +370,12 @@ impl Details {
 
     fn can_edit(&self) -> bool {
         !self.locked.is_busy && self.locked.uploaded < self.count()
+    }
+
+    fn is_video(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.file.kind == MediaKind::Video)
     }
 
     fn edit_hint(&self) -> String {
@@ -559,7 +577,7 @@ pub fn utc_offset(seconds: i32) -> String {
 }
 
 /// Writes a position as in "1.29210° S, 36.82190° E", which is exact to about a metre.
-fn coordinates(position: Position) -> String {
+pub fn coordinates(position: Position) -> String {
     let Position {
         latitude,
         longitude,

@@ -11,6 +11,8 @@ directories.workspace = true
 jiff.workspace = true
 picha-core.workspace = true
 relm4.workspace = true
+shumate.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

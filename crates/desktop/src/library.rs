@@ -96,6 +96,10 @@ pub enum Input {
     Selected,
     /// Correct when the selected files were taken.
     ShiftTime,
+    /// Say where the selected files were taken.
+    LocateSelected,
+    /// Add locations to the photos without one.
+    AddLocations,
     /// Close the details.
     Unselect,
     /// A filter was chosen.
@@ -120,12 +124,23 @@ pub enum Output {
         description: String,
         edits: Vec<PlannedEdit>,
     },
+    /// Open the page to add locations to these photos.
+    Geotag(Geotag),
     /// Stop the job that is running.
     Cancel,
     /// This many photos have no location, so nothing was uploaded.
     NeedsReview(usize),
     /// How many files aren't in Immich has changed.
     NotUploaded(usize),
+}
+
+/// Which photos to add locations to.
+#[derive(Debug)]
+pub struct Geotag {
+    pub files: Vec<MediaFile>,
+    /// The other halves of pairs of a raw photo and a JPEG.
+    pub paired: Vec<MediaFile>,
+    pub thumbnails: Thumbnails,
 }
 
 #[derive(Debug)]
@@ -222,6 +237,14 @@ impl Component for Library {
                 },
 
                 pack_end = &gtk::Button {
+                    set_label: "Add Locations",
+                    add_css_class: "suggested-action",
+                    #[watch]
+                    set_visible: model.files.unlocated_files() > 0 && model.activity == Activity::Idle,
+                    connect_clicked => Input::AddLocations,
+                },
+
+                pack_end = &gtk::Button {
                     set_label: "Cancel",
                     #[watch]
                     set_visible: model.activity.is_here(),
@@ -240,6 +263,15 @@ impl Component for Library {
                 set_visible: model.activity.is_here(),
                 #[watch]
                 set_fraction: model.activity.fraction(),
+            },
+
+            // A line of text across the page.
+            add_top_bar = &adw::Banner {
+                add_css_class: "warning",
+                #[watch]
+                set_title: &unlocated_message(model.files.unlocated_files()),
+                #[watch]
+                set_revealed: model.files.unlocated_files() > 0,
             },
 
             // Tells its breakpoints how wide it is.
@@ -389,6 +421,7 @@ impl Component for Library {
             .forward(sender.input_sender(), |output| match output {
                 details::Output::Close => Input::Unselect,
                 details::Output::ShiftTime => Input::ShiftTime,
+                details::Output::Geotag => Input::LocateSelected,
             });
         let model = Library {
             folder: None,
@@ -485,6 +518,13 @@ impl Component for Library {
             Input::Sync => _ = sender.output(Output::Sync(Unlocated::HoldBack)),
             Input::Selected => self.show_selected(),
             Input::ShiftTime => self.open_shift_time(&sender, root),
+            Input::LocateSelected => self.geotag(&self.shown, &sender),
+            Input::AddLocations => {
+                let is_unlocated = |marks: &Marks| marks.is_unlocated.value();
+                let files = self.files.iter().filter(|(_, marks)| is_unlocated(marks));
+                let files: Vec<_> = files.map(|(file, _)| file.clone()).collect();
+                self.geotag(&files, &sender);
+            }
             Input::Unselect => _ = self.grid.selection_model.unselect_all(),
         }
     }
@@ -634,15 +674,20 @@ impl Library {
         question.add_response("all", "Upload All Without Locations");
         if others > 0 {
             question.add_response("others", &format!("Upload the Other {others}"));
-            question.set_response_appearance("others", adw::ResponseAppearance::Suggested);
-            question.set_default_response(Some("others"));
         }
+        question.add_response("locate", "Add Locations");
+        question.set_response_appearance("locate", adw::ResponseAppearance::Suggested);
+        question.set_default_response(Some("locate"));
         question.set_close_response("cancel");
         let sender = sender.clone();
         question.connect_response(None, move |_, response| {
             let unlocated = match response {
                 "others" => Unlocated::HoldBack,
                 "all" => Unlocated::Upload,
+                "locate" => {
+                    sender.input(Input::AddLocations);
+                    return;
+                }
                 _ => return,
             };
             // Only fails if the window has been closed.
@@ -735,6 +780,21 @@ impl Library {
             );
         dialog.widget().present(Some(root));
         self.shift_time = Some(dialog);
+    }
+
+    /// Opens the page to add locations to those of these files that can have one.
+    fn geotag(&self, files: &[MediaFile], sender: &ComponentSender<Self>) {
+        let can_change = |file: &&MediaFile| {
+            location::is_expected(file.kind) && !self.uploaded.contains(&file.path)
+        };
+        let all: Vec<_> = self.files.iter().map(|(file, _)| file).collect();
+        let paired = other_halves(files, &all);
+        // Only fails if the window has been closed.
+        let _ = sender.output(Output::Geotag(Geotag {
+            files: files.iter().filter(can_change).cloned().collect(),
+            paired: paired.into_iter().filter(can_change).cloned().collect(),
+            thumbnails: self.thumbnails.clone(),
+        }));
     }
 
     fn report_not_uploaded(&self, sender: &ComponentSender<Self>) {
@@ -848,6 +908,16 @@ fn unlocated_question(photos: usize) -> (String, &'static str) {
             format!("{photos} Photos Have No Location"),
             "They won't appear on Immich's map, and Picha can't add a location once they are uploaded.",
         )
+    }
+}
+
+fn unlocated_message(photos: usize) -> String {
+    match photos {
+        1 => "1 photo has no location. Add it before uploading, as Picha can't do that afterwards."
+            .to_owned(),
+        _ => format!(
+            "{photos} photos have no location. Add them before uploading, as Picha can't do that afterwards."
+        ),
     }
 }
 

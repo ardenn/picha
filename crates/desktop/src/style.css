@@ -48,3 +48,51 @@ toggle-group.filters > toggle {
   padding: 10px;
   font-weight: normal;
 }
+
+/* Where a photo goes, in the list beside the map. */
+.badge.good {
+  background-color: #e4eedd;
+  color: #355c31;
+}
+
+.badge.fair {
+  background-color: #dcebea;
+  color: #265457;
+}
+
+.badge.bad {
+  background-color: #f8e0dc;
+  color: #8f2a25;
+}
+
+/* A photo on the map, or the number of photos there. Looks the same in the dark style, as the map does too. */
+.pin {
+  min-width: 14px;
+  min-height: 14px;
+  border: 2px solid #fffdf9;
+  border-radius: 12px;
+  padding: 1px;
+  background-color: #b5541f;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: bold;
+}
+
+.pin.dashed {
+  border: 2px dashed #b5541f;
+  background-color: #fffdf9;
+  color: #8a3d12;
+}
+
+.pin.selected {
+  outline: 2px solid #2b2520;
+  outline-offset: 2px;
+}
+
+/* A panel on top of the map. */
+.map-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background-color: @window_bg_color;
+  box-shadow: 0 1px 6px alpha(black, 0.25);
+}

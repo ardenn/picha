@@ -3,13 +3,17 @@
 use std::path::PathBuf;
 
 use adw::{glib, prelude::*};
-use picha_core::edit::PlannedEdit;
+use picha_core::{edit::PlannedEdit, metadata::Location};
 use relm4::{
     Component, ComponentParts, ComponentSender, FactorySender, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
 };
 
-use crate::{details::items, shift_time::write_taken, thumbnails::Thumbnails};
+use crate::{
+    details::{coordinates, items},
+    shift_time::write_taken,
+    thumbnails::Thumbnails,
+};
 
 /// Every row is a set of widgets that stays in memory.
 const MAX_ROWS: usize = 100;
@@ -229,6 +233,27 @@ fn pairs(count: usize) -> String {
     }
 }
 
+/// Writes the time and the location before and after, each if it changes.
+fn describe(edit: &PlannedEdit) -> String {
+    let mut lines = Vec::new();
+    let is_relocated = edit.location_before != edit.location_after;
+    if edit.before != edit.after || !is_relocated {
+        let (before, after) = (write_taken(edit.before), write_taken(edit.after));
+        lines.push(format!("{before}  →  {after}"));
+    }
+    if is_relocated {
+        let write = |location: Option<Location>| {
+            location.map_or_else(
+                || "No location".to_owned(),
+                |location| coordinates(location.position),
+            )
+        };
+        let (before, after) = (write(edit.location_before), write(edit.location_after));
+        lines.push(format!("{before}  →  {after}"));
+    }
+    lines.join("\n")
+}
+
 /// A file, and what changes in it.
 struct FileRow {
     edit: PlannedEdit,
@@ -251,7 +276,7 @@ impl FactoryComponent for FileRow {
             // Otherwise an `&` in a name would be read as markup.
             set_use_markup: false,
             set_title: &self.edit.file.path.file_name().unwrap_or_default().to_string_lossy(),
-            set_subtitle: &format!("{}  →  {}", write_taken(self.edit.before), write_taken(self.edit.after)),
+            set_subtitle: &describe(&self.edit),
             add_css_class: "numeric",
 
             #[name = "picture"]

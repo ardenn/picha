@@ -6,6 +6,7 @@ mod app;
 mod details;
 mod file_set;
 mod folder_chooser;
+mod geotag;
 mod job_row;
 mod kinds;
 mod library;
@@ -19,6 +20,7 @@ mod source_files;
 mod source_page;
 mod sources;
 mod thumbnails;
+mod time_zones;
 mod toast;
 
 use adw::{
