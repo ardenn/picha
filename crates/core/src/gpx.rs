@@ -2,12 +2,13 @@
 
 use std::{
     fs::File,
-    io::{self, BufReader},
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
 };
 
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use walkdir::WalkDir;
+use xml::{EventReader, reader::XmlEvent};
 
 use crate::metadata::{Location, Position};
 
@@ -18,7 +19,8 @@ pub enum GpxError {
     #[error("{} is not a valid GPX file", path.display())]
     Invalid {
         path: PathBuf,
-        source: gpx::errors::GpxError,
+        // In a box, as it is much larger than the others.
+        source: Box<xml::reader::Error>,
     },
     /// Such as a route that was planned rather than recorded.
     #[error("{} doesn't say when anyone was where", .0.display())]
@@ -87,32 +89,104 @@ pub fn read(path: &Path) -> Result<Track, GpxError> {
         path: path.to_owned(),
         source,
     })?;
-    let gpx = gpx::read(BufReader::new(file)).map_err(|source| GpxError::Invalid {
+    let points = read_points(BufReader::new(file)).map_err(|source| GpxError::Invalid {
         path: path.to_owned(),
-        source,
+        source: Box::new(source),
     })?;
-    let segments = gpx.tracks.iter().flat_map(|track| &track.segments);
-    let points = segments.flat_map(|segment| &segment.points);
-    let track = Track::new(points.filter_map(track_point).collect());
+    let track = Track::new(points);
     if track.points.is_empty() {
         return Err(GpxError::NoTimes(path.to_owned()));
     }
     Ok(track)
 }
 
-fn track_point(point: &gpx::Waypoint) -> Option<TrackPoint> {
-    let time = point.time?.format().ok()?.parse().ok()?;
-    let place = point.point();
-    Some(TrackPoint {
-        time,
-        location: Location {
-            position: Position {
-                latitude: place.y(),
-                longitude: place.x(),
+/// Reads the points of all tracks that have a time and a place. Everything else in the file is skipped, as loggers add
+/// things of their own.
+fn read_points(file: impl Read) -> Result<Vec<TrackPoint>, xml::reader::Error> {
+    let mut points = Vec::new();
+    // The elements around the current position, from the outside in.
+    let mut path: Vec<String> = Vec::new();
+    let mut point = RawPoint::default();
+    for event in EventReader::new(file) {
+        match event? {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                if name.local_name == "trkpt" {
+                    let value = |name| {
+                        let attribute = attributes
+                            .iter()
+                            .find(|other| other.name.local_name == name);
+                        attribute.map(|attribute| attribute.value.clone())
+                    };
+                    point = RawPoint {
+                        latitude: value("lat"),
+                        longitude: value("lon"),
+                        ..RawPoint::default()
+                    };
+                }
+                path.push(name.local_name);
+            }
+            XmlEvent::Characters(text) => {
+                // Only directly in a point, as extensions can use the same names.
+                if let [.., parent, name] = path.as_slice()
+                    && parent == "trkpt"
+                {
+                    match name.as_str() {
+                        "time" => point.time = Some(text),
+                        "ele" => point.elevation = Some(text),
+                        _ => {}
+                    }
+                }
+            }
+            XmlEvent::EndElement { name } => {
+                path.pop();
+                if name.local_name == "trkpt" {
+                    points.extend(std::mem::take(&mut point).parse());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(points)
+}
+
+/// A point as it is written in the file.
+#[derive(Default)]
+struct RawPoint {
+    latitude: Option<String>,
+    longitude: Option<String>,
+    elevation: Option<String>,
+    time: Option<String>,
+}
+
+impl RawPoint {
+    fn parse(self) -> Option<TrackPoint> {
+        let number = |text: Option<String>| {
+            let number = text?.trim().parse::<f64>().ok()?;
+            number.is_finite().then_some(number)
+        };
+        let position = Position {
+            latitude: number(self.latitude).filter(|latitude| latitude.abs() <= 90.0)?,
+            longitude: number(self.longitude).filter(|longitude| longitude.abs() <= 180.0)?,
+        };
+        Some(TrackPoint {
+            time: parse_time(self.time?.trim())?,
+            location: Location {
+                position,
+                elevation: number(self.elevation),
             },
-            elevation: point.elevation.filter(|elevation| elevation.is_finite()),
-        },
-    })
+        })
+    }
+}
+
+/// Reads a time, which is in UTC if it doesn't say otherwise.
+fn parse_time(text: &str) -> Option<Timestamp> {
+    let without_zone = || {
+        let time: DateTime = text.parse().ok()?;
+        TimeZone::UTC.to_timestamp(time).ok()
+    };
+    text.parse().ok().or_else(without_zone)
 }
 
 /// Finds the GPX files in these folders and their subfolders. A folder that can't be read counts as empty.
@@ -178,6 +252,32 @@ mod tests {
         assert_eq!(track.points(), expected);
         assert_eq!(track.span(), Some((expected[0].time, expected[1].time)));
         assert_eq!(Track::merge([&track, &track]), track);
+    }
+
+    #[test]
+    fn skips_what_it_does_not_know() {
+        // `course` and `speed` are how `GPSLogger` writes points while moving.
+        let text = r#"<gpx version="1.0" creator="GPSLogger 138" xmlns="http://www.topografix.com/GPX/1/0">
+            <wpt lat="5" lon="5"><time>2026-11-19T10:00:00Z</time></wpt>
+            <trk><trkseg>
+            <trkpt lat="13.8" lon="-61.05"><ele>2.5</ele><time>2026-11-19T17:25:58Z</time><course>81.5</course>
+              <speed>1.2</speed><geoidheight>-39.0</geoidheight><hdop>0.9</hdop>
+              <extensions><time>1999-01-01T00:00:00Z</time><ele>7</ele></extensions></trkpt>
+            <trkpt lat="13.9" lon="-61.05"><ele>NaN</ele><time>2026-11-19T17:26:58</time></trkpt>
+            <trkpt lat="NaN" lon="-61.05"><time>2026-11-19T17:27:58Z</time></trkpt>
+            <trkpt lat="13.9" lon="-61.05"><time>yesterday</time></trkpt>
+            </trkseg></trk></gpx>"#;
+        let track = read_text(text).unwrap();
+        let read = track.points().iter().map(|point| {
+            let location = point.location;
+            let time = point.time.to_string();
+            (time, location.position.latitude, location.elevation)
+        });
+        let expected = [
+            ("2026-11-19T17:25:58Z".to_owned(), 13.8, Some(2.5)),
+            ("2026-11-19T17:26:58Z".to_owned(), 13.9, None),
+        ];
+        assert_eq!(read.collect::<Vec<_>>(), expected);
     }
 
     #[test]

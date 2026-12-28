@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 directories.workspace = true
-gpx.workspace = true
 image.workspace = true
 jiff.workspace = true
 oo7.workspace = true
@@ -23,6 +22,7 @@ tokio-util.workspace = true
 toml.workspace = true
 tzf-rs.workspace = true
 walkdir.workspace = true
+xml.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
