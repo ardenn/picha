@@ -12,6 +12,7 @@ clapper-player-gtk.workspace = true
 directories.workspace = true
 jiff.workspace = true
 picha-core.workspace = true
+picha-telemetry.workspace = true
 relm4.workspace = true
 shumate.workspace = true
 thiserror.workspace = true

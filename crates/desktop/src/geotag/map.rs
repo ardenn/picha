@@ -63,17 +63,7 @@ pub struct PhotoMap {
 
 impl PhotoMap {
     pub fn new(on_event: impl Fn(Event) + Clone + 'static) -> Self {
-        // The usage policy of OpenStreetMap asks programs to say which one they are.
-        shumate::functions::set_user_agent(Some(concat!("Picha/", env!("CARGO_PKG_VERSION"))));
-        let widget = shumate::SimpleMap::new();
-        // Tiles come from openstreetmap.org, and are kept on disk.
-        let source =
-            shumate::MapSourceRegistry::with_defaults().by_id(shumate::MAP_SOURCE_OSM_MAPNIK);
-        widget.set_map_source(source.as_ref());
-        // The legend takes its place.
-        if let Some(scale) = widget.scale() {
-            scale.set_visible(false);
-        }
+        let widget = new_map();
         let map = widget.map().expect("a simple map has a map");
         let viewport = widget.viewport().expect("a simple map has a viewport");
         let layer = shumate::MarkerLayer::new(&viewport);
@@ -240,25 +230,7 @@ impl PhotoMap {
 
     /// Moves the map so that all of these are visible.
     pub fn fit(&self, positions: &[Position]) {
-        let map = &self.map;
-        let Some((south_west, north_east)) = bounds(positions) else {
-            return;
-        };
-        // It has no size before it is first shown.
-        let size = |pixels: i32, default: f64| {
-            if pixels > 0 {
-                f64::from(pixels)
-            } else {
-                default
-            }
-        };
-        let (width, height) = (size(map.width(), 600.0), size(map.height(), 600.0));
-        self.viewport
-            .set_zoom_level(zoom_for(south_west, north_east, width, height));
-        map.center_on(
-            f64::midpoint(south_west.latitude, north_east.latitude),
-            f64::midpoint(south_west.longitude, north_east.longitude),
-        );
+        fit(&self.map, positions);
     }
 
     /// Moves the map to a place, unless it is already visible.
@@ -279,7 +251,44 @@ impl PhotoMap {
     }
 }
 
-fn is_click(x: f64, y: f64) -> bool {
+/// Makes a map of the whole world, without a scale.
+pub fn new_map() -> shumate::SimpleMap {
+    // The usage policy of OpenStreetMap asks programs to say which one they are.
+    shumate::functions::set_user_agent(Some(concat!("Picha/", env!("CARGO_PKG_VERSION"))));
+    let widget = shumate::SimpleMap::new();
+    // Tiles come from openstreetmap.org, and are kept on disk.
+    let source = shumate::MapSourceRegistry::with_defaults().by_id(shumate::MAP_SOURCE_OSM_MAPNIK);
+    widget.set_map_source(source.as_ref());
+    if let Some(scale) = widget.scale() {
+        scale.set_visible(false);
+    }
+    widget
+}
+
+/// Moves a map so that all of these are visible.
+pub fn fit(map: &shumate::Map, positions: &[Position]) {
+    let (Some((south_west, north_east)), Some(viewport)) = (bounds(positions), map.viewport())
+    else {
+        return;
+    };
+    // It has no size before it is first shown.
+    let size = |pixels: i32, default: f64| {
+        if pixels > 0 {
+            f64::from(pixels)
+        } else {
+            default
+        }
+    };
+    let (width, height) = (size(map.width(), 600.0), size(map.height(), 600.0));
+    viewport.set_zoom_level(zoom_for(south_west, north_east, width, height));
+    map.center_on(
+        f64::midpoint(south_west.latitude, north_east.latitude),
+        f64::midpoint(south_west.longitude, north_east.longitude),
+    );
+}
+
+/// Whether a drag this far across and down is really a click.
+pub fn is_click(x: f64, y: f64) -> bool {
     x.hypot(y) < CLICK
 }
 

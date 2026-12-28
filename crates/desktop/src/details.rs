@@ -13,6 +13,7 @@ use picha_core::{
     media::MediaKind,
     metadata::{self, Metadata, Position},
     scan::MediaFile,
+    special::Special,
     thumbnail,
 };
 use relm4::{
@@ -114,6 +115,8 @@ pub enum Output {
     Geotag,
     /// Open the selected file in the viewer.
     View,
+    /// The same, with the map and charts of a video.
+    ViewMap,
     /// Move the selected files to the trash.
     Trash,
 }
@@ -454,8 +457,15 @@ impl Details {
             .flat_map(|metadata| &metadata.specials)
         {
             let sender = sender.clone();
-            // The viewer plays slow motion slowly by itself.
-            let row = specials::row(special, move || _ = sender.output(Output::View));
+            let is_telemetry = *special == Special::Telemetry;
+            let row = specials::row(special, move || {
+                let _ = sender.output(if is_telemetry {
+                    Output::ViewMap
+                } else {
+                    // The viewer plays slow motion slowly by itself.
+                    Output::View
+                });
+            });
             self.specials.append(&row);
         }
     }

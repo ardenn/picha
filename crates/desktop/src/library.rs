@@ -113,6 +113,8 @@ pub enum Input {
     View(u32),
     /// Open the selected file in the viewer.
     ViewSelected,
+    /// The same, with the map and charts of a video.
+    ViewMap,
     /// Select this file and scroll to it, as the viewer showed it last.
     Reveal(PathBuf),
     /// Move the selected files to the trash, if they were all saved from videos.
@@ -479,6 +481,7 @@ impl Component for Library {
                 details::Output::ShiftTime => Input::ShiftTime,
                 details::Output::Geotag => Input::LocateSelected,
                 details::Output::View => Input::ViewSelected,
+                details::Output::ViewMap => Input::ViewMap,
                 details::Output::Trash => Input::Trash,
             });
         let model = Library {
@@ -586,12 +589,13 @@ impl Component for Library {
             }
             Input::View(position) => {
                 if let Some(tile) = self.grid.get_visible(position) {
-                    self.view(&tile.borrow().file.path, &sender);
+                    self.view(&tile.borrow().file.path, false, &sender);
                 }
             }
-            Input::ViewSelected => {
+            Input::ViewSelected | Input::ViewMap => {
                 if let Some(file) = self.shown.first() {
-                    self.view(&file.path, &sender);
+                    let wants_map = matches!(input, Input::ViewMap);
+                    self.view(&file.path, wants_map, &sender);
                 }
             }
             Input::Reveal(path) => {
@@ -946,7 +950,7 @@ impl Library {
     }
 
     /// Opens the viewer at this file. It goes through the files that the filter lets through.
-    fn view(&self, path: &Path, sender: &ComponentSender<Self>) {
+    fn view(&self, path: &Path, wants_map: bool, sender: &ComponentSender<Self>) {
         let files = (0..self.grid.selection_model.n_items())
             .filter_map(|position| self.grid.get_visible(position))
             .map(|tile| tile.borrow().file.clone());
@@ -955,7 +959,10 @@ impl Library {
             Some((file.path.clone(), taken))
         });
         if let Some(files) = viewer::Init::new(files, path) {
-            let files = files.with_times(times.collect());
+            let mut files = files.with_times(times.collect());
+            if wants_map {
+                files = files.with_map();
+            }
             // Only fails if the window has been closed.
             let _ = sender.output(Output::View(files));
         }

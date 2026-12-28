@@ -1,6 +1,6 @@
 //! The page to add locations to photos, from tracks or by hand.
 
-mod map;
+pub mod map;
 mod photo_item;
 mod session;
 mod track_row;

@@ -54,6 +54,8 @@ impl Speed {
     }
 }
 
+// The player reports each of these by itself, in any order.
+#[expect(clippy::struct_excessive_bools)]
 pub struct Video {
     surface: clapper_player_gtk::Video,
     player: Player,
@@ -74,6 +76,13 @@ pub struct Video {
     is_seeking: bool,
     /// Where to go once the seek that is going on has ended.
     next_seek: Option<f64>,
+    /// Whether the player was asked to pause, but hasn't yet. A seek has to wait for that, as the player can otherwise
+    /// stop without ever saying so.
+    is_pausing: bool,
+    /// Where to go once it has paused, if not to where it stops.
+    chosen_position: Option<f64>,
+    /// The last position that was sent to the viewer.
+    reported: Option<f64>,
     /// The button for `Speed::Slow`, as its label depends on the video.
     slow_toggle: adw::Toggle,
 }
@@ -104,6 +113,8 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum Output {
+    /// The video that is open is at this position, in seconds. While seeking, this is where it is going.
+    Position(f64),
     /// What the video that is open turns out to be.
     Format {
         path: PathBuf,
@@ -279,6 +290,9 @@ impl Component for Video {
             is_playing: false,
             is_seeking: false,
             next_seek: None,
+            is_pausing: false,
+            chosen_position: None,
+            reported: None,
             slow_toggle: adw::Toggle::builder()
                 .name(Speed::Slow.name())
                 .tooltip("Slow Motion")
@@ -294,12 +308,16 @@ impl Component for Video {
             Input::Close => self.close(),
             // The player can still have something to say about the video that was open.
             _ if self.path.is_none() => {}
-            Input::Pause => self.player.pause(),
-            Input::TogglePlaying | Input::SaveFrame if self.is_playing => self.player.pause(),
+            Input::Pause => self.pause(),
+            Input::TogglePlaying | Input::SaveFrame if self.is_playing => self.pause(),
             Input::TogglePlaying => {
                 // At the end, the player would stay there.
                 if self.frame() >= self.last_frame() {
                     self.seek(0.0);
+                }
+                self.is_pausing = false;
+                if let Some(position) = self.chosen_position.take() {
+                    self.seek(position);
                 }
                 self.player.play();
             }
@@ -314,17 +332,19 @@ impl Component for Video {
                 self.set_speed();
             }
             Input::PositionChanged => {
-                if !self.is_seeking {
+                if !self.is_seeking && !self.is_pausing {
                     self.position = self.player.position();
                 }
             }
             Input::StateChanged => {
-                let was_playing = self.is_playing;
+                let was_playing = self.is_playing || self.is_pausing;
                 self.is_playing = self.player.state() == PlayerState::Playing;
                 self.find_format(&sender);
                 // The player stops with the next frame already on screen, one after the position that it gives.
                 if was_playing && self.is_paused() {
-                    self.position = self.player.position();
+                    self.is_pausing = false;
+                    let chosen = self.chosen_position.take();
+                    self.position = chosen.unwrap_or_else(|| self.player.position());
                     self.show_frame(self.frame());
                 }
                 // It is ready, but doesn't say how many frames it has.
@@ -351,6 +371,10 @@ impl Component for Video {
                     let _ = sender.output(Output::Unplayable(path));
                 }
             }
+        }
+        if self.reported != Some(self.position) {
+            self.reported = Some(self.position);
+            let _ = sender.output(Output::Position(self.position));
         }
     }
 }
@@ -393,6 +417,15 @@ impl Video {
     /// The widget with the picture.
     pub fn surface(&self) -> &clapper_player_gtk::Video {
         &self.surface
+    }
+
+    /// Whether it is paused near this position, in seconds.
+    #[cfg(test)]
+    pub fn is_settled_at(&self, position: f64) -> bool {
+        self.is_paused()
+            && !self.is_pausing
+            && !self.is_seeking
+            && (self.position - position).abs() < 0.1
     }
 
     fn open(&mut self, path: PathBuf, sender: &ComponentSender<Self>) {
@@ -441,13 +474,26 @@ impl Video {
         self.is_playing = false;
         self.is_seeking = false;
         self.next_seek = None;
+        self.is_pausing = false;
+        self.chosen_position = None;
+    }
+
+    fn pause(&mut self) {
+        self.is_pausing |= self.player.state() == PlayerState::Playing;
+        // While seeking, the player can say that it is at 0.
+        if self.is_pausing && self.is_seeking {
+            self.chosen_position = Some(self.position);
+        }
+        self.player.pause();
     }
 
     /// Goes to a position, exactly. Only one seek goes on at a time, and any that come in the meantime are skipped except
     /// for the last, as each can take a quarter of a second.
     fn seek(&mut self, position: f64) {
         self.position = position;
-        if self.is_seeking {
+        if self.is_pausing {
+            self.chosen_position = Some(position);
+        } else if self.is_seeking {
             self.next_seek = Some(position);
         // It would never say that it is done.
         } else if self.is_paused() || self.player.state() == PlayerState::Playing {
@@ -459,7 +505,7 @@ impl Video {
 
     /// Stops at the frame with this number, or at the first or last if there is none.
     fn show_frame(&mut self, frame: f64) {
-        self.player.pause();
+        self.pause();
         // The frame is settled now, so it isn't worked out again once the player has stopped.
         self.is_playing = false;
         let frame = frame.clamp(0.0, self.last_frame());
@@ -576,7 +622,7 @@ fn middle_of(frame: f64, frame_rate: f64) -> f64 {
 }
 
 /// Writes a position as in "0:02.1".
-fn time(seconds: f64) -> String {
+pub fn time(seconds: f64) -> String {
     let tenths = (seconds.max(0.0) * 10.0).floor();
     let minutes = (tenths / 600.0).floor();
     format!("{minutes}:{:04.1}", (tenths - minutes * 600.0) / 10.0)

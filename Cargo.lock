@@ -2192,6 +2192,7 @@ dependencies = [
  "jiff",
  "libshumate",
  "picha-core",
+ "picha-telemetry",
  "relm4",
  "tempfile",
  "thiserror",

@@ -66,6 +66,8 @@ pub enum Input {
     View(u32),
     /// Open the selected file in the viewer.
     ViewSelected,
+    /// The same, with the map and charts of a video.
+    ViewMap,
     /// Select this file and scroll to it, as the viewer showed it last.
     Reveal(PathBuf),
     /// Close the details.
@@ -312,6 +314,7 @@ impl Component for SourcePage {
             sender.input_sender(),
             |output| match output {
                 details::Output::View => Input::ViewSelected,
+                details::Output::ViewMap => Input::ViewMap,
                 // It has no buttons for the others.
                 details::Output::Close
                 | details::Output::ShiftTime
@@ -385,6 +388,10 @@ impl Component for SourcePage {
                 .emit(details::Input::Show(self.files.selected())),
             Input::View(position) => view(self.files.to_view(position), &sender),
             Input::ViewSelected => view(self.files.selected_to_view(), &sender),
+            Input::ViewMap => {
+                let files = self.files.selected_to_view();
+                view(files.map(viewer::Init::with_map), &sender);
+            }
             Input::Reveal(path) => self.files.reveal(&path),
             Input::Unselect => self.files.unselect(),
             Input::Ended(imported) => self.to_review = imported,

@@ -1,10 +1,14 @@
 //! The page that shows one photo or video at a time, in place of the page it was opened from.
 
+mod chart;
+mod telemetry;
+mod track_map;
 mod video;
 
 use std::{
     cell::Cell,
     collections::HashMap,
+    fs::File,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -12,6 +16,7 @@ use std::{
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::civil::DateTime;
 use picha_core::{local_time, media::MediaKind, scan::MediaFile, still::Still};
+use picha_telemetry::mp4::{Mp4Error, find_packets};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
     adw, gtk,
@@ -19,7 +24,7 @@ use relm4::{
 use tracing::warn;
 
 pub use self::video::Speed;
-use self::video::Video;
+use self::{telemetry::Telemetry, video::Video};
 use crate::details::load_preview;
 
 /// The longest side of a photo, in pixels, if the size of the screen isn't known.
@@ -27,6 +32,8 @@ const DEFAULT_SIDE: u32 = 2560;
 /// How long the controls stay on a full screen once the pointer rests.
 const REST: Duration = Duration::from_millis(2500);
 
+// They don't depend on one another, so together they aren't a state.
+#[expect(clippy::struct_excessive_bools)]
 pub struct Viewer {
     files: Vec<MediaFile>,
     /// When the files were taken, in local time, as far as that is known.
@@ -49,6 +56,13 @@ pub struct Viewer {
     video: Option<Controller<Video>>,
     /// The size and frame rate of the video that is shown, once they are known.
     format: Option<String>,
+    /// The map and charts. `None` if there are no videos among the files.
+    telemetry: Option<Controller<Telemetry>>,
+    /// Whether the video that is shown has telemetry. Until that is known, it is about the video before, so that nothing
+    /// comes and goes when both have it.
+    has_telemetry: bool,
+    /// Whether the user wants to see the map and charts, for each video that has them.
+    wants_map: bool,
 }
 
 /// The files to go through, and which one to start with.
@@ -57,6 +71,7 @@ pub struct Init {
     files: Vec<MediaFile>,
     index: usize,
     times: HashMap<PathBuf, DateTime>,
+    wants_map: bool,
 }
 
 impl Init {
@@ -70,7 +85,16 @@ impl Init {
             files,
             index,
             times: HashMap::new(),
+            wants_map: false,
         })
+    }
+
+    /// Opens the map and charts right away.
+    pub fn with_map(self) -> Self {
+        Self {
+            wants_map: true,
+            ..self
+        }
     }
 
     /// Adds when the files were taken, in local time. For the others, it is when they were last modified.
@@ -97,6 +121,12 @@ pub enum Input {
     Video(video::Output),
     /// A key for the video, if one is shown.
     ControlVideo(video::Input),
+    /// Show or hide the map and charts.
+    ToggleMap,
+    /// Let the user save the track of the video.
+    Export,
+    /// Sent by the component with the map and charts.
+    Telemetry(telemetry::Output),
     /// Let the user choose another program to open the file with.
     OpenWith,
 }
@@ -113,6 +143,8 @@ pub enum Output {
 pub enum CommandOutput {
     /// The file at this position has been read.
     Read(usize, Option<gdk::Texture>),
+    /// Whether this video has telemetry.
+    HasTelemetry(PathBuf, bool),
 }
 
 #[relm4::component(pub)]
@@ -171,101 +203,131 @@ impl Component for Viewer {
                     set_tooltip_text: Some("Open With…"),
                     connect_clicked => Input::OpenWith,
                 },
+
+                pack_end = &gtk::Button {
+                    #[watch]
+                    set_label: if model.wants_map {
+                        "Hide Map and Charts"
+                    } else {
+                        "Show Map and Charts"
+                    },
+                    #[watch]
+                    set_visible: model.is_video() && model.has_telemetry,
+                    connect_clicked => Input::ToggleMap,
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Export…",
+                    set_tooltip_text: Some("Save the Track as GPX, CSV or GeoJSON"),
+                    #[watch]
+                    set_visible: model.shows_map(),
+                    connect_clicked => Input::Export,
+                },
             },
 
-            // Draws widgets on top of its child, which decides the size.
-            #[name = "stage"]
-            gtk::Overlay {
-                // Rounds the corners of what is inside too.
-                set_overflow: gtk::Overflow::Hidden,
-                set_vexpand: true,
-                // Takes the keyboard when the page opens, rather than a button that Space or Enter would then press.
-                set_focusable: true,
-                // In `style.css`.
-                add_css_class: "stage",
-                #[watch]
-                set_class_active: ("fills-screen", model.is_fullscreen),
-                connect_map => |stage| {
-                    let stage = stage.clone();
-                    // The stack that holds the pages gives the focus to a button after this.
-                    glib::idle_add_local_once(move || _ = stage.grab_focus());
-                },
+            // The video gets three of five columns while the map is there, and otherwise all.
+            gtk::Grid {
+                set_column_homogeneous: true,
 
-                // Shows one of its children at a time.
-                gtk::Stack {
-                    add_named[Some("reading")] = &adw::Spinner {},
+                // Draws widgets on top of its child, which decides the size.
+                #[name = "stage"]
+                attach[0, 0, 3, 1] = &gtk::Overlay {
+                    // Rounds the corners of what is inside too.
+                    set_overflow: gtk::Overflow::Hidden,
+                    set_vexpand: true,
+                    set_hexpand: true,
+                    // Takes the keyboard when the page opens, rather than a button that Space or Enter would then press.
+                    set_focusable: true,
+                    // In `style.css`.
+                    add_css_class: "stage",
+                    #[watch]
+                    set_class_active: ("fills-screen", model.is_fullscreen),
+                    connect_map => |stage| {
+                        let stage = stage.clone();
+                        // The stack that holds the pages gives the focus to a button after this.
+                        glib::idle_add_local_once(move || _ = stage.grab_focus());
+                    },
 
-                    // A centred icon, title and description that fill the page, with a widget below.
-                    add_named[Some("unreadable")] = &adw::StatusPage {
-                        set_icon_name: Some("image-missing-symbolic"),
-                        set_title: "Can’t Be Shown",
-                        set_description: Some(
-                            "The file may be damaged or gone, or a codec for it isn’t installed.",
-                        ),
+                    // Shows one of its children at a time.
+                    gtk::Stack {
+                        add_named[Some("reading")] = &adw::Spinner {},
 
-                        gtk::Button {
-                            set_label: "Open With…",
-                            set_halign: gtk::Align::Center,
-                            add_css_class: "pill",
-                            connect_clicked => Input::OpenWith,
+                        // A centred icon, title and description that fill the page, with a widget below.
+                        add_named[Some("unreadable")] = &adw::StatusPage {
+                            set_icon_name: Some("image-missing-symbolic"),
+                            set_title: "Can’t Be Shown",
+                            set_description: Some(
+                                "The file may be damaged or gone, or a codec for it isn’t installed.",
+                            ),
+
+                            gtk::Button {
+                                set_label: "Open With…",
+                                set_halign: gtk::Align::Center,
+                                add_css_class: "pill",
+                                connect_clicked => Input::OpenWith,
+                            },
                         },
-                    },
 
-                    add_named[Some("image")] = &gtk::Picture {
-                        // Shows the whole photo, and doesn't enlarge a small one.
-                        set_content_fit: gtk::ContentFit::ScaleDown,
+                        add_named[Some("image")] = &gtk::Picture {
+                            // Shows the whole photo, and doesn't enlarge a small one.
+                            set_content_fit: gtk::ContentFit::ScaleDown,
+                            #[watch]
+                            set_paintable: model.image(),
+                        },
+
+                        // Holds the picture of a video.
+                        #[name = "screen"]
+                        add_named[Some("video")] = &adw::Bin {},
+
+                        // Last, as the children have to be there first.
                         #[watch]
-                        set_paintable: model.image(),
+                        set_visible_child_name: model.view(),
                     },
 
-                    // Holds the picture of a video.
-                    #[name = "screen"]
-                    add_named[Some("video")] = &adw::Bin {},
+                    add_overlay = &gtk::Button {
+                        set_icon_name: "go-previous-symbolic",
+                        set_tooltip_text: Some("Previous"),
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
+                        set_margin_all: 14,
+                        // Makes it readable on any photo.
+                        add_css_class: "osd",
+                        add_css_class: "circular",
+                        #[watch]
+                        set_visible: model.index > 0 && !model.is_resting,
+                        connect_clicked => Input::Previous,
+                    },
 
-                    // Last, as the children have to be there first.
-                    #[watch]
-                    set_visible_child_name: model.view(),
+                    add_overlay = &gtk::Button {
+                        set_icon_name: "go-next-symbolic",
+                        set_tooltip_text: Some("Next"),
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Center,
+                        set_margin_all: 14,
+                        add_css_class: "osd",
+                        add_css_class: "circular",
+                        #[watch]
+                        set_visible: model.index + 1 < model.files.len() && !model.is_resting,
+                        connect_clicked => Input::Next,
+                    },
+
+                    add_overlay = &gtk::Button {
+                        set_icon_name: "view-restore-symbolic",
+                        set_tooltip_text: Some("Leave Full Screen"),
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Start,
+                        set_margin_all: 14,
+                        add_css_class: "osd",
+                        add_css_class: "circular",
+                        #[watch]
+                        set_visible: model.is_fullscreen && !model.is_resting,
+                        connect_clicked => Input::ToggleFullscreen,
+                    },
                 },
 
-                add_overlay = &gtk::Button {
-                    set_icon_name: "go-previous-symbolic",
-                    set_tooltip_text: Some("Previous"),
-                    set_halign: gtk::Align::Start,
-                    set_valign: gtk::Align::Center,
-                    set_margin_all: 14,
-                    // Makes it readable on any photo.
-                    add_css_class: "osd",
-                    add_css_class: "circular",
-                    #[watch]
-                    set_visible: model.index > 0 && !model.is_resting,
-                    connect_clicked => Input::Previous,
-                },
-
-                add_overlay = &gtk::Button {
-                    set_icon_name: "go-next-symbolic",
-                    set_tooltip_text: Some("Next"),
-                    set_halign: gtk::Align::End,
-                    set_valign: gtk::Align::Center,
-                    set_margin_all: 14,
-                    add_css_class: "osd",
-                    add_css_class: "circular",
-                    #[watch]
-                    set_visible: model.index + 1 < model.files.len() && !model.is_resting,
-                    connect_clicked => Input::Next,
-                },
-
-                add_overlay = &gtk::Button {
-                    set_icon_name: "view-restore-symbolic",
-                    set_tooltip_text: Some("Leave Full Screen"),
-                    set_halign: gtk::Align::End,
-                    set_valign: gtk::Align::Start,
-                    set_margin_all: 14,
-                    add_css_class: "osd",
-                    add_css_class: "circular",
-                    #[watch]
-                    set_visible: model.is_fullscreen && !model.is_resting,
-                    connect_clicked => Input::ToggleFullscreen,
-                },
+                // Holds the map. Hidden when that is, as it would take up columns.
+                #[name = "map"]
+                attach[3, 0, 2, 1] = &adw::Bin {},
             },
         }
     }
@@ -275,6 +337,7 @@ impl Component for Viewer {
             files,
             index,
             times,
+            wants_map,
         }: Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
@@ -291,6 +354,9 @@ impl Component for Viewer {
             resting: None,
             video: None,
             format: None,
+            telemetry: None,
+            has_telemetry: false,
+            wants_map,
         };
         if model.files.iter().any(|file| file.kind == MediaKind::Video) {
             let video = Video::builder()
@@ -298,14 +364,25 @@ impl Component for Viewer {
                 .forward(sender.input_sender(), Input::Video);
             root.add_bottom_bar(video.widget());
             model.video = Some(video);
+            let telemetry = Telemetry::builder()
+                .launch(())
+                .forward(sender.input_sender(), Input::Telemetry);
+            root.add_bottom_bar(telemetry.widget());
+            model.telemetry = Some(telemetry);
         }
         let widgets = view_output!();
         if let Some(video) = &model.video {
             widgets.screen.set_child(Some(video.model().surface()));
         }
+        if let Some(telemetry) = &model.telemetry {
+            let telemetry = telemetry.model();
+            widgets.map.set_child(Some(telemetry.map()));
+            widgets.stage.add_overlay(telemetry.chips());
+        }
         root.add_controller(shortcuts(&sender));
         root.add_controller(pointer(&sender));
         model.open(&sender);
+        model.arrange();
         ComponentParts { model, widgets }
     }
 
@@ -369,6 +446,23 @@ impl Component for Viewer {
                     video.emit(input);
                 }
             }
+            Input::Video(video::Output::Position(position)) => {
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.emit(telemetry::Input::Position(position));
+                }
+            }
+            Input::ToggleMap => {
+                self.wants_map = !self.wants_map;
+                self.read_telemetry();
+            }
+            Input::Export => {
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.emit(telemetry::Input::Export);
+                }
+            }
+            Input::Telemetry(telemetry::Output::Seek(position)) => {
+                sender.input(Input::ControlVideo(video::Input::Seek(position)));
+            }
             Input::Escape if self.is_fullscreen => sender.input(Input::ToggleFullscreen),
             // Only fails if the window has been closed.
             Input::Escape => _ = sender.output(Output::Close),
@@ -389,20 +483,32 @@ impl Component for Viewer {
                 });
             }
         }
+        self.arrange();
     }
 
     fn update_cmd(
         &mut self,
-        CommandOutput::Read(index, image): CommandOutput,
+        output: CommandOutput,
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
-        self.reading = None;
-        // Another file may have been opened since.
-        if self.index.abs_diff(index) <= 1 {
-            self.images.insert(index, image);
+        match output {
+            CommandOutput::Read(index, image) => {
+                self.reading = None;
+                // Another file may have been opened since.
+                if self.index.abs_diff(index) <= 1 {
+                    self.images.insert(index, image);
+                }
+                self.read(&sender);
+            }
+            CommandOutput::HasTelemetry(path, has_telemetry) => {
+                if self.file().path == path {
+                    self.has_telemetry = has_telemetry;
+                    self.read_telemetry();
+                }
+            }
         }
-        self.read(&sender);
+        self.arrange();
     }
 }
 
@@ -431,7 +537,41 @@ impl Viewer {
                 video::Input::Close
             });
         }
+        if self.is_video() {
+            let path = self.file().path.clone();
+            sender.spawn_oneshot_command(move || {
+                let has_telemetry = has_telemetry(&path);
+                CommandOutput::HasTelemetry(path, has_telemetry)
+            });
+        }
         self.read(sender);
+    }
+
+    /// Whether the map and charts are there, other than on a full screen.
+    fn shows_map(&self) -> bool {
+        self.wants_map && self.has_telemetry && self.is_video()
+    }
+
+    /// Reads the telemetry of the video that is shown, if the user wants to see it.
+    fn read_telemetry(&self) {
+        if let Some(telemetry) = &self.telemetry
+            && self.shows_map()
+        {
+            telemetry.emit(telemetry::Input::Open(Some(self.file().path.clone())));
+        }
+    }
+
+    /// Shows or hides the parts with telemetry. On a full screen, only the values on top of the video stay.
+    fn arrange(&self) {
+        if let Some(telemetry) = &self.telemetry {
+            let shows_map = self.shows_map();
+            let is_beside = shows_map && !self.is_fullscreen;
+            telemetry.widget().set_visible(is_beside);
+            if let Some(place) = telemetry.model().map().parent() {
+                place.set_visible(is_beside);
+            }
+            telemetry.model().chips().set_visible(shows_map);
+        }
     }
 
     /// Whether a video is shown that can be played, as far as is known.
@@ -508,6 +648,14 @@ impl Viewer {
             None => position,
         }
     }
+}
+
+/// Looks only at the index of the video, which is quick even for a large one.
+fn has_telemetry(path: &Path) -> bool {
+    let packets = File::open(path)
+        .map_err(Mp4Error::from)
+        .and_then(|mut file| find_packets(&mut file));
+    packets.is_ok_and(|packets| !packets.is_empty())
 }
 
 /// The position of the file to read next: the one that is shown, and then the ones after and before it.
@@ -592,7 +740,7 @@ fn pointer(sender: &ComponentSender<Viewer>) -> gtk::EventControllerMotion {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
+    use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
 
@@ -614,6 +762,62 @@ mod tests {
         assert_eq!(open("b.mp4"), Some((2, 1)));
         assert_eq!(open("a.xmp"), None);
         assert_eq!(open("gone.jpg"), None);
+    }
+
+    /// Plays a real video, as the map and charts follow the player.
+    #[test]
+    #[ignore = "needs a desktop, and the path of a GoPro video with GPS in `PICHA_TEST_VIDEO`"]
+    fn map_and_charts_follow_the_video() {
+        let video = PathBuf::from(std::env::var_os("PICHA_TEST_VIDEO").unwrap());
+        adw::init().unwrap();
+        clapper_player::init().unwrap();
+        relm4::set_global_css(include_str!("../style.css"));
+        let files = [file("a.jpg"), file(video.to_str().unwrap())];
+        let viewer = Viewer::builder()
+            .launch(Init::new(files.into_iter(), &video).unwrap().with_map())
+            .detach();
+        let window = adw::Window::builder()
+            .default_width(1100)
+            .default_height(860)
+            .content(viewer.widget())
+            .build();
+        window.present();
+        let wait_for = |what: &str, holds: &dyn Fn(&Viewer, &Telemetry, &Video) -> bool| {
+            let start = Instant::now();
+            loop {
+                glib::MainContext::default().iteration(false);
+                let model = viewer.model();
+                let (telemetry, video) = (model.telemetry.as_ref(), model.video.as_ref());
+                if holds(&model, &telemetry.unwrap().model(), &video.unwrap().model()) {
+                    return;
+                }
+                assert!(start.elapsed().as_secs() < 15, "{what}");
+            }
+        };
+
+        wait_for("shows the map", &|viewer, telemetry, _| {
+            viewer.shows_map() && telemetry.is_read() && telemetry.map().is_mapped()
+        });
+        wait_for("follows the player", &|_, telemetry, _| {
+            telemetry.position() > 0.5
+        });
+        viewer.emit(Input::ControlVideo(video::Input::Pause));
+        viewer.emit(Input::Telemetry(telemetry::Output::Seek(3.0)));
+        wait_for("follows a click on a chart", &|_, telemetry, video| {
+            video.is_settled_at(3.0) && (telemetry.position() - 3.0).abs() < 0.1
+        });
+        viewer.emit(Input::ToggleMap);
+        wait_for("hides the map", &|_, telemetry, _| {
+            !telemetry.map().is_mapped()
+        });
+        viewer.emit(Input::ToggleMap);
+        wait_for("shows it where it was", &|_, telemetry, _| {
+            telemetry.map().is_mapped() && (telemetry.position() - 3.0).abs() < 0.1
+        });
+        viewer.emit(Input::Previous);
+        wait_for("has none for a photo", &|_, telemetry, _| {
+            !telemetry.map().is_mapped() && !telemetry.chips().is_visible()
+        });
     }
 
     #[test]

@@ -59,20 +59,25 @@ fn label(specials: &[Special]) -> Option<String> {
     })
 }
 
-/// Makes a row for the details panel. Calls `on_play` when its button is clicked, if it has one.
-pub fn row(special: &Special, on_play: impl Fn() + 'static) -> adw::ActionRow {
+/// Makes a row for the details panel. Calls `on_click` when its button is clicked, if it has one.
+pub fn row(special: &Special, on_click: impl Fn() + 'static) -> adw::ActionRow {
     let (title, subtitle) = describe(special);
     // A row with a title, a smaller line below it, and room for buttons at the end.
     let row = adw::ActionRow::builder()
         .title(title)
         .subtitle(subtitle)
         .build();
-    if matches!(special, Special::SlowMotion { .. }) {
+    let action = match special {
+        Special::SlowMotion { .. } => Some("Play Slowly"),
+        Special::Telemetry => Some("Show"),
+        Special::TimeWarp { .. } | Special::TimeLapse { .. } => None,
+    };
+    if let Some(action) = action {
         let button = gtk::Button::builder()
-            .label("Play Slowly")
+            .label(action)
             .valign(gtk::Align::Center)
             .build();
-        button.connect_clicked(move |_| on_play());
+        button.connect_clicked(move |_| on_click());
         row.add_suffix(&button);
     }
     row

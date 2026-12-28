@@ -121,6 +121,38 @@ toggle-group.filters > toggle {
   background-color: #000000;
 }
 
+/* The map beside a video. */
+.track-map {
+  margin: 0 12px 12px 0;
+  border-radius: 12px;
+}
+
+/* A value on top of a video, so it looks the same in both styles. */
+.chip {
+  border-radius: 8px;
+  padding: 4px 10px;
+  background-color: alpha(black, 0.65);
+  color: #ffffff;
+  font-weight: bold;
+}
+
+/* A chart below a video. */
+.chart {
+  padding: 10px 12px 8px 12px;
+}
+
+/* The highest and the lowest value of a chart, on top of the line. */
+.chart-limit {
+  border-radius: 4px;
+  padding: 0 3px;
+  background-color: alpha(@card_bg_color, 0.7);
+  font-size: 10px;
+}
+
+.totals > box {
+  padding: 8px 14px;
+}
+
 /* On a full screen, the controls are on top of the video, so they are dark in both styles too. */
 .video-controls.fills-screen {
   padding: 12px;
