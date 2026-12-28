@@ -22,8 +22,8 @@ pub enum LocationError {
     Database(#[from] DatabaseError),
 }
 
-/// Whether a file of this kind should have a location. A video only if its own GPS knows it, as few cameras record where
-/// their videos were filmed. Without a fix at the start, a `GoPro` leaves it out, and Immich reads zeros.
+/// Whether a file of this kind should have a location. A video only if its own GPS knows it, as few cameras record
+/// where their videos were filmed. Without a fix at the start, a `GoPro` leaves it out, and Immich reads zeros.
 #[must_use]
 pub fn is_expected(kind: MediaKind) -> bool {
     match kind {
@@ -32,8 +32,8 @@ pub fn is_expected(kind: MediaKind) -> bool {
     }
 }
 
-/// Reads whether each of these photos in `folder` has a location, and saves it. Calls `on_batch` with the ones that have
-/// none, a few photos at a time, until that returns `false`.
+/// Reads whether each of these photos in `folder` has a location, and saves it. Calls `on_batch` with the ones that
+/// have none, a few photos at a time, until that returns `false`.
 ///
 /// This reads every file, so it must not run on a thread that has to stay responsive.
 ///
@@ -56,8 +56,8 @@ pub fn find_missing(
     Ok(())
 }
 
-/// A photo, and whether it has a location. That is `None` if the photo can't be read. For a video that has none and doesn't
-/// need one, it is `true`.
+/// A photo or video, and whether it has a location. That is `None` if it can't be read. For a video that has none and
+/// doesn't need one, it is `true`.
 pub(crate) type Found = (MediaFile, Option<bool>);
 
 pub(crate) fn read(photos: &[MediaFile]) -> Result<Vec<Found>, MetadataError> {

@@ -4,8 +4,8 @@ A desktop companion for [Immich](https://immich.app), the self-hosted photo serv
 photos and videos from a camera card to your server, and helps to put them in order on the way.
 
 - **Import** only what is new from cards and folders. Each copy is checked and sorted by day.
-- **Prepare** them before they are uploaded: shift wrong times, and add locations from GPX tracks or a map. Every change
-  is reviewed first and can be undone.
+- **Prepare** them before they are uploaded: shift wrong times, and add locations from GPX tracks, GoPro videos
+  or a map. Every change is reviewed first and can be undone.
 - **Upload** several files at once, with pause and retry. What Immich already has is skipped.
 - **Watch** GoPro videos beside a map and charts of their telemetry, and save single frames as photos.
 
