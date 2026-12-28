@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use adw::{glib, prelude::*};
+use adw::{gdk, glib, prelude::*};
 use jiff::{ZonedDateTime, civil::Date};
 use picha_core::{ServerId, database::Database, library, media::MediaKind, scan::MediaFile};
 use relm4::{
@@ -25,7 +25,7 @@ use crate::{
     thumbnails::Thumbnails,
 };
 
-/// The width and height of the space for each photo, in pixels before any scaling of the screen.
+/// The least width and height of a photo, in pixels before any scaling of the screen. They grow to fill the row.
 const TILE_SIZE: i32 = 140;
 
 pub struct Library {
@@ -243,6 +243,8 @@ impl Component for Library {
                                     // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
                                     // fit, so a higher limit uses more memory.
                                     set_max_columns: 14,
+                                    // Makes the rows as high as the tiles want to be, rather than as low as they can be.
+                                    set_vscroll_policy: gtk::ScrollablePolicy::Natural,
                                 },
                             },
                         },
@@ -581,20 +583,24 @@ impl RelmGridItem for Tile {
         relm4::view! {
             root = gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 6,
-                set_margin_all: 6,
+                set_spacing: 4,
+                set_margin_all: 1,
 
                 // Draws widgets on top of its child, which decides the size.
                 gtk::Overlay {
-                    set_halign: gtk::Align::Center,
                     // Rounds the corners of what is inside too.
                     set_overflow: gtk::Overflow::Hidden,
                     add_css_class: "card",
 
+                    // Shows nothing, but is as high as it is wide, as a picture keeps the shape of its image.
+                    gtk::Picture {
+                        set_paintable: Some(&gdk::Paintable::new_empty(TILE_SIZE, TILE_SIZE)),
+                        set_width_request: TILE_SIZE,
+                    },
+
                     #[name = "icon"]
-                    gtk::Image {
+                    add_overlay = &gtk::Image {
                         set_pixel_size: 32,
-                        set_size_request: (TILE_SIZE, TILE_SIZE),
                         add_css_class: "dim-label",
                     },
 
@@ -676,7 +682,7 @@ impl RelmGridItem for Tile {
         if let Some(binding) = widgets.badge_binding.take() {
             binding.unbind();
         }
-        widgets.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        widgets.picture.set_paintable(gdk::Paintable::NONE);
     }
 }
 
