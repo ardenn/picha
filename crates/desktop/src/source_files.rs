@@ -1,12 +1,6 @@
 //! The list of files in a source, which can be narrowed down to the new or the imported ones.
 
-use std::{
-    cell::Cell,
-    collections::HashMap,
-    path::{Path, PathBuf},
-    rc::Rc,
-    time::SystemTime,
-};
+use std::{path::Path, time::SystemTime};
 
 use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
@@ -18,68 +12,21 @@ use relm4::{
     typed_view::list::{RelmListItem, TypedListView},
 };
 
-/// Which files the list shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    All,
-    New,
-    Imported,
-}
-
-impl Filter {
-    /// The one to start with, for a source with this many new files.
-    fn initial(new: usize) -> Self {
-        if new > 0 { Self::New } else { Self::All }
-    }
-
-    /// The name of its button.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::New => "new",
-            Self::Imported => "imported",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::All, Self::New, Self::Imported]
-            .into_iter()
-            .find(|filter| filter.name() == name)
-    }
-
-    fn shows(self, is_imported: bool) -> bool {
-        match self {
-            Self::All => true,
-            Self::New => !is_imported,
-            Self::Imported => is_imported,
-        }
-    }
-}
+use crate::file_set::{FileSet, Filter};
 
 pub struct SourceFiles {
     list: TypedListView<FileRow, gtk::NoSelection>,
-    files: Vec<MediaFile>,
-    /// Whether each file has been imported. Changing one also changes its row.
-    is_imported: HashMap<PathBuf, BoolBinding>,
-    /// How many files haven't been imported.
-    new: usize,
-    /// Shared with the function that GTK calls for each file, to ask whether to show it.
-    filter: Rc<Cell<Filter>>,
+    /// The files, where done means imported.
+    files: FileSet,
 }
 
 impl SourceFiles {
     pub fn new() -> Self {
-        let filter = Rc::new(Cell::new(Filter::All));
+        let files = FileSet::new();
         let mut list = TypedListView::<FileRow, gtk::NoSelection>::new();
-        let shared = Rc::clone(&filter);
-        list.add_filter(move |row| shared.get().shows(row.is_imported.value()));
-        Self {
-            list,
-            files: Vec::new(),
-            is_imported: HashMap::new(),
-            new: 0,
-            filter,
-        }
+        let shows = files.predicate();
+        list.add_filter(move |row| shows(&row.is_imported));
+        Self { list, files }
     }
 
     pub fn view(&self) -> &gtk::ListView {
@@ -96,11 +43,11 @@ impl SourceFiles {
 
     /// How many files haven't been imported.
     pub fn new_files(&self) -> usize {
-        self.new
+        self.files.new_files()
     }
 
     pub fn filter(&self) -> Filter {
-        self.filter.get()
+        self.files.filter()
     }
 
     /// Whether no file matches the filter.
@@ -110,14 +57,13 @@ impl SourceFiles {
 
     /// Chooses which files to show. This also moves out the ones that no longer match, as nothing else does.
     pub fn set_filter(&mut self, filter: Filter) {
-        self.filter.set(filter);
-        // GTK can't tell that the answers have changed, so it has to be told to ask again.
+        self.files.set_filter(filter);
         self.list.notify_filter_changed(0);
     }
 
     /// Goes back to the filter that a source opens with.
     pub fn reset_filter(&mut self) {
-        self.set_filter(Filter::initial(self.new));
+        self.set_filter(initial_filter(self.new_files()));
     }
 
     pub fn clear(&mut self) {
@@ -126,40 +72,29 @@ impl SourceFiles {
 
     /// Shows these files instead. If they are the same ones, they keep their places, even if they no longer match.
     pub fn show(&mut self, listed: Vec<SourceFile>) {
-        let mut files = Vec::with_capacity(listed.len());
-        let mut is_imported = HashMap::with_capacity(listed.len());
-        self.new = 0;
-        for listed in listed {
-            let path = &listed.file.path;
-            // The rows on screen follow the values they already have, so those are kept.
-            let value = self.is_imported.remove(path).unwrap_or_default();
-            value.set_value(listed.is_imported);
-            is_imported.insert(path.clone(), value);
-            self.new += usize::from(!listed.is_imported);
-            files.push(listed.file);
-        }
-        self.is_imported = is_imported;
+        let listed = listed
+            .into_iter()
+            .map(|listed| (listed.file, listed.is_imported));
         // Replacing the rows would scroll back to the top, so it is only done after a change.
-        if self.files == files {
-            return;
+        if self.files.replace(listed) {
+            self.list.clear();
+            self.list
+                .extend_from_iter(self.files.iter().map(|(file, is_imported)| FileRow {
+                    file: file.clone(),
+                    is_imported: is_imported.clone(),
+                }));
         }
-        self.list.clear();
-        self.list.extend_from_iter(files.iter().map(|file| FileRow {
-            file: file.clone(),
-            is_imported: self.is_imported[&file.path].clone(),
-        }));
-        self.files = files;
     }
 
     /// Labels a file as imported. It keeps its place until a filter is chosen.
     pub fn mark_imported(&mut self, path: &Path) {
-        if let Some(is_imported) = self.is_imported.get(path)
-            && !is_imported.value()
-        {
-            is_imported.set_value(true);
-            self.new -= 1;
-        }
+        self.files.mark_done(path);
     }
+}
+
+/// The filter to start with, for a source with this many new files.
+fn initial_filter(new: usize) -> Filter {
+    if new > 0 { Filter::New } else { Filter::All }
 }
 
 /// A photo or video in the list.
@@ -283,23 +218,7 @@ mod tests {
 
     #[test]
     fn opens_at_the_new_files_if_there_are_any() {
-        assert_eq!(Filter::initial(1), Filter::New);
-        assert_eq!(Filter::initial(0), Filter::All);
-    }
-
-    #[test]
-    fn shows_the_files_that_match() {
-        let shows = |filter: Filter| (filter.shows(false), filter.shows(true));
-        assert_eq!(shows(Filter::All), (true, true));
-        assert_eq!(shows(Filter::New), (true, false));
-        assert_eq!(shows(Filter::Imported), (false, true));
-    }
-
-    #[test]
-    fn finds_a_filter_by_its_name() {
-        for filter in [Filter::All, Filter::New, Filter::Imported] {
-            assert_eq!(Filter::from_name(filter.name()), Some(filter));
-        }
-        assert_eq!(Filter::from_name("other"), None);
+        assert_eq!(initial_filter(1), Filter::New);
+        assert_eq!(initial_filter(0), Filter::All);
     }
 }

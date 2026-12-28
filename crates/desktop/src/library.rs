@@ -1,12 +1,13 @@
 //! The grid of photos in the import folder.
 
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    time::SystemTime,
 };
 
 use adw::{glib, prelude::*};
+use jiff::{ZonedDateTime, civil::Date};
 use picha_core::{ServerId, database::Database, library, media::MediaKind, scan::MediaFile};
 use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, adw,
@@ -16,7 +17,11 @@ use relm4::{
 };
 use tracing::debug;
 
-use crate::{progress::Activity, thumbnails::Thumbnails};
+use crate::{
+    file_set::{FileSet, Filter},
+    progress::Activity,
+    thumbnails::Thumbnails,
+};
 
 /// The width and height of the space for each photo, in pixels before any scaling of the screen.
 const TILE_SIZE: i32 = 140;
@@ -26,11 +31,11 @@ pub struct Library {
     folder: Option<PathBuf>,
     /// The server that the badges are about.
     server: Option<ServerId>,
-    /// `None` until a folder has been read.
-    files: Option<Vec<MediaFile>>,
+    /// The files, where done means that they are in Immich.
+    files: FileSet,
+    /// Whether a folder has been read.
+    is_loaded: bool,
     grid: TypedGridView<Tile, gtk::NoSelection>,
-    /// Whether each file is in Immich. Changing one also changes its tile.
-    badges: HashMap<PathBuf, BoolBinding>,
     thumbnails: Thumbnails,
     /// Whether a sync could be started now.
     can_sync: bool,
@@ -48,6 +53,10 @@ pub enum Input {
     },
     /// The server turns out to have this file.
     InImmich(PathBuf),
+    /// The page is about to be opened.
+    Opening,
+    /// A filter was chosen.
+    Filter(Filter),
 }
 
 #[derive(Debug)]
@@ -56,6 +65,8 @@ pub enum Output {
     Sync,
     /// Stop the sync that is running.
     Cancel,
+    /// How many files aren't in Immich has changed.
+    NotUploaded(usize),
 }
 
 #[derive(Debug)]
@@ -93,10 +104,41 @@ impl Component for Library {
                     set_subtitle: &model.subtitle(),
                 },
 
+                // A row of buttons of which one is always chosen.
+                pack_start = &adw::ToggleGroup {
+                    #[watch]
+                    set_visible: !model.files.is_empty(),
+                    add = adw::Toggle {
+                        set_name: Some(Filter::All.name()),
+                        set_label: Some("All"),
+                    },
+                    add = adw::Toggle {
+                        set_name: Some(Filter::New.name()),
+                        set_label: Some("New"),
+                    },
+                    add = adw::Toggle {
+                        set_name: Some(Filter::Done.name()),
+                        set_label: Some("Uploaded"),
+                    },
+                    // Without this, showing the filter would count as choosing it.
+                    #[watch]
+                    #[block_signal(filter_chosen)]
+                    set_active_name: Some(model.files.filter().name()),
+                    connect_active_name_notify[sender] => move |group| {
+                        let name = group.active_name();
+                        if let Some(filter) = name.and_then(|name| Filter::from_name(&name)) {
+                            sender.input(Input::Filter(filter));
+                        }
+                    } @filter_chosen,
+                },
+
                 pack_end = &gtk::Button {
-                    set_label: "Sync",
+                    #[watch]
+                    set_label: &model.sync_label(),
                     set_tooltip_text: Some("Upload what Immich doesn't have yet"),
-                    add_css_class: "suggested-action",
+                    // With nothing to upload, a sync only checks what Immich still has.
+                    #[watch]
+                    set_class_active: ("suggested-action", model.files.new_files() > 0),
                     #[watch]
                     set_visible: !model.activity.is_here(),
                     #[watch]
@@ -130,28 +172,45 @@ impl Component for Library {
 
             gtk::Box {
                 adw::StatusPage {
-                    set_icon_name: Some("image-x-generic-symbolic"),
-                    set_title: "Nothing Here Yet",
-                    set_description: Some("Photos and videos appear here once you have imported them."),
                     set_hexpand: true,
                     #[watch]
-                    set_visible: model.found_nothing(),
+                    set_visible: model.shows_nothing(),
+                    #[watch]
+                    set_icon_name: Some(model.message().icon),
+                    #[watch]
+                    set_title: model.message().title,
+                    #[watch]
+                    set_description: Some(model.message().text),
                 },
 
-                #[name = "scroller"]
-                gtk::ScrolledWindow {
-                    set_hexpand: true,
-                    set_vexpand: true,
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
                     #[watch]
-                    set_visible: !model.found_nothing(),
+                    set_visible: !model.shows_nothing(),
 
-                    // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
-                    #[local_ref]
-                    grid -> gtk::GridView {
-                        set_margin_all: 6,
-                        // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many fit,
-                        // so a higher limit uses more memory.
-                        set_max_columns: 14,
+                    // The day of the photos at the top of the grid. Changed as it scrolls.
+                    #[name = "day_label"]
+                    gtk::Label {
+                        set_xalign: 0.0,
+                        set_margin_top: 12,
+                        set_margin_start: 18,
+                        set_margin_end: 18,
+                        add_css_class: "heading",
+                    },
+
+                    #[name = "scroller"]
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
+                        #[local_ref]
+                        grid -> gtk::GridView {
+                            set_margin_all: 6,
+                            // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
+                            // fit, so a higher limit uses more memory.
+                            set_max_columns: 14,
+                        },
                     },
                 },
             },
@@ -163,12 +222,16 @@ impl Component for Library {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let files = FileSet::new();
+        let mut grid = TypedGridView::<Tile, gtk::NoSelection>::new();
+        let shows = files.predicate();
+        grid.add_filter(move |tile| shows(&tile.is_in_immich));
         let model = Library {
             folder: None,
             server: None,
-            files: None,
-            grid: TypedGridView::new(),
-            badges: HashMap::new(),
+            files,
+            is_loaded: false,
+            grid,
             thumbnails: Thumbnails::new(),
             can_sync: false,
             activity: Activity::Idle,
@@ -178,12 +241,30 @@ impl Component for Library {
         // How far the grid is scrolled.
         let adjustment = widgets.scroller.vadjustment();
         let thumbnails = model.thumbnails.clone();
-        let items = grid.model();
+        let items = model.grid.selection_model.clone();
         adjustment.connect_value_changed(move |adjustment| {
-            let count = items.as_ref().map_or(0, ListModelExt::n_items);
             let middle = adjustment.value() + adjustment.page_size() / 2.0;
-            thumbnails.set_middle(position_at(middle / adjustment.upper(), count));
+            let position = position_at(middle / adjustment.upper(), items.n_items());
+            thumbnails.set_middle(position);
         });
+
+        let items = model.grid.selection_model.clone();
+        let show_day = {
+            let adjustment = adjustment.clone();
+            let label = widgets.day_label.clone();
+            move |items: &gtk::NoSelection| {
+                let top = adjustment.value() / adjustment.upper();
+                if let Some(time) = time_at(items, position_at(top, items.n_items())) {
+                    label.set_label(&day(time, ZonedDateTime::now().date()));
+                }
+            }
+        };
+        // After a filter is chosen, the grid can have other photos at the top without being scrolled.
+        items.connect_items_changed({
+            let show_day = show_day.clone();
+            move |items, _, _, _| show_day(items)
+        });
+        adjustment.connect_value_changed(move |_| show_day(&items));
         ComponentParts { model, widgets }
     }
 
@@ -206,17 +287,19 @@ impl Component for Library {
                 });
             }
             Input::InImmich(path) => {
-                if let Some(badge) = self.badges.get(&path) {
-                    badge.set_value(true);
-                }
+                self.files.mark_done(&path);
+                self.report_not_uploaded(&sender);
             }
+            // Moves out the files that have been labelled since the filter was chosen.
+            Input::Opening => self.set_filter(self.files.filter()),
+            Input::Filter(filter) => self.set_filter(filter),
         }
     }
 
     fn update_cmd(
         &mut self,
         output: CommandOutput,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         match output {
@@ -227,6 +310,7 @@ impl Component for Library {
                 files,
             } if self.folder.as_ref() == Some(&folder) && self.server == server => {
                 self.show(&folder, files);
+                self.report_not_uploaded(&sender);
             }
             CommandOutput::Loaded { .. } => {}
         }
@@ -235,35 +319,62 @@ impl Component for Library {
 
 impl Library {
     fn show(&mut self, folder: &Path, listed: Vec<ListedFile>) {
-        let mut files = Vec::with_capacity(listed.len());
-        let mut badges = HashMap::with_capacity(listed.len());
-        for ListedFile { file, is_in_immich } in listed {
-            // The tiles on screen follow the badges they already have, so those are kept.
-            let badge = self.badges.remove(&file.path).unwrap_or_default();
-            badge.set_value(is_in_immich);
-            badges.insert(file.path.clone(), badge);
-            files.push(file);
-        }
-        self.badges = badges;
+        self.is_loaded = true;
+        let listed = listed
+            .into_iter()
+            .map(|listed| (listed.file, listed.is_in_immich));
         // Replacing the tiles would scroll back to the top, so it is only done after a change.
-        if self.files.as_ref() == Some(&files) {
+        if !self.files.replace(listed) {
             return;
         }
-        debug!("showing {} files in {}", files.len(), folder.display());
+        debug!("showing {} files in {}", self.files.len(), folder.display());
         self.grid.clear();
         let folder: Rc<Path> = folder.into();
-        self.grid.extend_from_iter(files.iter().map(|file| Tile {
-            file: file.clone(),
-            folder: Rc::clone(&folder),
-            is_in_immich: self.badges[&file.path].clone(),
-            thumbnails: self.thumbnails.clone(),
-        }));
-        self.files = Some(files);
+        self.grid
+            .extend_from_iter(self.files.iter().map(|(file, is_in_immich)| Tile {
+                file: file.clone(),
+                folder: Rc::clone(&folder),
+                is_in_immich: is_in_immich.clone(),
+                thumbnails: self.thumbnails.clone(),
+            }));
     }
 
-    /// Whether the folder has been read and has nothing in it. While it is still being read, this is `false`.
-    fn found_nothing(&self) -> bool {
-        self.files.as_ref().is_some_and(Vec::is_empty)
+    fn set_filter(&mut self, filter: Filter) {
+        self.files.set_filter(filter);
+        self.grid.notify_filter_changed(0);
+    }
+
+    fn report_not_uploaded(&self, sender: &ComponentSender<Self>) {
+        // Only fails if the window has been closed.
+        let _ = sender.output(Output::NotUploaded(self.files.new_files()));
+    }
+
+    /// Whether there is no file to show. While the folder is still being read, this is `false`.
+    fn shows_nothing(&self) -> bool {
+        self.is_loaded && self.grid.selection_model.n_items() == 0
+    }
+
+    /// What to say when there are no files to show.
+    fn message(&self) -> Message {
+        if self.files.is_empty() {
+            return Message {
+                icon: "image-x-generic-symbolic",
+                title: "Nothing Here Yet",
+                text: "Photos and videos appear here once you have imported them.",
+            };
+        }
+        match self.files.filter() {
+            Filter::Done => Message {
+                icon: "document-send-symbolic",
+                title: "Nothing Uploaded Yet",
+                text: "Files get here once they are in Immich.",
+            },
+            Filter::New | Filter::All => Message {
+                icon: "object-select-symbolic",
+                title: "Everything Is in Immich",
+                text: "As of the last sync.",
+            },
+        }
     }
 
     /// What the sync is doing, or else how many files there are.
@@ -271,12 +382,61 @@ impl Library {
         if let Some(status) = self.activity.status() {
             return status.to_owned();
         }
-        match self.files.as_deref() {
-            None | Some([]) => String::new(),
-            Some([_]) => "1 item".to_owned(),
-            Some(files) => format!("{} items", files.len()),
+        if self.files.is_empty() {
+            return String::new();
+        }
+        counts(self.files.len(), self.files.new_files())
+    }
+
+    fn sync_label(&self) -> String {
+        match self.files.new_files() {
+            0 => "Sync".to_owned(),
+            new => format!("Upload {new}"),
         }
     }
+}
+
+struct Message {
+    icon: &'static str,
+    title: &'static str,
+    text: &'static str,
+}
+
+fn counts(files: usize, new: usize) -> String {
+    let files = if files == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{files} items")
+    };
+    match new {
+        0 => format!("{files} · everything uploaded"),
+        _ => format!("{files} · {new} not uploaded"),
+    }
+}
+
+/// When the photo at this position in the grid was taken.
+fn time_at(items: &gtk::NoSelection, position: u32) -> Option<SystemTime> {
+    // Relm4 wraps each tile in an object, as GTK's lists only take those.
+    let item = items
+        .item(position)?
+        .downcast::<glib::BoxedAnyObject>()
+        .ok()?;
+    let tile = item.try_borrow::<Tile>().ok()?;
+    Some(tile.file.modified)
+}
+
+/// Writes a day as in "Saturday 11 October", with the year if it isn't this one.
+fn day(time: SystemTime, today: Date) -> String {
+    let Ok(time) = ZonedDateTime::try_from(time) else {
+        // Too far off to be real.
+        return String::new();
+    };
+    let format = if time.date().year() == today.year() {
+        "%A %-d %B"
+    } else {
+        "%A %-d %B %Y"
+    };
+    time.strftime(format).to_string()
 }
 
 /// Lists what is in `folder`, and looks up which of it is in Immich.
@@ -299,13 +459,16 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Vec<ListedFile> {
 }
 
 /// Returns the position of the item that is this far down the grid, where 0 is the top and 1 is the bottom.
+///
+/// It can be off by up to a row near the end, as a last row that isn't full takes up as much height as the others.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "clamped to between 0 and `count`"
+    reason = "between 0 and `count`"
 )]
 fn position_at(fraction: f64, count: u32) -> u32 {
-    (fraction.clamp(0.0, 1.0) * f64::from(count)) as u32
+    let position = (fraction.clamp(0.0, 1.0) * f64::from(count)) as u32;
+    position.min(count.saturating_sub(1))
 }
 
 /// A photo or video in the grid.
@@ -448,8 +611,25 @@ mod tests {
     #[test]
     fn finds_the_position_from_how_far_down_it_is() {
         assert_eq!(position_at(0.5, 100), 50);
-        assert_eq!(position_at(2.0, 100), 100);
+        assert_eq!(position_at(2.0, 100), 99);
         // Before the grid has a height.
         assert_eq!(position_at(f64::NAN, 0), 0);
+    }
+
+    #[test]
+    fn counts_items() {
+        assert_eq!(counts(1240, 52), "1240 items · 52 not uploaded");
+        assert_eq!(counts(1, 0), "1 item · everything uploaded");
+    }
+
+    #[test]
+    fn only_gives_the_year_when_it_is_another() {
+        let time = SystemTime::now();
+        let taken = ZonedDateTime::try_from(time).unwrap();
+        let year = taken.date().year();
+        let this_year = day(time, taken.date());
+        assert!(!this_year.contains(&year.to_string()));
+        let later = jiff::civil::date(year + 1, 1, 1);
+        assert_eq!(day(time, later), format!("{this_year} {year}"));
     }
 }

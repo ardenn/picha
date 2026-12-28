@@ -70,7 +70,7 @@ impl Message {
         }
         if self.offers_review {
             toast.set_button_label(Some("Review"));
-            toast.connect_button_clicked(|_| WINDOW.sender().emit(Input::ShowLibrary));
+            toast.connect_button_clicked(|_| WINDOW.sender().emit(Input::Review));
         }
         toast
     }

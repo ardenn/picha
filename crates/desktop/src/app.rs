@@ -22,6 +22,7 @@ use tracing::{debug, warn};
 
 use crate::{
     add_source::{self, AddSource},
+    file_set::Filter,
     folder_chooser::choose_folder,
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
@@ -59,6 +60,8 @@ pub struct App {
     page: Page,
     /// What the pages were last told.
     page_state: PageState,
+    /// How many files in the library aren't in Immich, as far as is known.
+    not_uploaded: usize,
     /// The dialog that was opened last. It stops working if this is dropped.
     add_source: Option<Controller<AddSource>>,
     /// As with `add_source`.
@@ -197,6 +200,10 @@ pub enum Input {
     /// The window came to the front, and a card may have been put in or taken out since.
     Focused,
     ShowLibrary,
+    /// Shows what is new in the library.
+    Review,
+    /// How many files in the library aren't in Immich.
+    NotUploaded(usize),
     /// Shows the source at this position in the list.
     ShowSource(i32),
     ChooseSource,
@@ -387,6 +394,18 @@ impl Component for App {
                                                 },
                                                 gtk::Label {
                                                     set_label: "Library",
+                                                    set_xalign: 0.0,
+                                                    set_hexpand: true,
+                                                },
+                                                gtk::Label {
+                                                    set_tooltip_text: Some("Not Uploaded"),
+                                                    add_css_class: "caption",
+                                                    add_css_class: "dim-label",
+                                                    add_css_class: "numeric",
+                                                    #[watch]
+                                                    set_label: &model.not_uploaded.to_string(),
+                                                    #[watch]
+                                                    set_visible: model.not_uploaded > 0,
                                                 },
                                             },
                                         },
@@ -504,17 +523,20 @@ impl Component for App {
                 .forward(sender.input_sender(), |output| match output {
                     library::Output::Sync => Input::Sync,
                     library::Output::Cancel => Input::Cancel,
+                    library::Output::NotUploaded(count) => Input::NotUploaded(count),
                 }),
             source_page: SourcePage::builder().launch(()).forward(
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source) => Input::Import(source),
                     source_page::Output::Cancel => Input::Cancel,
+                    source_page::Output::Review => Input::Review,
                 },
             ),
             pages_list: gtk::ListBox::default(),
             page: Page::Library,
             page_state: PageState::default(),
+            not_uploaded: 0,
             add_source: None,
             preferences: None,
             preferences_action: add_preferences_action(&root, &sender),
@@ -563,6 +585,11 @@ impl Component for App {
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
             Input::ShowLibrary => self.show_page(Page::Library),
+            Input::Review => {
+                self.show_page(Page::Library);
+                self.library.emit(library::Input::Filter(Filter::New));
+            }
+            Input::NotUploaded(count) => self.not_uploaded = count,
             Input::ShowSource(index) => {
                 let row = usize::try_from(index)
                     .ok()
@@ -668,8 +695,15 @@ impl Component for App {
                 self.load_library();
                 self.source_page.emit(source_page::Input::Reload);
                 self.count_new_files(&sender);
+                let is_open = matches!(
+                    (&self.job, &self.page),
+                    (Some(Job::Import(from)), Page::Source(open)) if from == open
+                );
                 let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
                 let imported = result.as_ref().map_or(0, |summary| summary.imported);
+                if is_open {
+                    self.source_page.emit(source_page::Input::Ended(imported));
+                }
                 let outcome = Outcome::from(result);
                 if !has_failures {
                     let text = match (&outcome, imported) {
@@ -679,7 +713,8 @@ impl Component for App {
                         (_, 0) => "Nothing new to import".to_owned(),
                         _ => format!("{imported} imported"),
                     };
-                    if imported > 0 && self.page != Page::Library {
+                    // The library shows the new files, and the page of the source has its own button for them.
+                    if imported > 0 && self.page != Page::Library && !is_open {
                         toast::show_with_review(text);
                     } else {
                         toast::show(text);
@@ -786,8 +821,9 @@ impl App {
 
     fn show_page(&mut self, page: Page) {
         if self.page != page {
-            if matches!(page, Page::Source(_)) {
-                self.source_page.emit(source_page::Input::Opening);
+            match page {
+                Page::Library => self.library.emit(library::Input::Opening),
+                Page::Source(_) => self.source_page.emit(source_page::Input::Opening),
             }
             self.page = page;
             self.select_page();

@@ -10,10 +10,7 @@ use picha_core::{
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use crate::{
-    progress::Activity,
-    source_files::{Filter, SourceFiles},
-    sources::SourceRow,
-    toast,
+    file_set::Filter, progress::Activity, source_files::SourceFiles, sources::SourceRow, toast,
 };
 
 pub struct SourcePage {
@@ -25,6 +22,8 @@ pub struct SourcePage {
     files: SourceFiles,
     /// Whether `files` has been filled since the page was opened.
     is_loaded: bool,
+    /// How many files the import that ended while the page was open has brought in, until something else is done.
+    to_review: usize,
 }
 
 #[derive(Debug)]
@@ -40,6 +39,8 @@ pub enum Input {
     Reload,
     /// This file has been imported, or had been already.
     Imported(PathBuf),
+    /// An import from this source has ended, and brought in this many files.
+    Ended(usize),
     /// A filter was chosen.
     Filter(Filter),
     /// The button was clicked.
@@ -52,6 +53,8 @@ pub enum Output {
     Import(Source),
     /// Stop the import that is running.
     Cancel,
+    /// Show the new files in the library.
+    Review,
 }
 
 #[derive(Debug)]
@@ -97,7 +100,7 @@ impl Component for SourcePage {
                         set_label: Some("New"),
                     },
                     add = adw::Toggle {
-                        set_name: Some(Filter::Imported.name()),
+                        set_name: Some(Filter::Done.name()),
                         set_label: Some("Imported"),
                     },
                     // Without this, showing the filter would count as choosing it.
@@ -117,10 +120,23 @@ impl Component for SourcePage {
                     set_label: &model.import_label(),
                     add_css_class: "suggested-action",
                     #[watch]
-                    set_visible: !model.activity.is_here(),
+                    set_visible: !model.activity.is_here() && model.to_review == 0,
                     #[watch]
                     set_sensitive: model.can_import(),
                     connect_clicked => Input::Import,
+                },
+
+                pack_end = &gtk::Button {
+                    set_tooltip_text: Some("Show the new files in the library"),
+                    add_css_class: "suggested-action",
+                    #[watch]
+                    set_label: &format!("Review {}", model.to_review),
+                    #[watch]
+                    set_visible: !model.activity.is_here() && model.to_review > 0,
+                    connect_clicked[sender] => move |_| {
+                        // Only fails if the window has been closed.
+                        let _ = sender.output(Output::Review);
+                    },
                 },
 
                 pack_end = &gtk::Button {
@@ -205,6 +221,7 @@ impl Component for SourcePage {
             activity: Activity::Idle,
             files: SourceFiles::new(),
             is_loaded: false,
+            to_review: 0,
         };
         let list = model.files.view();
         let widgets = view_output!();
@@ -216,6 +233,7 @@ impl Component for SourcePage {
             Input::Opening => {
                 self.row = None;
                 self.is_loaded = false;
+                self.to_review = 0;
                 self.files.clear();
             }
             Input::Show {
@@ -227,12 +245,16 @@ impl Component for SourcePage {
                 self.row = Some(row);
                 self.import_folder = import_folder;
                 self.activity = activity;
+                if self.activity.is_here() {
+                    self.to_review = 0;
+                }
                 if !was_available {
                     self.load(&sender);
                 }
             }
             Input::Reload => self.load(&sender),
             Input::Imported(path) => self.files.mark_imported(&path),
+            Input::Ended(imported) => self.to_review = imported,
             Input::Filter(filter) => self.files.set_filter(filter),
             Input::Import => {
                 if let Some(row) = &self.row {
@@ -357,7 +379,7 @@ impl SourcePage {
             };
         }
         match self.files.filter() {
-            Filter::Imported => Message {
+            Filter::Done => Message {
                 icon: "folder-download-symbolic",
                 title: "Nothing Imported Yet",
                 text: "Files get here once you import them.",
