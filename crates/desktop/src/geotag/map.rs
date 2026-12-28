@@ -230,7 +230,7 @@ impl PhotoMap {
 
     /// Moves the map so that all of these are visible.
     pub fn fit(&self, positions: &[Position]) {
-        fit(&self.map, positions);
+        fit(&self.map, positions, STREETS);
     }
 
     /// Moves the map to a place, unless it is already visible.
@@ -251,6 +251,11 @@ impl PhotoMap {
     }
 }
 
+/// The zoom level that shows a few streets around a place.
+const STREETS: f64 = 16.0;
+/// The closest that `OpenStreetMap` has tiles for, which shows a few buildings.
+pub const BUILDINGS: f64 = 19.0;
+
 /// Makes a map of the whole world, without a scale.
 pub fn new_map() -> shumate::SimpleMap {
     // The usage policy of OpenStreetMap asks programs to say which one they are.
@@ -265,8 +270,8 @@ pub fn new_map() -> shumate::SimpleMap {
     widget
 }
 
-/// Moves a map so that all of these are visible.
-pub fn fit(map: &shumate::Map, positions: &[Position]) {
+/// Moves a map so that all of these are visible, but zooms in no further than `closest`.
+pub fn fit(map: &shumate::Map, positions: &[Position], closest: f64) {
     let (Some((south_west, north_east)), Some(viewport)) = (bounds(positions), map.viewport())
     else {
         return;
@@ -280,7 +285,8 @@ pub fn fit(map: &shumate::Map, positions: &[Position]) {
         }
     };
     let (width, height) = (size(map.width(), 600.0), size(map.height(), 600.0));
-    viewport.set_zoom_level(zoom_for(south_west, north_east, width, height));
+    let zoom = zoom_for(south_west, north_east, width, height).min(closest);
+    viewport.set_zoom_level(zoom);
     map.center_on(
         f64::midpoint(south_west.latitude, north_east.latitude),
         f64::midpoint(south_west.longitude, north_east.longitude),
@@ -353,7 +359,9 @@ fn zoom_for(south_west: Position, north_east: Position, width: f64, height: f64)
     let up =
         (north_east.latitude - south_west.latitude) / (360.0 * middle.to_radians().cos().max(0.05));
     let level = |pixels: f64, share: f64| (0.8 * pixels / (TILE * share)).log2();
-    level(width, across).min(level(height, up)).clamp(2.0, 16.0)
+    level(width, across)
+        .min(level(height, up))
+        .clamp(2.0, BUILDINGS)
 }
 
 #[cfg(test)]
@@ -396,7 +404,7 @@ mod tests {
         assert!((8.0..9.0).contains(&zoom), "{zoom}");
         // A single place isn't enlarged for ever.
         let zoom = zoom_for(low, low, 600.0, 600.0);
-        assert!((zoom - 16.0).abs() < 0.01, "{zoom}");
+        assert!((zoom - BUILDINGS).abs() < 0.01, "{zoom}");
         assert_eq!(bounds(&[]), None);
     }
 }

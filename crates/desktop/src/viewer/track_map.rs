@@ -11,7 +11,7 @@ use picha_telemetry::GpsPoint;
 use relm4::{adw, gtk};
 use shumate::prelude::*;
 
-use crate::geotag::map::{fit, is_click, new_map};
+use crate::geotag::map::{BUILDINGS, fit, is_click, new_map};
 
 /// The most points of the track to draw.
 const MAX_NODES: usize = 1500;
@@ -111,7 +111,8 @@ impl TrackMap {
             if map.width() == 0 {
                 return glib::ControlFlow::Continue;
             }
-            fit(map, &positions);
+            // Many videos stay within a few metres.
+            fit(map, &positions, BUILDINGS);
             glib::ControlFlow::Break
         });
         if !points.is_empty() {
