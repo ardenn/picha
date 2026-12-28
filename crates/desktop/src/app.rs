@@ -17,6 +17,7 @@ use picha_core::{
     exiftool::Exiftool,
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
+    overlay::{self, Overlay, OverlayError},
     still::{self, Still, StillError},
     sync::{self, Controls, Records, SyncError, SyncEvent, Unlocated, sync},
 };
@@ -36,7 +37,7 @@ use crate::{
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
     preferences::{self, Preferences, Settings},
-    progress::{Activity, FIRST_STATUS, capitalised},
+    progress::{self, Activity, FIRST_STATUS, capitalised},
     server_form::{self, ServerForm},
     source_page::{self, After, SourcePage},
     sources::{self, SourceRow},
@@ -113,6 +114,8 @@ pub struct App {
     awake_cookie: Option<u32>,
     /// Whether closing the window needs a question first. Shared with the handler that decides that.
     asks_to_close: Rc<Cell<bool>>,
+    /// Whether to close the window once the job has stopped.
+    closes_after_job: bool,
     /// What the job that is running last said about itself.
     status: String,
     percent: u8,
@@ -158,6 +161,8 @@ pub enum Job {
     },
     /// Changing metadata.
     Edit,
+    /// Making a copy of this video with its telemetry on top.
+    Overlay(PathBuf),
 }
 
 impl Job {
@@ -186,7 +191,7 @@ impl Job {
                     && (unlocated == other_unlocated || *unlocated == Unlocated::Upload)
             }
             // Two changes needn't be about the same files.
-            (Self::Edit, _) => false,
+            (Self::Edit | Self::Overlay(_), _) => false,
             _ => self == other,
         }
     }
@@ -338,6 +343,8 @@ pub enum Input {
     CloseViewer,
     /// Save a frame of a video in the library.
     SaveStill(Still),
+    /// Make a copy of a video with its telemetry on top.
+    SaveOverlay(Overlay),
     /// Move these photos, which were saved from videos, to the trash.
     TrashFrames(Vec<PathBuf>),
     /// Whether the window fills the screen has changed.
@@ -375,6 +382,10 @@ pub enum CommandOutput {
         /// What was done, if it wasn't itself to undo something.
         description: Option<String>,
     },
+    /// How much of a copy with telemetry has been made, from 0 to 1.
+    OverlayProgress(f64),
+    /// The copy was saved in this file, or not.
+    OverlayEnded(PathBuf, Result<(), OverlayError>),
     /// These photos are in the trash now.
     FramesTrashed(Vec<PathBuf>),
     /// A frame of a video was saved as this photo.
@@ -736,6 +747,7 @@ impl Component for App {
             keep_awake: false,
             awake_cookie: None,
             asks_to_close: Rc::default(),
+            closes_after_job: false,
             status: String::new(),
             percent: 0,
             toasts: adw::ToastOverlay::new(),
@@ -772,12 +784,11 @@ impl Component for App {
                     self.look_up_server(&sender);
                 }
             }
-            Input::AskToClose => ask_to_close(&sender, root),
-            Input::Close => {
-                self.cancel.cancel();
-                self.asks_to_close.set(false);
-                root.close();
+            Input::AskToClose => {
+                let is_export = matches!(self.job, Some(Job::Overlay(_)));
+                ask_to_close(is_export, &sender, root);
             }
+            Input::Close => self.close(root),
             Input::Focused => {
                 relm4::main_application().withdraw_notification(UPLOAD_NOTIFICATION);
                 load_sources(&sender);
@@ -851,6 +862,7 @@ impl Component for App {
             Input::CloseGeotag => self.close_geotag(),
             Input::View(files) => self.open_viewer(files, &sender),
             Input::SaveStill(still) => self.save_still(still, &sender),
+            Input::SaveOverlay(overlay) => self.start_overlay(overlay, &sender),
             Input::TrashFrames(photos) => self.trash_frames(photos, &sender),
             Input::CloseViewer => self.go_back_from_viewer(),
             Input::Fullscreen(is_fullscreen) => self.set_fullscreen(is_fullscreen),
@@ -944,6 +956,19 @@ impl Component for App {
                 toast::show("This frame is already in the library");
             }
             CommandOutput::StillSaved(Err(error)) => toast::show_error(error),
+            CommandOutput::OverlayProgress(done) => {
+                self.tell_running_job(job_row::Input::Overlay(done));
+            }
+            CommandOutput::OverlayEnded(copy, result) => {
+                if result.is_ok() {
+                    toast::show(format!("Saved {}", progress::name(&copy)));
+                }
+                let has_failed = !matches!(result, Ok(()) | Err(OverlayError::Cancelled));
+                self.end_job(Outcome::from(result), has_failed);
+                if self.closes_after_job {
+                    root.close();
+                }
+            }
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
             CommandOutput::EditEnded {
                 result,
@@ -1258,6 +1283,7 @@ impl App {
             .forward(sender.input_sender(), |output| match output {
                 viewer::Output::Close => Input::CloseViewer,
                 viewer::Output::Save(still) => Input::SaveStill(still),
+                viewer::Output::SaveOverlay(overlay) => Input::SaveOverlay(overlay),
                 viewer::Output::UseTrack(video) => Input::OpenTracks(vec![video]),
             });
         viewer.emit(viewer::Input::Fullscreen(self.is_fullscreen));
@@ -1354,8 +1380,9 @@ impl App {
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
         let is_upload = matches!(job, Some(Job::Sync { .. }));
-        self.asks_to_close.set(is_upload);
-        self.stay_awake(is_upload && self.keep_awake);
+        let is_export = matches!(job, Some(Job::Overlay(_)));
+        self.asks_to_close.set(is_upload || is_export);
+        self.stay_awake(is_export || (is_upload && self.keep_awake));
         self.job = job;
         self.percent = 0;
         FIRST_STATUS.clone_into(&mut self.status);
@@ -1388,12 +1415,24 @@ impl App {
             let cookie = application.inhibit(
                 application.active_window().as_ref(),
                 gtk::ApplicationInhibitFlags::SUSPEND,
-                Some("Uploading photos and videos"),
+                Some("Uploading or exporting"),
             );
             // 0 means that the desktop can't do this.
             self.awake_cookie = (cookie != 0).then_some(cookie);
         } else if !is_needed && let Some(cookie) = self.awake_cookie.take() {
             application.uninhibit(cookie);
+        }
+    }
+
+    /// Closes the window, whatever is running.
+    fn close(&mut self, window: &adw::ApplicationWindow) {
+        self.stop_job();
+        if matches!(self.job, Some(Job::Overlay(_))) {
+            // The unfinished copy, which can be huge, has to be deleted first.
+            self.closes_after_job = true;
+        } else {
+            self.asks_to_close.set(false);
+            window.close();
         }
     }
 
@@ -1574,7 +1613,7 @@ impl App {
                         .any(|row| row.is_available && row.source.folder == *folder)
             }
             Job::Sync { server, .. } => self.can_sync() && self.server_id.as_ref() == Some(server),
-            Job::Edit => false,
+            Job::Edit | Job::Overlay(_) => false,
         }
     }
 
@@ -1598,7 +1637,7 @@ impl App {
             Job::Sync {
                 unlocated, only, ..
             } => self.start_sync(unlocated, only, sender),
-            Job::Edit => {}
+            Job::Edit | Job::Overlay(_) => {}
         }
     }
 
@@ -1681,6 +1720,33 @@ impl App {
             shutdown
                 .register(run_sync(client, id, folder, options, controls, output))
                 .drop_on_shutdown()
+        });
+    }
+
+    /// Makes a copy of a video in the background, which reports back through `update_cmd`.
+    fn start_overlay(&mut self, overlay: Overlay, sender: &ComponentSender<Self>) {
+        if self.job.is_some() {
+            toast::show("Wait until the other job is done, then try again");
+            return;
+        }
+        let folder = self.import_folder.as_deref();
+        if folder.is_some_and(|folder| overlay.copy.starts_with(folder)) {
+            toast::show("Choose a folder outside the import folder, or the copy would be uploaded");
+            return;
+        }
+        let video = overlay.video.clone();
+        self.start_job(
+            Job::Overlay(video.clone()),
+            job_row::Kind::Overlay(video),
+            sender,
+        );
+        let (exiftool, cancel) = (self.exiftool.clone(), self.cancel.clone());
+        sender.command(move |output, _| async move {
+            let copy = overlay.copy.clone();
+            let events = output.clone();
+            let on_progress = move |done| events.emit(CommandOutput::OverlayProgress(done));
+            let result = overlay::save(&exiftool, overlay, on_progress, cancel).await;
+            output.emit(CommandOutput::OverlayEnded(copy, result));
         });
     }
 
@@ -1818,14 +1884,24 @@ fn hold_closing(
     });
 }
 
-/// Asks whether to close the window while files are being uploaded.
-fn ask_to_close(sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
+/// Asks whether to close the window while files are being uploaded, or while a video is being exported.
+fn ask_to_close(is_export: bool, sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
+    let (title, text, stay) = if is_export {
+        (
+            "Stop Exporting?",
+            "The video isn't finished, and what there is of it will be deleted.",
+            "Keep Exporting",
+        )
+    } else {
+        (
+            "Stop Uploading?",
+            "Files that aren't finished will be uploaded from the start next time.",
+            "Keep Uploading",
+        )
+    };
     // A short question with a button for each answer.
-    let question = adw::AlertDialog::new(
-        Some("Stop Uploading?"),
-        Some("Files that aren't finished will be uploaded from the start next time."),
-    );
-    question.add_responses(&[("stay", "Keep Uploading"), ("close", "Stop and Quit")]);
+    let question = adw::AlertDialog::new(Some(title), Some(text));
+    question.add_responses(&[("stay", stay), ("close", "Stop and Quit")]);
     question.set_response_appearance("close", adw::ResponseAppearance::Destructive);
     question.set_default_response(Some("stay"));
     question.set_close_response("stay");

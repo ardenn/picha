@@ -12,6 +12,7 @@ use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
+    overlay::OverlayError,
     sync::{self, SyncError, SyncEvent},
 };
 use relm4::{
@@ -21,7 +22,7 @@ use relm4::{
 use tracing::{info, warn};
 
 use self::files::{FailureRow, Retries, Retry, SendingRow, WaitingRow, file_icon};
-use crate::progress::Progress;
+use crate::progress::{self, Progress};
 
 /// Every row is a set of widgets that stays in memory, and a card that is pulled out can fail thousands of files.
 const MAX_FAILURE_ROWS: usize = 100;
@@ -35,6 +36,8 @@ pub enum Kind {
     Sync(String),
     /// A change to metadata, with this description.
     Edit(String),
+    /// A copy of the video with this path, with its telemetry on top.
+    Overlay(PathBuf),
 }
 
 impl Kind {
@@ -45,6 +48,8 @@ impl Kind {
             (Self::Sync(server), true) => format!("Uploading to {server}"),
             (Self::Sync(server), false) => format!("Upload to {server}"),
             (Self::Edit(description), _) => description.clone(),
+            (Self::Overlay(video), true) => format!("Exporting {}", progress::name(video)),
+            (Self::Overlay(video), false) => format!("Export of {}", progress::name(video)),
         }
     }
 
@@ -54,12 +59,14 @@ impl Kind {
             Self::Import(_) => "imported",
             Self::Sync(_) => "uploaded",
             Self::Edit(_) => "changed",
+            Self::Overlay(_) => "saved",
         }
     }
 
-    /// Whether it makes sense to do it again. A change to metadata has to be worked out and reviewed anew.
+    /// Whether it makes sense to do it again. A change to metadata has to be worked out and reviewed anew, and for an
+    /// export the user chooses a file.
     fn can_repeat(&self) -> bool {
-        !matches!(self, Self::Edit(_))
+        !matches!(self, Self::Edit(_) | Self::Overlay(_))
     }
 }
 
@@ -82,6 +89,7 @@ pub struct JobRow {
     time_left: Option<String>,
     /// Sends `Input::Tick` every second while an upload is running.
     clock: Option<glib::SourceId>,
+    started: Instant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,11 +151,23 @@ impl From<Result<edit::Summary, EditError>> for Outcome {
     }
 }
 
+impl From<Result<(), OverlayError>> for Outcome {
+    fn from(result: Result<(), OverlayError>) -> Self {
+        match result {
+            Ok(()) => Self::Completed,
+            Err(OverlayError::Cancelled) => Self::Cancelled,
+            Err(error) => Self::failed(error),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Input {
     Import(ImportEvent),
     Sync(SyncEvent),
     Edit(EditEvent),
+    /// How much of a video has been made, from 0 to 1.
+    Overlay(f64),
     /// The job has been told to stop.
     Stopping,
     Ended(Outcome),
@@ -497,6 +517,7 @@ impl Component for JobRow {
             speed: None,
             time_left: None,
             clock,
+            started: Instant::now(),
         };
         info!("{}", model.title());
         let failures = model.failures.widget();
@@ -526,6 +547,13 @@ impl Component for JobRow {
                 }
                 self.advance(&sender, |progress| progress.apply_edit(event));
             }
+            Input::Overlay(made) => {
+                if let Kind::Overlay(video) = &self.kind {
+                    let video = video.clone();
+                    self.advance(&sender, |progress| progress.apply_overlay(&video, made));
+                    self.time_left = rest(self.started.elapsed(), made).map(time_left);
+                }
+            }
             Input::Stopping => {
                 // The job may have ended just before the click arrived.
                 if self.state == State::Running {
@@ -533,6 +561,9 @@ impl Component for JobRow {
                 }
             }
             Input::Ended(outcome) => {
+                if matches!(self.kind, Kind::Overlay(_)) && outcome == Outcome::Completed {
+                    self.progress.finish_overlay();
+                }
                 info!(
                     "{}: {outcome:?}, {}",
                     self.title(),
@@ -821,7 +852,15 @@ impl JobRow {
     }
 }
 
-/// Says how long an upload will take, as roughly as it is known.
+/// How long the rest of a job will take that has done this much, from 0 to 1. `None` until there is enough to go by.
+fn rest(elapsed: Duration, done: f64) -> Option<Duration> {
+    if elapsed < Duration::from_secs(3) || done < 0.01 {
+        return None;
+    }
+    Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - done) / done).ok()
+}
+
+/// Says how long a job will take, as roughly as it is known.
 fn time_left(left: Duration) -> String {
     let minutes = (left.as_secs() + 30) / 60;
     match minutes {
@@ -845,6 +884,14 @@ mod tests {
             ..summary
         };
         assert_eq!(Outcome::from(Ok(summary)), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn works_out_the_rest_from_what_is_done() {
+        let rest = |seconds, done| rest(Duration::from_secs(seconds), done);
+        assert_eq!(rest(20, 0.25), Some(Duration::from_secs(60)));
+        assert_eq!(rest(1, 0.25), None);
+        assert_eq!(rest(20, 0.0), None);
     }
 
     #[test]

@@ -62,7 +62,17 @@ pub async fn save_overlay(video: PathBuf, copy: PathBuf) -> anyhow::Result<()> {
         let _ = write!(output, "\rMaking the copy: {:.0}%", done * 100.0);
         let _ = output.flush();
     };
-    let result = overlay::save(&exiftool, overlay, on_progress, CancellationToken::new()).await;
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            // Stopping at once would leave an unfinished copy behind, which can be huge.
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        }
+    });
+    let result = overlay::save(&exiftool, overlay, on_progress, cancel).await;
     eprintln!();
     result.context("could not save the video with its telemetry")?;
     println!("Saved {}", copy.display());

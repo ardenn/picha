@@ -1,6 +1,7 @@
 //! The page that shows one photo or video at a time, in place of the page it was opened from.
 
 mod chart;
+mod export_video;
 mod follow;
 mod route;
 mod telemetry;
@@ -17,7 +18,7 @@ use std::{
 
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::civil::DateTime;
-use picha_core::{local_time, media::MediaKind, scan::MediaFile, still::Still};
+use picha_core::{local_time, media::MediaKind, overlay::Overlay, scan::MediaFile, still::Still};
 use picha_telemetry::mp4::{Mp4Error, find_packets};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -26,7 +27,7 @@ use relm4::{
 use tracing::warn;
 
 pub use self::video::Speed;
-use self::{telemetry::Telemetry, video::Video};
+use self::{export_video::ExportVideo, telemetry::Telemetry, video::Video};
 use crate::details::load_preview;
 
 /// The longest side of a photo, in pixels, if the size of the screen isn't known.
@@ -65,6 +66,8 @@ pub struct Viewer {
     has_telemetry: bool,
     /// Whether the user wants to see the map and charts, for each video that has them.
     wants_map: bool,
+    /// The dialog that was opened last. It stops working if this is dropped.
+    export: Option<Controller<ExportVideo>>,
 }
 
 /// The files to go through, and which one to start with.
@@ -127,6 +130,8 @@ pub enum Input {
     ToggleMap,
     /// Let the user save the track of the video.
     Export,
+    /// Let the user save a copy of the video with its telemetry on top.
+    ExportVideo,
     /// The user wants to add locations to photos from this video.
     UseTrack,
     /// Sent by the component with the map and charts.
@@ -141,6 +146,8 @@ pub enum Output {
     Close,
     /// Save a frame of a video as a photo.
     Save(Still),
+    /// Make a copy of a video with its telemetry on top.
+    SaveOverlay(Overlay),
     /// Add locations to photos from the track of this video.
     UseTrack(PathBuf),
 }
@@ -230,12 +237,12 @@ impl Component for Viewer {
                     connect_clicked => Input::UseTrack,
                 },
 
-                pack_end = &gtk::Button {
-                    set_label: "Export…",
-                    set_tooltip_text: Some("Save the Track as GPX, CSV or GeoJSON"),
+                // A button that opens a menu.
+                pack_end = &gtk::MenuButton {
+                    set_label: "Export",
+                    set_menu_model: Some(&export_menu),
                     #[watch]
                     set_visible: model.shows_map(),
-                    connect_clicked => Input::Export,
                 },
             },
 
@@ -373,6 +380,7 @@ impl Component for Viewer {
             format: None,
             telemetry: None,
             has_telemetry: false,
+            export: None,
             wants_map,
         };
         if model.files.iter().any(|file| file.kind == MediaKind::Video) {
@@ -387,6 +395,10 @@ impl Component for Viewer {
             root.add_bottom_bar(telemetry.widget());
             model.telemetry = Some(telemetry);
         }
+        let export_menu = gio::Menu::new();
+        export_menu.append(Some("Track…"), Some("viewer.export-track"));
+        export_menu.append(Some("Video with Telemetry…"), Some("viewer.export-video"));
+        root.insert_action_group("viewer", Some(&export_actions(&sender)));
         let widgets = view_output!();
         if let Some(video) = &model.video {
             widgets.screen.set_child(Some(video.model().surface()));
@@ -477,6 +489,7 @@ impl Component for Viewer {
                     telemetry.emit(telemetry::Input::Export);
                 }
             }
+            Input::ExportVideo => self.open_export(&sender, root),
             Input::UseTrack => {
                 let _ = sender.output(Output::UseTrack(self.file().path.clone()));
             }
@@ -581,6 +594,25 @@ impl Viewer {
         }
     }
 
+    /// Opens the dialog to save a copy of the video with its telemetry on top.
+    fn open_export(&mut self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
+        let Some(telemetry) = &self.telemetry else {
+            return;
+        };
+        // Otherwise it would go on behind the dialog.
+        if let Some(video) = &self.video {
+            video.emit(video::Input::Pause);
+        }
+        let dialog = ExportVideo::builder()
+            .launch(export_video::Init {
+                video: self.file().path.clone(),
+                position: telemetry.model().position(),
+            })
+            .forward(sender.output_sender(), Output::SaveOverlay);
+        dialog.widget().present(Some(root));
+        self.export = Some(dialog);
+    }
+
     /// Shows or hides the parts with telemetry. On a full screen, only the values on top of the video stay.
     fn arrange(&self) {
         if let Some(telemetry) = &self.telemetry {
@@ -666,6 +698,20 @@ impl Viewer {
             None => position,
         }
     }
+}
+
+/// What the menu for exporting does.
+fn export_actions(sender: &ComponentSender<Viewer>) -> gio::SimpleActionGroup {
+    let actions = gio::SimpleActionGroup::new();
+    let track: fn() -> Input = || Input::Export;
+    let video: fn() -> Input = || Input::ExportVideo;
+    for (name, input) in [("export-track", track), ("export-video", video)] {
+        let action = gio::SimpleAction::new(name, None);
+        let sender = sender.clone();
+        action.connect_activate(move |_, _| sender.input(input()));
+        actions.add_action(&action);
+    }
+    actions
 }
 
 /// Looks only at the index of the video, which is quick even for a large one.

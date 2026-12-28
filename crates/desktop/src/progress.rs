@@ -42,6 +42,8 @@ pub struct Progress {
     is_total_known: bool,
     /// How much was uploaded, in bytes. `None` for other jobs, and until the files have been checked.
     pub transfer: Option<Transfer>,
+    /// How much of a video has been made, from 0 to 1. `None` for other jobs.
+    made: Option<f64>,
     /// Files that will be uploaded once more after a wait.
     pub waiting: Vec<Waiting>,
     is_paused: bool,
@@ -312,6 +314,21 @@ impl Progress {
         }
     }
 
+    /// This much of the copy of a video is done, from 0 to 1.
+    pub fn apply_overlay(&mut self, video: &Path, made: f64) {
+        self.files = 1;
+        self.file = name(video);
+        self.made = Some(made);
+        self.status = format!("{:.0}% done", (made * 100.0).floor());
+    }
+
+    /// The copy of a video is there.
+    pub fn finish_overlay(&mut self) {
+        self.succeeded = 1;
+        self.processed = 1;
+        self.made = Some(1.0);
+    }
+
     fn found(&mut self, files: usize, check_share: f64) {
         self.to_check = files;
         self.files = files;
@@ -368,6 +385,9 @@ impl Progress {
 
     /// From 0 to 1. Checking the files is the first part, and dealing with them the rest.
     pub fn fraction(&self) -> f64 {
+        if let Some(made) = self.made {
+            return made;
+        }
         if self.to_check == 0 {
             return 0.0;
         }
@@ -423,6 +443,17 @@ mod tests {
     use picha_core::{edit::Original, immich::ImmichError, sync::FileError};
 
     use super::*;
+
+    #[test]
+    fn shows_how_much_of_a_video_is_made() {
+        let mut progress = Progress::new();
+        progress.apply_overlay(Path::new("GoPro/GX010155.MP4"), 0.439);
+        assert_eq!(progress.percent(), 43);
+        assert_eq!(progress.status, "43% done");
+        assert_eq!(progress.file, "GX010155.MP4");
+        progress.finish_overlay();
+        assert_eq!(progress.outcome("saved"), "1 saved");
+    }
 
     fn after(events: impl IntoIterator<Item = SyncEvent>) -> Progress {
         let mut progress = Progress::default();

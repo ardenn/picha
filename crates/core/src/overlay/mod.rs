@@ -12,7 +12,7 @@ use std::{
 };
 
 use gst::prelude::*;
-use image::metadata::Orientation;
+use image::{RgbImage, imageops::FilterType, metadata::Orientation};
 use jiff::SignedDuration;
 use picha_telemetry::Recording;
 use tempfile::TempPath;
@@ -212,6 +212,69 @@ fn tags(video: &Metadata) -> Vec<String> {
         tags.push(format!("-{VIDEO_LOCATION}={location}"));
     }
     tags
+}
+
+/// A frame of a video, to show what its copy will look like.
+#[derive(Debug)]
+pub struct Preview {
+    frame: RgbImage,
+    ride: Ride,
+    /// In seconds.
+    time: f64,
+}
+
+impl Preview {
+    /// Reads the frame that is shown at `position`, with its longest side at most `side` pixels.
+    ///
+    /// This decodes video, so it must not run on a thread that has to stay responsive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the video can't be read, or has no GPS track.
+    pub fn open(video: &Path, position: Duration, side: u32) -> Result<Self, OverlayError> {
+        let ride = Ride::new(&Recording::open(video)?.stretches()).ok_or(OverlayError::NoTrack)?;
+        // At the very end, there is no frame.
+        let frame = frame::exact(video, position).or_else(|_| frame::early(video, side))?;
+        let frame = if frame.width().max(frame.height()) > side {
+            frame.resize(side, side, FilterType::Triangle)
+        } else {
+            frame
+        };
+        Ok(Self {
+            frame: frame.into_rgb8(),
+            ride,
+            time: position.as_secs_f64(),
+        })
+    }
+
+    /// Draws the telemetry on the frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there isn't enough memory.
+    pub fn draw(&self, colours: Colours) -> Result<RgbImage, OverlayError> {
+        let failed = |_| OverlayError::Make("the preview is too large".to_owned());
+        let size = |length: u32| i32::try_from(length).map_err(failed);
+        let size = (size(self.frame.width())?, size(self.frame.height())?);
+        let moment = self.ride.at(self.time);
+        let mut image = self.frame.clone();
+        for panel in PANELS {
+            let area = panel.area(size.0, size.1);
+            let pixels = draw::draw(panel, size, &self.ride, &moment, colours)
+                .map_err(|error| OverlayError::Make(error.to_string()))?;
+            let columns = area.x..area.x + area.width;
+            let places =
+                (area.y..area.y + area.height).flat_map(|y| columns.clone().map(move |x| (x, y)));
+            for ((x, y), [blue, green, red, opacity]) in places.zip(pixels.as_chunks::<4>().0) {
+                let pixel = image.get_pixel_mut(x.unsigned_abs(), y.unsigned_abs());
+                for (below, above) in pixel.0.iter_mut().zip([red, green, blue]) {
+                    let rest = u16::from(*below) * u16::from(255 - opacity) / 255;
+                    *below = above.saturating_add(u8::try_from(rest).unwrap_or(u8::MAX));
+                }
+            }
+        }
+        Ok(image)
+    }
 }
 
 /// Something that makes a compressed video.
@@ -589,6 +652,29 @@ mod tests {
         };
         assert!(white(520..640) > 200);
         assert_eq!(white(200..500), 0);
+    }
+
+    #[test]
+    fn the_preview_looks_like_the_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = make_copy(&video(&folder, &[]), &CancellationToken::new()).unwrap();
+        let copy = frame::exact(&copy, Duration::from_secs(1)).unwrap();
+        let mut stretches = stretches();
+        let start = stretches[0][0].video_time;
+        for point in stretches.iter_mut().flatten() {
+            point.video_time -= start;
+        }
+        let preview = Preview {
+            frame: RgbImage::from_pixel(640, 360, image::Rgb([128; 3])),
+            ride: Ride::new(&stretches).unwrap(),
+            time: 1.0,
+        };
+        let preview = preview.draw(Colours::default()).unwrap();
+        let copy = copy.into_rgb8();
+        let pairs = preview.as_raw().iter().zip(copy.as_raw());
+        let far = pairs.filter(|(a, b)| a.abs_diff(**b) > 40).count();
+        // Compression and colours that are stored for four pixels at a time make a difference at the edges.
+        assert!(far * 50 < preview.as_raw().len(), "{far}");
     }
 
     #[test]

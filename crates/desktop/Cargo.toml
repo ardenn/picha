@@ -11,6 +11,7 @@ clap.workspace = true
 clapper-player.workspace = true
 clapper-player-gtk.workspace = true
 directories.workspace = true
+image.workspace = true
 jiff.workspace = true
 picha-core.workspace = true
 picha-telemetry.workspace = true
@@ -25,7 +26,6 @@ tracing-subscriber.workspace = true
 glib-build-tools.workspace = true
 
 [dev-dependencies]
-image.workspace = true
 tempfile.workspace = true
 
 [lints]

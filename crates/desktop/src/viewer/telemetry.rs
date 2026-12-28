@@ -308,7 +308,7 @@ impl Telemetry {
         self.recording.is_some()
     }
 
-    #[cfg(test)]
+    /// Where the player is, in seconds.
     pub fn position(&self) -> f64 {
         self.position
     }

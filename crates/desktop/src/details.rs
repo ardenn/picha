@@ -6,6 +6,7 @@ use std::{
 };
 
 use adw::{gdk, gio, glib, prelude::*};
+use image::RgbImage;
 use jiff::tz::TimeZone;
 use picha_core::{
     exiftool::Exiftool,
@@ -440,6 +441,11 @@ pub fn load_preview(path: &Path, side: u32) -> Option<gdk::Texture> {
         .map_err(|error| warn!("no preview: {:#}", anyhow::Error::from(error)))
         .ok()?
         .into_rgb8();
+    to_texture(image)
+}
+
+/// Turns a picture into one that a widget can show.
+pub fn to_texture(image: RgbImage) -> Option<gdk::Texture> {
     let (width, height) = (image.width(), image.height());
     // Three bytes for each pixel.
     let row = usize::try_from(width).ok()? * 3;

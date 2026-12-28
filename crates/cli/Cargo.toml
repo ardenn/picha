@@ -16,7 +16,7 @@ jiff.workspace = true
 picha-core.workspace = true
 picha-telemetry.workspace = true
 rpassword.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true
