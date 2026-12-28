@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <!-- GTK looks for icons here because it matches the application's ID. -->
+  <gresource prefix="/dev/makalila/Picha/icons/scalable/actions">
+    <file>cloud-tick-symbolic.svg</file>
+  </gresource>
+</gresources>

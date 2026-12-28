@@ -868,13 +868,15 @@ impl RelmGridItem for Tile {
 
                     #[name = "done"]
                     add_overlay = &gtk::Image {
-                        set_icon_name: Some("object-select-symbolic"),
+                        // In `resources`.
+                        set_icon_name: Some("cloud-tick-symbolic"),
                         set_tooltip_text: Some("In Immich"),
                         set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Start,
                         set_margin_all: 6,
-                        // Both are in `style.css`.
+                        // All are in `style.css`.
                         add_css_class: "mark",
+                        add_css_class: "cloud",
                         add_css_class: "done",
                     },
 

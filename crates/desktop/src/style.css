@@ -20,6 +20,12 @@
   -gtk-icon-size: 14px;
 }
 
+/* Has more detail than the others. */
+.mark.cloud {
+  padding: 3px;
+  -gtk-icon-size: 16px;
+}
+
 .mark.done {
   background-color: #e4eedd;
   color: #355c31;

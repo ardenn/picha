@@ -15,6 +15,9 @@ tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[build-dependencies]
+glib-build-tools.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
