@@ -17,14 +17,24 @@ use crate::geotag::map::{is_click, new_map};
 /// How far from the track a click can be, in pixels.
 const NEAR: f64 = 40.0;
 
+/// How far reading the telemetry of a video has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Reading,
+    Read,
+    Failed,
+}
+
 pub struct TrackMap {
     pub widget: gtk::Overlay,
     map: shumate::Map,
     route: Route,
     markers: shumate::MarkerLayer,
     marker: shumate::Marker,
-    /// Says so if there is no track.
+    /// Says why there is no track.
     empty: gtk::Label,
+    /// Shows that the track is being read.
+    reading: gtk::Box,
     follow: Rc<Follow>,
     points: Rc<RefCell<Vec<GpsPoint>>>,
 }
@@ -45,11 +55,21 @@ impl TrackMap {
         marker.set_child(Some(&dot));
 
         let empty = gtk::Label::builder()
-            .label("No GPS in this video")
+            .visible(false)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .css_classes(["map-card"])
             .build();
+        let reading = gtk::Box::builder()
+            .spacing(8)
+            .visible(false)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .css_classes(["map-card", "appears-late"])
+            .build();
+        // Turns for as long as it is there.
+        reading.append(&adw::Spinner::new());
+        reading.append(&gtk::Label::new(Some("Reading GPS…")));
         let widget = gtk::Overlay::builder()
             .child(&simple)
             // Rounds the corners of the map too.
@@ -58,6 +78,7 @@ impl TrackMap {
             .width_request(260)
             .build();
         widget.add_overlay(&empty);
+        widget.add_overlay(&reading);
         let follow = Follow::new(&map, &viewport);
         widget.add_overlay(&follow.button);
         let points = Rc::default();
@@ -69,17 +90,24 @@ impl TrackMap {
             markers,
             marker,
             empty,
+            reading,
             follow,
             points,
         }
     }
 
-    /// Shows this track, from the start. If it is empty, it says so once the video `is_read`.
-    pub fn show(&mut self, stretches: &[Vec<GpsPoint>], is_read: bool) {
+    /// Shows this track, from the start. If it is empty, it says why.
+    pub fn show(&mut self, stretches: &[Vec<GpsPoint>], progress: Progress) {
         let points = stretches.concat();
         self.route.show(stretches);
         self.markers.remove_all();
-        self.empty.set_visible(is_read && points.is_empty());
+        self.empty.set_label(match progress {
+            Progress::Failed => "The telemetry can’t be read",
+            Progress::Reading | Progress::Read => "No GPS in this video",
+        });
+        self.empty
+            .set_visible(progress != Progress::Reading && points.is_empty());
+        self.reading.set_visible(progress == Progress::Reading);
         self.follow.stop();
         let follow = Rc::clone(&self.follow);
         let positions: Vec<_> = points.iter().map(position).collect();
@@ -180,6 +208,23 @@ mod tests {
 
     #[test]
     #[ignore = "needs a desktop"]
+    fn says_that_there_is_no_gps_only_once_that_is_known() {
+        adw::init().unwrap();
+        let mut map = TrackMap::new(|_| ());
+        let shown = |map: &TrackMap| (map.reading.get_visible(), map.empty.get_visible());
+        assert_eq!(shown(&map), (false, false));
+        map.show(&[], Progress::Reading);
+        assert_eq!(shown(&map), (true, false));
+        map.show(&[ride(10)], Progress::Read);
+        assert_eq!(shown(&map), (false, false));
+        for progress in [Progress::Read, Progress::Failed] {
+            map.show(&[], progress);
+            assert_eq!(shown(&map), (false, true));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a desktop"]
     fn shows_the_whole_track_until_the_user_zooms_in() {
         adw::init().unwrap();
         let mut map = TrackMap::new(|_| ());
@@ -197,7 +242,7 @@ mod tests {
         let away = |map: &TrackMap| (viewport.latitude() - map.marker.latitude()).abs();
         let button = map.follow.button.clone();
 
-        map.show(&[ride(3000)], true);
+        map.show(&[ride(3000)], Progress::Read);
         wait();
         // The line has to be where the map is.
         let area = map.route.area();

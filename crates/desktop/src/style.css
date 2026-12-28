@@ -107,6 +107,16 @@ toggle-group.filters > toggle {
   box-shadow: 0 1px 6px alpha(black, 0.25);
 }
 
+/* What is soon gone again shouldn't flash. */
+.appears-late {
+  animation: appear 200ms ease-out 300ms both;
+}
+
+@keyframes appear {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 /* Where the viewer shows a photo or video. Dark in both styles, as in most viewers. */
 .stage {
   margin: 0 12px 12px 12px;

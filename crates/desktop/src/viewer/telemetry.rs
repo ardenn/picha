@@ -24,7 +24,7 @@ use tracing::warn;
 
 use super::{
     chart::{Chart, Kind},
-    track_map::TrackMap,
+    track_map::{Progress, TrackMap},
 };
 use crate::toast;
 
@@ -40,7 +40,8 @@ pub struct Telemetry {
     force: Chart,
     /// The video that is shown, if any.
     path: Option<PathBuf>,
-    /// `None` until it has been read.
+    progress: Progress,
+    /// `None` until it has been read, or if that failed.
     recording: Option<Arc<Recording>>,
     totals: Option<Totals>,
     /// In seconds.
@@ -207,6 +208,7 @@ impl Component for Telemetry {
                 on_seek(),
             ),
             path: None,
+            progress: Progress::Reading,
             recording: None,
             totals: None,
             position: 0.0,
@@ -220,7 +222,7 @@ impl Component for Telemetry {
             Input::Open(path) if path == self.path => {}
             Input::Open(path) => {
                 self.path.clone_from(&path);
-                self.show(None);
+                self.show(None, Progress::Reading);
                 if let Some(path) = path {
                     sender.spawn_oneshot_command(move || {
                         let contents = read(&path);
@@ -250,7 +252,11 @@ impl Component for Telemetry {
         match output {
             // Another video may have been opened since.
             CommandOutput::Read(path, contents) if self.path.as_ref() == Some(&path) => {
-                self.show(contents);
+                let progress = match contents {
+                    Some(_) => Progress::Read,
+                    None => Progress::Failed,
+                };
+                self.show(contents, progress);
             }
             CommandOutput::Read(..) => {}
             CommandOutput::Exported(file, Ok(())) => {
@@ -307,8 +313,8 @@ impl Telemetry {
         self.position
     }
 
-    fn show(&mut self, contents: Option<Contents>) {
-        let is_read = contents.is_some();
+    fn show(&mut self, contents: Option<Contents>, progress: Progress) {
+        self.progress = progress;
         let (recording, stretches, force) = match contents {
             Some(contents) => (Some(contents.recording), contents.stretches, contents.force),
             None => (None, Vec::new(), Series::default()),
@@ -329,7 +335,7 @@ impl Telemetry {
         self.altitude.show(series(|point| point.altitude), duration);
         self.force.show(force, duration);
         self.totals = totals(&stretches);
-        self.map.show(&stretches, is_read);
+        self.map.show(&stretches, progress);
         self.recording = recording.map(Arc::new);
         self.set_position(self.position);
     }
@@ -359,7 +365,11 @@ impl Telemetry {
     /// How sure the camera was of where it was at the playhead.
     fn gps(&self) -> String {
         let Some(recording) = &self.recording else {
-            return "–".to_owned();
+            let text = match self.progress {
+                Progress::Reading => "Reading…",
+                Progress::Read | Progress::Failed => "–",
+            };
+            return text.to_owned();
         };
         let points = &recording.gps;
         let after = points.partition_point(|point| point.video_time.as_secs_f64() < self.position);

@@ -52,7 +52,7 @@ assert_is_empty = "allow"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Without these, hashing and decoding photos in debug builds is many times slower.
+# Without these, hashing, decoding photos and reading telemetry in debug builds is many times slower.
 [profile.dev.package.sha1]
 opt-level = 3
 [profile.dev.package.image]
@@ -64,4 +64,6 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 [profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.picha-telemetry]
 opt-level = 3
