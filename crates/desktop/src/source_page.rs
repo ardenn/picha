@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use adw::{glib, prelude::*};
+use adw::{gio, glib, prelude::*};
 use picha_core::{
     database::{Database, DatabaseError, Source},
     source::{self, SourceFile},
@@ -26,6 +26,8 @@ pub struct SourcePage {
     row: Option<SourceRow>,
     /// Where files are imported to. `None` if the settings can't be read.
     import_folder: Option<PathBuf>,
+    /// Offers to upload after the import. Only enabled while a sync could be started.
+    import_and_upload: gio::SimpleAction,
     activity: Activity,
     files: SourceFiles,
     /// The panel about the selected file.
@@ -43,6 +45,8 @@ pub enum Input {
     Show {
         row: SourceRow,
         import_folder: Option<PathBuf>,
+        /// Whether a sync could be started now.
+        can_sync: bool,
         activity: Activity,
     },
     /// Look at what is in the source again.
@@ -57,14 +61,22 @@ pub enum Input {
     Unselect,
     /// A filter was chosen.
     Filter(Filter),
-    /// The button was clicked.
-    Import,
+    /// The button was clicked, or the item in its menu.
+    Import(After),
+}
+
+/// What to do once an import has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    /// Upload what is new, unless that includes photos without a location.
+    Upload,
 }
 
 #[derive(Debug)]
 pub enum Output {
     /// Import from this source.
-    Import(Source),
+    Import(Source, After),
     /// Stop the import that is running.
     Cancel,
     /// Show the new files in the library.
@@ -129,7 +141,10 @@ impl Component for SourcePage {
                     } @filter_chosen,
                 },
 
-                pack_end = &gtk::Button {
+                // A button with a second one beside it, which opens a menu.
+                pack_end = &adw::SplitButton {
+                    set_dropdown_tooltip: "More Ways to Import",
+                    set_menu_model: Some(&import_menu),
                     #[watch]
                     set_label: &model.import_label(),
                     add_css_class: "suggested-action",
@@ -137,7 +152,7 @@ impl Component for SourcePage {
                     set_visible: !model.activity.is_here() && model.to_review == 0,
                     #[watch]
                     set_sensitive: model.can_import(),
-                    connect_clicked => Input::Import,
+                    connect_clicked => Input::Import(After::Nothing),
                 },
 
                 pack_end = &gtk::Button {
@@ -271,7 +286,20 @@ impl Component for SourcePage {
             .forward(sender.input_sender(), |details::Output::Close| {
                 Input::Unselect
             });
+        // The item in the menu finds the action by its name, with the name of the group in front.
+        let import_and_upload = gio::SimpleAction::new("import-and-upload", None);
+        import_and_upload.connect_activate({
+            let sender = sender.clone();
+            move |_, _| sender.input(Input::Import(After::Upload))
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&import_and_upload);
+        root.insert_action_group("source", Some(&actions));
+        let import_menu = gio::Menu::new();
+        import_menu.append(Some("Import and Upload"), Some("source.import-and-upload"));
+
         let model = SourcePage {
+            import_and_upload,
             row: None,
             import_folder: None,
             activity: Activity::Idle,
@@ -297,8 +325,10 @@ impl Component for SourcePage {
             Input::Show {
                 row,
                 import_folder,
+                can_sync,
                 activity,
             } => {
+                self.import_and_upload.set_enabled(can_sync);
                 let was_available = self.is_available();
                 self.row = Some(row);
                 self.import_folder = import_folder;
@@ -321,10 +351,10 @@ impl Component for SourcePage {
             Input::Unselect => self.files.unselect(),
             Input::Ended(imported) => self.to_review = imported,
             Input::Filter(filter) => self.files.set_filter(filter),
-            Input::Import => {
+            Input::Import(after) => {
                 if let Some(row) = &self.row {
                     // Only fails if the window has been closed.
-                    let _ = sender.output(Output::Import(row.source.clone()));
+                    let _ = sender.output(Output::Import(row.source.clone(), after));
                 }
             }
         }

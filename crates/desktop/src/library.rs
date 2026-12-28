@@ -29,6 +29,7 @@ use crate::{
     details::{self, Details, Labels, Selected},
     file_set::{FileSet, Filter, Listed, Marks},
     progress::Activity,
+    source_page::After,
     thumbnails::Thumbnails,
 };
 
@@ -53,6 +54,8 @@ pub struct Library {
     /// Photos that were looked at, so that one that can't be read isn't tried over and over.
     located: HashSet<MediaFile>,
     is_locating: bool,
+    /// What to do as soon as it is known which photos have no location.
+    after_locating: After,
     /// Whether a sync could be started now.
     can_sync: bool,
     activity: Activity,
@@ -79,6 +82,9 @@ pub enum Input {
     Filter(Filter),
     /// The button to upload was clicked.
     Sync,
+    /// Upload what is new once the folder has been read, or ask for a review if that includes photos without a location.
+    /// Comes after `Load`.
+    UploadWhenLocated,
 }
 
 #[derive(Debug)]
@@ -87,6 +93,8 @@ pub enum Output {
     Sync(Unlocated),
     /// Stop the sync that is running.
     Cancel,
+    /// This many photos have no location, so nothing was uploaded.
+    NeedsReview(usize),
     /// How many files aren't in Immich has changed.
     NotUploaded(usize),
 }
@@ -315,6 +323,7 @@ impl Component for Library {
             to_locate: Vec::new(),
             located: HashSet::new(),
             is_locating: false,
+            after_locating: After::Nothing,
             can_sync: false,
             activity: Activity::Idle,
         };
@@ -380,6 +389,7 @@ impl Component for Library {
             Input::Sync if self.files.unlocated_files() > 0 => {
                 self.ask_about_unlocated(&sender, root);
             }
+            Input::UploadWhenLocated => self.after_locating = After::Upload,
             // Some may not have been looked at yet, and the sync then holds back those without a location.
             Input::Sync => _ = sender.output(Output::Sync(Unlocated::HoldBack)),
             Input::Selected => self.details.emit(details::Input::Show(self.selected())),
@@ -462,6 +472,7 @@ impl Library {
         let mut photos = std::mem::take(&mut self.to_locate);
         photos.retain(|photo| self.located.insert(photo.clone()));
         if photos.is_empty() {
+            self.upload_if_asked(sender);
             return;
         }
         debug!("looking for the locations of {} photos", photos.len());
@@ -480,6 +491,19 @@ impl Library {
                 });
             output.emit(CommandOutput::Located(result));
         });
+    }
+
+    /// Deals with [`Input::UploadWhenLocated`], now that every photo has been looked at.
+    fn upload_if_asked(&mut self, sender: &ComponentSender<Self>) {
+        if std::mem::replace(&mut self.after_locating, After::Nothing) == After::Nothing {
+            return;
+        }
+        let output = match self.files.unlocated_files() {
+            0 => Output::Sync(Unlocated::HoldBack),
+            unlocated => Output::NeedsReview(unlocated),
+        };
+        // Only fails if the window has been closed.
+        let _ = sender.output(output);
     }
 
     /// Asks what to do with the photos that have no location, and then uploads the rest or everything.

@@ -29,7 +29,7 @@ use crate::{
     preferences::{self, Preferences, Settings},
     progress::{Activity, FIRST_STATUS},
     server_form::{self, ServerForm},
-    source_page::{self, SourcePage},
+    source_page::{self, After, SourcePage},
     sources::{self, SourceRow},
     toast,
 };
@@ -62,6 +62,8 @@ pub struct App {
     page_state: PageState,
     /// How many files in the library aren't in Immich, as far as is known.
     not_uploaded: usize,
+    /// What to do once the import that is running has ended.
+    after_import: After,
     /// The dialog that was opened last. It stops working if this is dropped.
     add_source: Option<Controller<AddSource>>,
     /// As with `add_source`.
@@ -224,6 +226,8 @@ pub enum Input {
     ShowLibrary,
     /// Shows what is new in the library.
     Review,
+    /// Shows what is new, as this many photos have no location and so nothing was uploaded.
+    NeedsReview(usize),
     /// How many files in the library aren't in Immich.
     NotUploaded(usize),
     /// Shows the source at this position in the list.
@@ -231,7 +235,7 @@ pub enum Input {
     ChooseSource,
     SourceChosen(PathBuf),
     SourceNamed(Source),
-    Import(Source),
+    Import(Source, After),
     /// Sent by the row of the job with this ID.
     JobRow(usize, job_row::Output),
     /// Show a message. Sent by `toast::show` and `toast::show_error`.
@@ -545,12 +549,13 @@ impl Component for App {
                 .forward(sender.input_sender(), |output| match output {
                     library::Output::Sync(unlocated) => Input::Sync(unlocated),
                     library::Output::Cancel => Input::Cancel,
+                    library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
                 }),
             source_page: SourcePage::builder().launch(()).forward(
                 sender.input_sender(),
                 |output| match output {
-                    source_page::Output::Import(source) => Input::Import(source),
+                    source_page::Output::Import(source, after) => Input::Import(source, after),
                     source_page::Output::Cancel => Input::Cancel,
                     source_page::Output::Review => Input::Review,
                 },
@@ -559,6 +564,7 @@ impl Component for App {
             page: Page::Library,
             page_state: PageState::default(),
             not_uploaded: 0,
+            after_import: After::Nothing,
             add_source: None,
             preferences: None,
             preferences_action: add_preferences_action(&root, &sender),
@@ -607,9 +613,13 @@ impl Component for App {
             }
             Input::PreferencesChanged(preferences::Output::Sources) => load_sources(&sender),
             Input::ShowLibrary => self.show_page(Page::Library),
-            Input::Review => {
-                self.show_page(Page::Library);
-                self.library.emit(library::Input::Filter(Filter::New));
+            Input::Review => self.show_new_files(),
+            Input::NeedsReview(photos) => {
+                self.show_new_files();
+                toast::show(match photos {
+                    1 => "Not uploaded yet · 1 photo has no location".to_owned(),
+                    _ => format!("Not uploaded yet · {photos} photos have no location"),
+                });
             }
             Input::NotUploaded(count) => self.not_uploaded = count,
             Input::ShowSource(index) => {
@@ -660,7 +670,7 @@ impl Component for App {
                 }
                 self.update_server_menu();
             }
-            Input::Import(source) => self.start_import(source, &sender),
+            Input::Import(source, after) => self.start_import(source, after, &sender),
             Input::Sync(unlocated) => self.start_sync(unlocated, &sender),
         }
         self.update_pages();
@@ -726,6 +736,8 @@ impl Component for App {
                 if is_open {
                     self.source_page.emit(source_page::Input::Ended(imported));
                 }
+                let uploads_next = self.after_import == After::Upload
+                    && matches!(&result, Ok(summary) if !summary.is_cancelled);
                 let outcome = Outcome::from(result);
                 if !has_failures {
                     let text = match (&outcome, imported) {
@@ -736,13 +748,16 @@ impl Component for App {
                         _ => format!("{imported} imported"),
                     };
                     // The library shows the new files, and the page of the source has its own button for them.
-                    if imported > 0 && self.page != Page::Library && !is_open {
+                    if imported > 0 && self.page != Page::Library && !is_open && !uploads_next {
                         toast::show_with_review(text);
                     } else {
                         toast::show(text);
                     }
                 }
                 self.end_job(outcome, has_failures);
+                if uploads_next {
+                    self.library.emit(library::Input::UploadWhenLocated);
+                }
             }
             CommandOutput::SyncEvent(event) => {
                 if let SyncEvent::Uploaded { path }
@@ -835,6 +850,11 @@ impl App {
         matches!(self.server, ServerState::NotSetUp)
     }
 
+    fn show_new_files(&mut self) {
+        self.show_page(Page::Library);
+        self.library.emit(library::Input::Filter(Filter::New));
+    }
+
     fn show_page(&mut self, page: Page) {
         if self.page != page {
             match page {
@@ -912,6 +932,7 @@ impl App {
             self.source_page.emit(source_page::Input::Show {
                 row,
                 import_folder: state.import_folder.clone(),
+                can_sync: state.can_sync,
                 activity: state.source_activity.clone(),
             });
         }
@@ -1129,7 +1150,7 @@ impl App {
             Job::Import(folder) => {
                 let row = self.sources.iter().find(|row| row.source.folder == folder);
                 if let Some(source) = row.map(|row| row.source.clone()) {
-                    self.start_import(source, sender);
+                    self.start_import(source, After::Nothing, sender);
                 }
             }
             Job::Sync { unlocated, .. } => self.start_sync(unlocated, sender),
@@ -1137,7 +1158,7 @@ impl App {
     }
 
     /// Runs an import in the background, which reports back through `update_cmd`.
-    fn start_import(&mut self, source: Source, sender: &ComponentSender<Self>) {
+    fn start_import(&mut self, source: Source, after: After, sender: &ComponentSender<Self>) {
         // A second click can arrive before the buttons are disabled.
         if self.job.is_some() {
             return;
@@ -1145,6 +1166,7 @@ impl App {
         let Some(import_folder) = self.import_folder.clone() else {
             return;
         };
+        self.after_import = after;
         self.start_job(
             Job::Import(source.folder.clone()),
             job_row::Kind::Import(source.name.clone()),
