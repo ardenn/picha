@@ -460,7 +460,7 @@ impl Component for Library {
         });
         let labels = Labels {
             title: "Immich",
-            done: "In Immich",
+            done: "Uploaded",
             not_done: "Not uploaded yet",
             can_edit: true,
         };
