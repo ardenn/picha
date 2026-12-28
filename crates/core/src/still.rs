@@ -3,30 +3,25 @@
 use std::{
     fs::{self, File},
     io::{self, BufWriter, ErrorKind, Write},
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
-use gst::prelude::*;
 use image::{
-    DynamicImage, ImageBuffer, ImageError, Rgb, RgbImage,
+    DynamicImage, ImageError,
     codecs::png::{CompressionType, FilterType, PngEncoder},
-    metadata::Orientation,
 };
 use jiff::{SignedDuration, ZonedDateTime, civil::Date};
-use reqwest::Url;
 use tempfile::TempPath;
 
 use crate::{
     edit::plan::write_offset,
     exiftool::{Exiftool, ExiftoolError},
+    frame::{self, FrameError},
     metadata::{self, Metadata, MetadataError},
     scan::MediaFile,
     sync::run_blocking,
 };
-
-/// How long opening a video or finding a frame can take before something must be wrong.
-const TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(20);
 
 /// Comes between the name of the video and the number of the frame.
 const MARK: &str = "_frame";
@@ -36,8 +31,8 @@ const MARK: &str = "_frame";
 pub enum StillError {
     #[error("this frame is already saved as {}", .0.display())]
     Exists(PathBuf),
-    #[error("could not read a frame of {}: {reason}", video.display())]
-    Read { video: PathBuf, reason: String },
+    #[error(transparent)]
+    Read(#[from] FrameError),
     #[error(transparent)]
     Metadata(#[from] MetadataError),
     #[error("could not save {}", path.display())]
@@ -84,7 +79,7 @@ pub async fn save(
     };
 
     let video = still.video.path.clone();
-    let image = run_blocking(move || read_frame(&video, still.position)).await?;
+    let image = run_blocking(move || frame::exact(&video, still.position)).await?;
     let folder = path.parent().unwrap_or(import_folder).to_owned();
     let photo = run_blocking(move || write_png(&image, &folder))
         .await
@@ -140,141 +135,6 @@ fn path_for(import_folder: &Path, still: &Still, today: Date) -> PathBuf {
     let mut name = video.path.file_stem().unwrap_or_default().to_owned();
     name.push(format!("{MARK}{}.png", still.frame));
     folder.join(name)
-}
-
-/// Decodes the frame that is shown at `position`, the right way up.
-fn read_frame(video: &Path, position: Duration) -> Result<DynamicImage, StillError> {
-    let error = |reason: String| StillError::Read {
-        video: video.to_owned(),
-        reason,
-    };
-    gst::init().map_err(|source| error(source.to_string()))?;
-    let url = path::absolute(video)
-        .ok()
-        .and_then(|path| Url::from_file_path(path).ok())
-        .ok_or_else(|| error("its path can't be used".to_owned()))?;
-    // Picks the format that loses nothing: the first for 8 bits, and the second for more. By default, `videoconvert` would
-    // also add a faint pattern to hide rounding.
-    let pipeline = gst::parse::launch(
-        "uridecodebin name=source ! videoconvert dither=none chroma-resampler=cubic \
-         ! video/x-raw,format={RGB,RGBA64_LE} ! appsink name=sink sync=false",
-    )
-    .map_err(|source| error(source.to_string()))?
-    .downcast::<gst::Pipeline>()
-    .map_err(|_| error("no pipeline".to_owned()))?;
-    let pipeline = Running(pipeline);
-    let find = |name| {
-        pipeline
-            .0
-            .by_name(name)
-            .ok_or_else(|| error(format!("no {name}")))
-    };
-    find("source")?.set_property("uri", url.as_str());
-    let sink = find("sink")?
-        .downcast::<gst_app::AppSink>()
-        .map_err(|_| error("no sink".to_owned()))?;
-
-    // Paused, it decodes one frame and waits.
-    let wait = || {
-        let (result, ..) = pipeline.0.state(TIMEOUT);
-        match result {
-            Ok(gst::StateChangeSuccess::Async) => Err(error("it took too long".to_owned())),
-            Ok(_) => Ok(()),
-            Err(_) => Err(error(pipeline.reason())),
-        }
-    };
-    // If this fails, waiting for it does too.
-    let _ = pipeline.0.set_state(gst::State::Paused);
-    wait()?;
-    let position = gst::ClockTime::try_from(position)
-        .map_err(|_| error("the position is too far".to_owned()))?;
-    pipeline
-        .0
-        .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)
-        .map_err(|source| error(source.to_string()))?;
-    wait()?;
-    let sample = sink
-        .try_pull_preroll(TIMEOUT)
-        .ok_or_else(|| error("there is no frame there".to_owned()))?;
-    let mut image =
-        to_image(&sample).ok_or_else(|| error("the frame has an unknown layout".to_owned()))?;
-    image.apply_orientation(orientation(&sink));
-    Ok(image)
-}
-
-/// Stops when it is dropped. GStreamer complains about a pipeline that is freed while it runs.
-struct Running(gst::Pipeline);
-
-impl Running {
-    /// The error that made it stop.
-    fn reason(&self) -> String {
-        let message = self
-            .0
-            .bus()
-            .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]));
-        match message.as_ref().map(|message| message.view()) {
-            Some(gst::MessageView::Error(error)) => error.error().to_string(),
-            _ => "unknown error".to_owned(),
-        }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
-    }
-}
-
-/// How to turn the frames of a video to get them the right way up. Phones film upright videos lying on their side.
-fn orientation(sink: &gst_app::AppSink) -> Orientation {
-    let mut orientation = Orientation::NoTransforms;
-    let Some(pad) = sink.static_pad("sink") else {
-        return orientation;
-    };
-    // The video as a whole and each track in it can have tags.
-    pad.sticky_events_foreach(|event| {
-        if let gst::EventView::Tag(event) = event.view()
-            && let Some(tag) = event.tag().get::<gst::tags::ImageOrientation>()
-        {
-            orientation = match tag.get() {
-                "rotate-90" => Orientation::Rotate90,
-                "rotate-180" => Orientation::Rotate180,
-                "rotate-270" => Orientation::Rotate270,
-                "flip-rotate-0" => Orientation::FlipHorizontal,
-                "flip-rotate-90" => Orientation::Rotate90FlipH,
-                "flip-rotate-180" => Orientation::FlipVertical,
-                "flip-rotate-270" => Orientation::Rotate270FlipH,
-                _ => Orientation::NoTransforms,
-            };
-        }
-        std::ops::ControlFlow::Continue(gst::EventForeachAction::Keep)
-    });
-    orientation
-}
-
-fn to_image(sample: &gst::Sample) -> Option<DynamicImage> {
-    let caps = sample.caps()?.structure(0)?;
-    let width = u32::try_from(caps.get::<i32>("width").ok()?).ok()?;
-    let height = u32::try_from(caps.get::<i32>("height").ok()?).ok()?;
-    let columns = usize::try_from(width).ok()?;
-    let data = sample.buffer()?.map_readable().ok()?;
-    match caps.get::<&str>("format").ok()? {
-        "RGB" => {
-            let row = columns * 3;
-            // GStreamer fills up each row of pixels to a multiple of four bytes.
-            let rows = data.chunks_exact(row.next_multiple_of(4));
-            let pixels = rows.map(|line| &line[..row]).collect::<Vec<_>>().concat();
-            RgbImage::from_raw(width, height, pixels).map(Into::into)
-        }
-        "RGBA64_LE" => {
-            // Two bytes for each colour. The last is how see-through it is, which a video isn't.
-            let pixels = data.chunks_exact(8).flat_map(|pixel| {
-                [0, 2, 4].map(|byte| u16::from_le_bytes([pixel[byte], pixel[byte + 1]]))
-            });
-            ImageBuffer::<Rgb<u16>, _>::from_raw(width, height, pixels.collect()).map(Into::into)
-        }
-        _ => None,
-    }
 }
 
 /// Writes a PNG in `folder` under a temporary name, which starts with a dot so that a scan skips it.
@@ -458,7 +318,7 @@ mod tests {
             "3",
         ];
         let path = encode(&setup, "ten.mov", &options);
-        let image = read_frame(&path, Duration::from_millis(500)).unwrap();
+        let image = frame::exact(&path, Duration::from_millis(500)).unwrap();
         let DynamicImage::ImageRgb16(image) = image else {
             panic!("it should have 16 bits");
         };
@@ -481,7 +341,7 @@ mod tests {
         // Says to turn it a quarter clockwise.
         let options = ["-display_rotation:v:0", "-90", "-i", flat, "-c", "copy"];
         let path = encode(&setup, "upright.mp4", &options);
-        let image = read_frame(&path, Duration::from_millis(500))
+        let image = frame::exact(&path, Duration::from_millis(500))
             .unwrap()
             .into_rgb8();
         assert_eq!((image.width(), image.height()), (48, 64));

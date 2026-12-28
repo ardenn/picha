@@ -1,7 +1,8 @@
 //! Opening any photo or video as an image, to make a thumbnail of.
 //!
-//! What the `image` crate can't read is left to other programs: `exiftool` for raw photos, `ffmpeg` for videos, and
-//! GNOME's `glycin-thumbnailer` for HEIC. Those may not be installed, or may lack the codec for a file.
+//! What the `image` crate can't read is left to other programs: `exiftool` for raw photos, and GNOME's
+//! `glycin-thumbnailer` for HEIC. Videos are left to `GStreamer`, or else `ffmpeg`. Any of these may not be installed, or may
+//! lack the codec for a file.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -13,7 +14,10 @@ use std::{
 use image::{DynamicImage, ImageDecoder, ImageError, ImageReader, metadata::Orientation};
 use reqwest::Url;
 
-use crate::media::MediaKind;
+use crate::{
+    frame::{self, FrameError},
+    media::MediaKind,
+};
 
 /// Why a file can't be shown as an image.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +38,8 @@ pub enum PreviewError {
         path: PathBuf,
         message: String,
     },
+    #[error(transparent)]
+    Frame(#[from] FrameError),
     #[error("{} has no preview", .0.display())]
     Missing(PathBuf),
 }
@@ -138,8 +144,22 @@ fn exiftool(options: &[&str], file: &Path) -> Result<Vec<u8>, PreviewError> {
     Ok(run("exiftool", &mut command, file)?.stdout)
 }
 
-/// Opens a frame from one second into a video, as the very first is often black or blurred.
+/// Opens a frame from near the start of a video.
 fn open_video(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
+    match frame::early(file, min_side) {
+        Ok(image) => Ok(Preview {
+            image,
+            // It is already turned the right way up.
+            orientation: Orientation::NoTransforms,
+        }),
+        // `ffmpeg` can have a codec that GStreamer lacks. If it fails too, the first error says more, as the player also
+        // uses GStreamer.
+        Err(error) => open_with_ffmpeg(file, min_side).map_err(|_| error.into()),
+    }
+}
+
+/// Opens a frame from one second into a video, as the very first is often black or blurred.
+fn open_with_ffmpeg(file: &Path, min_side: u32) -> Result<Preview, PreviewError> {
     let mut frame = video_frame(file, "1", min_side)?;
     if frame.is_empty() {
         // It is shorter than that.
@@ -265,8 +285,12 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(made.success());
-            let image = open(&file, 512).unwrap().image;
-            assert_eq!((image.width(), image.height()), (512, 288));
+            for open in [open, open_with_ffmpeg] {
+                let image = open(&file, 512).unwrap().image;
+                assert_eq!((image.width(), image.height()), (512, 288));
+                let image = open(&file, 2000).unwrap().image;
+                assert_eq!((image.width(), image.height()), (1280, 720));
+            }
         }
     }
 
