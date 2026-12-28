@@ -4,6 +4,8 @@ pub mod copy;
 pub mod database;
 pub mod edit;
 pub mod exiftool;
+pub mod geotag;
+pub mod gpx;
 pub mod hash;
 pub mod immich;
 pub mod import;

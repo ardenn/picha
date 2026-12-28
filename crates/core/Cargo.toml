@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 directories.workspace = true
+gpx.workspace = true
 image.workspace = true
 jiff.workspace = true
 oo7.workspace = true

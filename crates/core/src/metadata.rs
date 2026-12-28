@@ -56,6 +56,21 @@ pub struct Position {
     pub longitude: f64,
 }
 
+impl Position {
+    /// Some cameras that have GPS but didn't know where they were write zeros.
+    pub(crate) fn is_known(self) -> bool {
+        self.latitude != 0.0 || self.longitude != 0.0
+    }
+}
+
+/// Where something was, with the height if that is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Location {
+    pub position: Position,
+    /// In metres above sea level.
+    pub elevation: Option<f64>,
+}
+
 /// What to ask for. A `#` gives the bare number, rather than text for people to read.
 const TAGS: [&str; 15] = [
     "-Make",
@@ -231,9 +246,7 @@ impl Tags {
             latitude: self.number("GPSLatitude")?,
             longitude: self.number("GPSLongitude")?,
         };
-        // Written by some cameras that have GPS but didn't know where they were.
-        let is_unknown = position.latitude == 0.0 && position.longitude == 0.0;
-        (!is_unknown).then_some(position)
+        position.is_known().then_some(position)
     }
 }
 
