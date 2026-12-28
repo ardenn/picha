@@ -332,8 +332,8 @@ pub enum Input {
     Import(Source, After),
     /// Show which of the new files in this source are in Immich already.
     Compare(Source),
-    /// Files in the sources may be new again.
-    SourcesChanged,
+    /// Import a file of a source that was matched with another photo by mistake.
+    ImportRejected(Source, PathBuf),
     /// The comparison is over, and an import may follow.
     Compared(compare::Output),
     /// Sent by the row of the job with this ID.
@@ -762,7 +762,9 @@ impl Component for App {
                 |output| match output {
                     source_page::Output::Import(source, after) => Input::Import(source, after),
                     source_page::Output::Compare(source) => Input::Compare(source),
-                    source_page::Output::Changed => Input::SourcesChanged,
+                    source_page::Output::ImportRejected(source, path) => {
+                        Input::ImportRejected(source, path)
+                    }
                     source_page::Output::Cancel => Input::Cancel,
                     source_page::Output::Review => Input::Review,
                     source_page::Output::View(files) => Input::View(files),
@@ -894,7 +896,7 @@ impl Component for App {
             }
             Input::Import(source, after) => self.compare(source, after, false, &sender, root),
             Input::Compare(source) => self.compare(source, After::Nothing, true, &sender, root),
-            Input::SourcesChanged => self.count_new_files(&sender),
+            Input::ImportRejected(source, path) => self.import_rejected(source, path, &sender),
             Input::Compared(output) => self.compared(output, &sender),
             Input::Sync { unlocated, only } => self.start_sync(unlocated, only, &sender),
             Input::Edit { description, edits } => {
@@ -1756,6 +1758,19 @@ impl App {
         if let compare::Output::Import(source, after, compared) = output {
             self.start_import(source, after, *compared, sender);
         }
+    }
+
+    fn import_rejected(&mut self, source: Source, path: PathBuf, sender: &ComponentSender<Self>) {
+        if self.job.is_some() {
+            self.count_new_files(sender);
+            toast::show("Marked as new, to import once the current job is done");
+            return;
+        }
+        let compared = Compared {
+            only: Some(path),
+            ..Compared::default()
+        };
+        self.start_import(source, After::Nothing, compared, sender);
     }
 
     /// Runs an import in the background, which reports back through `update_cmd`.

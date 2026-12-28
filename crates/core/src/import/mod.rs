@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub use plan::PlanError;
-use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set};
+use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set, split_extension};
 
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
@@ -106,7 +106,7 @@ pub enum ImportError {
     Database(#[from] DatabaseError),
 }
 
-/// What a comparison with Immich found out about the files of a source, by their paths.
+/// What to do with the files of a source, by their paths. Mostly what a comparison with Immich found out about them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compared {
     /// What the server with this ID calls its versions of files. They count as imported, but aren't copied.
@@ -115,9 +115,20 @@ pub struct Compared {
     pub copies: HashSet<PathBuf>,
     /// To be imported, but not uploaded by themselves.
     pub passed_over: HashSet<PathBuf>,
+    /// Import just this file and its sidecars, if given.
+    pub only: Option<PathBuf>,
 }
 
 impl Compared {
+    /// Whether the import looks at a file at all.
+    fn considers(&self, file: &MediaFile) -> bool {
+        self.only.as_ref().is_none_or(|only| {
+            let is_its_sidecar = file.kind == MediaKind::Sidecar
+                && split_extension(&file.path).0 == split_extension(only).0;
+            file.path == *only || is_its_sidecar
+        })
+    }
+
     /// Whether a file isn't copied, as Immich has it.
     fn leaves(&self, path: &Path) -> bool {
         let is_match = |(_, asset_ids): &(_, HashMap<PathBuf, _>)| asset_ids.contains_key(path);
@@ -256,12 +267,12 @@ fn run(
         summary: Summary::default(),
     };
 
-    let files = find_files(&source, &mut progress);
     let nothing = Compared::default();
     let compared = match mode {
         Mode::Import(compared) => compared,
         Mode::Preview => &nothing,
     };
+    let files = find_files(&source, compared, &mut progress);
     let sets = group_into_sets(files);
     let mut sets = skip_known(database, &source, sets, compared, &mut progress)?;
     // `false` comes first.
@@ -371,12 +382,14 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
 
 fn find_files(
     source: &Path,
+    compared: &Compared,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Vec<MediaFile> {
     let mut files = Vec::new();
     for result in scan(source) {
         match result {
-            Ok(file) => files.push(file),
+            Ok(file) if compared.considers(&file) => files.push(file),
+            Ok(_) => {}
             Err(error) => {
                 let error = error.into();
                 progress.report(ImportEvent::Failed { error });
@@ -774,7 +787,7 @@ mod tests {
         let (imported, skipped) = import(&Compared {
             matches: Some((server.clone(), asset_ids)),
             passed_over: HashSet::from([path("b.jpg")]),
-            copies: HashSet::new(),
+            ..Compared::default()
         });
         assert_eq!(imported, 2);
         assert_eq!(skipped, [SkipReason::InImmich, SkipReason::SidecarAlone]);
@@ -809,6 +822,33 @@ mod tests {
         assert!(!setup.database.is_uncopied(&a).unwrap());
         assert!(setup.database.is_matched(&server, &a).unwrap());
         assert_eq!(import(&copies).0, 0);
+    }
+
+    #[test]
+    fn a_single_file_is_imported_with_its_sidecar() {
+        let setup = Setup::new(&[
+            ("a.jpg", "a"),
+            ("a.raf", "raw"),
+            ("a.xmp", "about a"),
+            ("b.jpg", "b"),
+        ]);
+        let compared = Compared {
+            only: Some(setup.card().join("a.jpg")),
+            ..Compared::default()
+        };
+        let result = import_compared(
+            &compared,
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
+            &CancellationToken::new(),
+            |_| {},
+        );
+        assert_eq!(result.unwrap(), summary(2, 0, 0));
+        let day = setup.photos().join("2026-10-11");
+        assert!(day.join("a.jpg").exists() && day.join("a.xmp").exists());
+        assert!(!day.join("a.raf").exists());
     }
 
     #[test]

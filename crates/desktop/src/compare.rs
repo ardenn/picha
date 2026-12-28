@@ -189,7 +189,7 @@ impl Component for Compare {
                                 set_title: "Import Them Too",
                                 #[watch]
                                 set_subtitle: &format!(
-                                    "{} · they are shown as uploaded, and aren’t uploaded again",
+                                    "{} · won’t be uploaded again",
                                     size(model.found().matches()),
                                 ),
                                 set_active: model.copies_matches,
@@ -210,13 +210,12 @@ impl Component for Compare {
                             #[watch]
                             set_title: &format!("{} Passed Over", model.found().comparison.passed_over.len()),
                             set_description: Some(
-                                "These aren’t in Immich, but something from this source that was taken later is. You \
-                                 probably chose not to upload them.",
+                                "Not in Immich, though later files are. You may have left them out on purpose.",
                             ),
 
                             adw::SwitchRow {
                                 set_title: "Leave Out of Uploads",
-                                set_subtitle: "They are imported, and are under Left Out in the library",
+                                set_subtitle: "Still imported, and shown under Left Out",
                                 set_active: model.leaves_out,
                                 connect_active_notify[sender] => move |row| {
                                     sender.input(Input::LeaveOut(row.is_active()));
@@ -234,8 +233,7 @@ impl Component for Compare {
                             #[watch]
                             set_title: &format!("{} New", model.found().comparison.new.len()),
                             set_description: Some(
-                                "Files that were renamed, or whose time was corrected before their upload, count as \
-                                 new. Picha can’t recognise those.",
+                                "May include files you renamed, or whose time you corrected, before uploading them.",
                             ),
                         },
                     },
@@ -365,6 +363,7 @@ impl Compare {
             matches: self.server.clone().map(|id| (id, asset_ids.collect())),
             copies: copies.map(path).collect(),
             passed_over: passed_over.filter(|_| self.leaves_out).map(path).collect(),
+            only: None,
         }
     }
 
@@ -513,12 +512,11 @@ fn size<'a>(files: impl Iterator<Item = &'a MediaFile>) -> String {
 }
 
 fn in_immich_text(in_bin: usize) -> String {
-    let text = "They have the same name and time as something in Immich, often with changes such as an added \
-                location. Picha remembers that, for which it reads each one once, after importing the rest.";
+    let text = "Found by their name and time.";
     match in_bin {
         0 => text.to_owned(),
-        1 => format!("{text} One of them is in Immich’s trash."),
-        _ => format!("{text} {in_bin} of them are in Immich’s trash."),
+        1 => format!("{text} One is in the trash."),
+        _ => format!("{text} {in_bin} are in the trash."),
     }
 }
 
@@ -569,7 +567,7 @@ mod tests {
     #[test]
     fn says_what_is_in_the_trash() {
         assert!(!in_immich_text(0).contains("trash"));
-        assert!(in_immich_text(1).ends_with("One of them is in Immich’s trash."));
-        assert!(in_immich_text(3).ends_with("3 of them are in Immich’s trash."));
+        assert!(in_immich_text(1).ends_with("One is in the trash."));
+        assert!(in_immich_text(3).ends_with("3 are in the trash."));
     }
 }

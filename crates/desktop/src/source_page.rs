@@ -98,8 +98,8 @@ pub enum Output {
     Import(Source, After),
     /// Show which of the new files in this source are in Immich already.
     Compare(Source),
-    /// Files in the sources may be new again.
-    Changed,
+    /// Import this file of a source, which was matched with another photo by mistake.
+    ImportRejected(Source, PathBuf),
     /// Stop the import that is running.
     Cancel,
     /// Show the new files in the library.
@@ -117,8 +117,8 @@ pub enum CommandOutput {
     },
     /// What to write on these videos.
     Labelled(Labelled),
-    /// The records about a file were changed, or not.
-    Overridden(Result<(), DatabaseError>),
+    /// The match of this file was rejected, or not.
+    Rejected(Source, PathBuf, Result<(), DatabaseError>),
 }
 
 #[relm4::component(pub)]
@@ -456,13 +456,13 @@ impl Component for SourcePage {
                 }
                 return;
             }
-            CommandOutput::Overridden(Ok(())) => {
+            CommandOutput::Rejected(source, path, Ok(())) => {
                 self.load(&sender);
                 // Only fails if the window has been closed.
-                let _ = sender.output(Output::Changed);
+                let _ = sender.output(Output::ImportRejected(source, path));
                 return;
             }
-            CommandOutput::Overridden(Err(error)) => {
+            CommandOutput::Rejected(_, _, Err(error)) => {
                 toast::show_error(error);
                 return;
             }
@@ -495,11 +495,12 @@ impl SourcePage {
         let (Some(row), Some(selected)) = (&self.row, self.files.selected()) else {
             return;
         };
-        let folder = row.source.folder.clone();
+        let source = row.source.clone();
         sender.spawn_oneshot_command(move || {
             let files = [selected.file];
-            let result = sources::override_records(&folder, &files, Database::reject_match);
-            CommandOutput::Overridden(result)
+            let result = sources::override_records(&source.folder, &files, Database::reject_match);
+            let [file] = files;
+            CommandOutput::Rejected(source, file.path, result)
         });
     }
 
