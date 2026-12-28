@@ -31,6 +31,9 @@ pub struct Details {
     labels: Labels,
     exiftool: Exiftool,
     selected: Option<Selected>,
+    /// How many files are selected, and their size, if there are several. `selected` is then `None`.
+    several: Option<(usize, u64)>,
+    locked: Locked,
     preview: Option<gdk::Texture>,
     /// `None` until the file has been read.
     metadata: Option<Result<Metadata, Unreadable>>,
@@ -47,6 +50,17 @@ pub struct Labels {
     pub title: &'static str,
     pub done: &'static str,
     pub not_done: &'static str,
+    /// Whether there are buttons to change metadata.
+    pub can_edit: bool,
+}
+
+/// What stands in the way of changing the metadata of the selected files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Locked {
+    /// How many of them are uploaded.
+    pub uploaded: usize,
+    /// Whether a job is running.
+    pub is_busy: bool,
 }
 
 /// The file to show, and whether it is done.
@@ -60,6 +74,9 @@ pub struct Selected {
 pub enum Input {
     /// Another file was selected, or none.
     Show(Option<Selected>),
+    /// This many files were selected, with this size in all.
+    ShowSeveral(usize, u64),
+    Locked(Locked),
     /// Whether the file is done may have changed.
     Refresh,
     Metadata(PathBuf, Result<Metadata, Unreadable>),
@@ -71,6 +88,8 @@ pub enum Input {
 pub enum Output {
     /// The close button was clicked.
     Close,
+    /// Correct when the selected files were taken.
+    ShiftTime,
 }
 
 #[relm4::component(pub)]
@@ -152,6 +171,8 @@ impl Component for Details {
                 gtk::ListBox {
                     set_selection_mode: gtk::SelectionMode::None,
                     add_css_class: "boxed-list",
+                    #[watch]
+                    set_visible: model.several.is_none(),
 
                     adw::ActionRow {
                         set_title: "Camera",
@@ -201,9 +222,30 @@ impl Component for Details {
                     set_spacing: 8,
 
                     gtk::Button {
+                        set_label: "Shift Time…",
+                        set_visible: model.labels.can_edit,
+                        #[watch]
+                        set_sensitive: model.can_edit(),
+                        connect_clicked[sender] => move |_| {
+                            let _ = sender.output(Output::ShiftTime);
+                        },
+                    },
+                    gtk::Button {
                         set_label: "All Tags",
+                        #[watch]
+                        set_visible: model.several.is_none(),
                         connect_clicked => Input::ShowAllTags,
                     },
+                },
+
+                gtk::Label {
+                    set_xalign: 0.0,
+                    set_wrap: true,
+                    set_visible: model.labels.can_edit,
+                    add_css_class: "caption",
+                    add_css_class: "dim-label",
+                    #[watch]
+                    set_label: &model.edit_hint(),
                 },
             },
         }
@@ -218,6 +260,8 @@ impl Component for Details {
             labels,
             exiftool,
             selected: None,
+            several: None,
+            locked: Locked::default(),
             preview: None,
             metadata: None,
             reading: None,
@@ -234,17 +278,19 @@ impl Component for Details {
                 }
             }
             Input::Show(selected) => {
-                if let Some(reading) = self.reading.take() {
-                    reading.abort();
-                }
-                self.preview = None;
-                self.metadata = None;
+                self.clear();
                 self.reading = selected.as_ref().map(|selected| {
                     let path = selected.file.path.clone();
                     glib::spawn_future_local(read(self.exiftool.clone(), path, sender))
                 });
                 self.selected = selected;
             }
+            Input::ShowSeveral(count, size) => {
+                self.clear();
+                self.selected = None;
+                self.several = Some((count, size));
+            }
+            Input::Locked(locked) => self.locked = locked,
             // Another file can have been selected while these were on their way.
             Input::Metadata(path, metadata) if self.shows(&path) => self.metadata = Some(metadata),
             Input::Preview(path, preview) if self.shows(&path) => self.preview = Some(preview),
@@ -259,7 +305,7 @@ async fn read(exiftool: Exiftool, path: PathBuf, sender: ComponentSender<Details
     // Starts now, on a thread of its own.
     let preview = gio::spawn_blocking({
         let path = path.clone();
-        move || load_preview(&path)
+        move || load_preview(&path, PREVIEW_SIDE)
     });
     let metadata = metadata::read(&exiftool, &path).await.map_err(|error| {
         warn!("no metadata: {:#}", anyhow::Error::from(error));
@@ -272,8 +318,9 @@ async fn read(exiftool: Exiftool, path: PathBuf, sender: ComponentSender<Details
     }
 }
 
-fn load_preview(path: &Path) -> Option<gdk::Texture> {
-    let image = thumbnail::shrink(path, PREVIEW_SIDE)
+/// Makes a small version of a photo or video, with its longest side this many pixels.
+pub fn load_preview(path: &Path, side: u32) -> Option<gdk::Texture> {
+    let image = thumbnail::shrink(path, side)
         .map_err(|error| warn!("no preview: {:#}", anyhow::Error::from(error)))
         .ok()?
         .into_rgb8();
@@ -291,6 +338,42 @@ fn load_preview(path: &Path) -> Option<gdk::Texture> {
 }
 
 impl Details {
+    /// Forgets the file that was shown.
+    fn clear(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            reading.abort();
+        }
+        self.preview = None;
+        self.metadata = None;
+        self.several = None;
+    }
+
+    /// How many files are selected.
+    fn count(&self) -> usize {
+        match self.several {
+            Some((count, _)) => count,
+            None => usize::from(self.selected.is_some()),
+        }
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.locked.is_busy && self.locked.uploaded < self.count()
+    }
+
+    fn edit_hint(&self) -> String {
+        match (self.locked.uploaded, self.count()) {
+            (0, _) => "Fix metadata before uploading. Uploaded files are read-only.".to_owned(),
+            (uploaded, count) if uploaded >= count => {
+                "Uploaded files are read-only, as Immich already has them.".to_owned()
+            }
+            (uploaded, count) => {
+                format!(
+                    "{uploaded} of {count} are uploaded, and so read-only. They are left as they are."
+                )
+            }
+        }
+    }
+
     fn shows(&self, path: &Path) -> bool {
         self.selected
             .as_ref()
@@ -319,6 +402,9 @@ impl Details {
         if self.preview.is_some() {
             return None;
         }
+        if self.several.is_some() {
+            return Some("image-x-generic-symbolic");
+        }
         Some(match self.selected.as_ref()?.file.kind {
             MediaKind::Video => "video-x-generic-symbolic",
             MediaKind::Photo | MediaKind::Raw | MediaKind::Sidecar => "image-x-generic-symbolic",
@@ -326,6 +412,9 @@ impl Details {
     }
 
     fn name(&self) -> String {
+        if let Some((count, _)) = self.several {
+            return items(count);
+        }
         let name = self
             .selected
             .as_ref()
@@ -335,6 +424,9 @@ impl Details {
 
     /// The kind and size of the file, and the length and frame rate of a video.
     fn summary(&self) -> String {
+        if let Some((_, size)) = self.several {
+            return format!("Selected · {}", glib::format_size(size));
+        }
         let Some(Selected { file, .. }) = &self.selected else {
             return String::new();
         };
@@ -451,7 +543,16 @@ fn length(seconds: f64) -> String {
     }
 }
 
-fn utc_offset(seconds: i32) -> String {
+/// Writes a number of files as in "7 items".
+pub fn items(count: usize) -> String {
+    if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    }
+}
+
+pub fn utc_offset(seconds: i32) -> String {
     let sign = if seconds < 0 { '-' } else { '+' };
     let minutes = seconds.abs() / 60;
     format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)

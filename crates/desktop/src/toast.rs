@@ -13,8 +13,16 @@ pub struct Message {
     text: String,
     /// Whether it stays until it is closed, instead of going away by itself.
     is_persistent: bool,
-    /// Whether it has a button that opens the library.
-    offers_review: bool,
+    button: Option<Button>,
+}
+
+/// What a message offers to do.
+#[derive(Debug)]
+enum Button {
+    /// Open the library at what is new.
+    Review,
+    /// Undo this batch of changes to metadata.
+    Undo { batch: i64, description: String },
 }
 
 /// Shows a message that goes away by itself.
@@ -22,7 +30,7 @@ pub fn show(text: impl Into<String>) {
     send(Message {
         text: text.into(),
         is_persistent: false,
-        offers_review: false,
+        button: None,
     });
 }
 
@@ -31,7 +39,16 @@ pub fn show_with_review(text: impl Into<String>) {
     send(Message {
         text: text.into(),
         is_persistent: false,
-        offers_review: true,
+        button: Some(Button::Review),
+    });
+}
+
+/// Shows a message about a change to metadata, with a button that undoes it.
+pub fn show_with_undo(text: impl Into<String>, batch: i64, description: String) {
+    send(Message {
+        text: text.into(),
+        is_persistent: false,
+        button: Some(Button::Undo { batch, description }),
     });
 }
 
@@ -52,7 +69,7 @@ impl Message {
         Self {
             text: format!("{:#}", error.into()),
             is_persistent: true,
-            offers_review: false,
+            button: None,
         }
     }
 
@@ -68,9 +85,19 @@ impl Message {
             // 0 means that it never times out.
             toast.set_timeout(0);
         }
-        if self.offers_review {
-            toast.set_button_label(Some("Review"));
-            toast.connect_button_clicked(|_| WINDOW.sender().emit(Input::Review));
+        match self.button {
+            None => {}
+            Some(Button::Review) => {
+                toast.set_button_label(Some("Review"));
+                toast.connect_button_clicked(|_| WINDOW.sender().emit(Input::Review));
+            }
+            Some(Button::Undo { batch, description }) => {
+                toast.set_button_label(Some("Undo"));
+                toast.connect_button_clicked(move |_| {
+                    let description = description.clone();
+                    WINDOW.sender().emit(Input::Undo { batch, description });
+                });
+            }
         }
         toast
     }

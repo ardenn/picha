@@ -393,6 +393,23 @@ impl Database {
         Ok(statement.exists((server.to_string(), checksum))?)
     }
 
+    /// Whether any server had this file in `folder` at the last sync with it. `false` in the same cases as
+    /// [`Self::is_uploaded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_uploaded_anywhere(
+        &self,
+        folder: &Path,
+        file: &MediaFile,
+    ) -> Result<bool, DatabaseError> {
+        match self.saved_checksum(folder, file)? {
+            Some(checksum) => self.is_on_any_server(&checksum),
+            None => Ok(false),
+        }
+    }
+
     /// Whether any server had a file with these contents at the last sync with it.
     pub(crate) fn is_on_any_server(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
         let mut statement = self
@@ -472,6 +489,13 @@ impl Database {
             (edit.old_checksum, edit.new_checksum),
         )?;
         self.save_checksum(import_folder, edit.new_file, &edit.new_checksum)?;
+        // Saves reading the photo again, unless the change was about its location.
+        let is_about_location = edit.tags.iter().any(|change| change.tag.contains("GPS"));
+        if !is_about_location
+            && let Some(has_location) = self.saved_location(import_folder, edit.old_file)?
+        {
+            self.save_location(import_folder, edit.new_file, has_location)?;
+        }
         transaction.commit()?;
         Ok(())
     }

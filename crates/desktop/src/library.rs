@@ -13,6 +13,7 @@ use jiff::{ZonedDateTime, civil::Date};
 use picha_core::{
     ServerId,
     database::Database,
+    edit::PlannedEdit,
     exiftool::Exiftool,
     library,
     location::{self, LocationError},
@@ -28,10 +29,11 @@ use relm4::{
 use tracing::{debug, warn};
 
 use crate::{
-    details::{self, Details, Labels, Selected},
+    details::{self, Details, Labels, Locked, Selected, items},
     file_set::{FileSet, Filter, Listed, Marks},
     kinds::Kinds,
     progress::Activity,
+    shift_time::{self, ShiftTime},
     source_page::After,
     thumbnails::Thumbnails,
 };
@@ -54,10 +56,17 @@ pub struct Library {
     kinds: Rc<Cell<Kinds>>,
     /// Whether a folder has been read.
     is_loaded: bool,
-    grid: TypedGridView<Tile, gtk::SingleSelection>,
+    grid: TypedGridView<Tile, gtk::MultiSelection>,
     thumbnails: Thumbnails,
-    /// The panel about the selected file.
+    /// The panel about the selected files.
     details: Controller<Details>,
+    exiftool: Exiftool,
+    /// The selected files, as the panel was last told.
+    shown: Vec<MediaFile>,
+    /// Files that any server has, and so can't be changed any more.
+    uploaded: HashSet<PathBuf>,
+    /// The dialog that was opened last. It stops working if this is dropped.
+    shift_time: Option<Controller<ShiftTime>>,
     /// New photos of which it isn't known whether they have a location.
     to_locate: Vec<MediaFile>,
     /// Photos that were looked at, so that one that can't be read isn't tried over and over.
@@ -83,8 +92,10 @@ pub enum Input {
     InImmich(PathBuf),
     /// The page is about to be opened.
     Opening,
-    /// Another file was selected, or none.
+    /// Other files may be selected.
     Selected,
+    /// Correct when the selected files were taken.
+    ShiftTime,
     /// Close the details.
     Unselect,
     /// A filter was chosen.
@@ -104,7 +115,12 @@ pub enum Input {
 pub enum Output {
     /// Upload what isn't in Immich yet.
     Sync(Unlocated),
-    /// Stop the sync that is running.
+    /// Change metadata. The user has reviewed this.
+    Edit {
+        description: String,
+        edits: Vec<PlannedEdit>,
+    },
+    /// Stop the job that is running.
     Cancel,
     /// This many photos have no location, so nothing was uploaded.
     NeedsReview(usize),
@@ -135,6 +151,8 @@ pub struct Contents {
     files: Vec<Listed>,
     /// New photos of which it isn't known whether they have a location.
     to_locate: Vec<MediaFile>,
+    /// Those that any server has.
+    uploaded: HashSet<PathBuf>,
 }
 
 #[relm4::component(pub)]
@@ -238,7 +256,7 @@ impl Component for Library {
                     set_min_sidebar_width: 280.0,
                     set_max_sidebar_width: 340.0,
                     set_sidebar: Some(model.details.widget()),
-                    // The panel is there for as long as a file is selected.
+                    // The panel is there for as long as anything is selected.
                     #[watch]
                     set_show_sidebar: model.has_selection(),
                     // On top of the files, it can also be hidden by clicking beside it.
@@ -341,7 +359,7 @@ impl Component for Library {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let files = FileSet::new();
-        let mut grid = TypedGridView::<Tile, gtk::SingleSelection>::new();
+        let mut grid = TypedGridView::<Tile, gtk::MultiSelection>::new();
         let shows = files.predicate();
         grid.add_filter(move |tile| shows(&tile.marks));
         let kinds = Rc::new(Cell::new(Kinds::All));
@@ -349,22 +367,28 @@ impl Component for Library {
             let kinds = Rc::clone(&kinds);
             move |tile| kinds.get().shows(tile.file.kind)
         });
-        // Otherwise the first file would be selected from the start.
-        grid.selection_model.set_autoselect(false);
-        grid.selection_model.set_can_unselect(true);
-        grid.selection_model.connect_selected_item_notify({
+        // Drag from a gap between the photos to select those in a rectangle.
+        grid.view.set_enable_rubberband(true);
+        grid.selection_model.connect_selection_changed({
             let sender = sender.clone();
-            move |_| sender.input(Input::Selected)
+            move |_, _, _| sender.input(Input::Selected)
+        });
+        // A selected photo can also go away, which doesn't count as a change of the selection.
+        grid.selection_model.connect_items_changed({
+            let sender = sender.clone();
+            move |_, _, _, _| sender.input(Input::Selected)
         });
         let labels = Labels {
             title: "Immich",
             done: "In Immich",
             not_done: "Not uploaded yet",
+            can_edit: true,
         };
         let details = Details::builder()
-            .launch((labels, exiftool))
-            .forward(sender.input_sender(), |details::Output::Close| {
-                Input::Unselect
+            .launch((labels, exiftool.clone()))
+            .forward(sender.input_sender(), |output| match output {
+                details::Output::Close => Input::Unselect,
+                details::Output::ShiftTime => Input::ShiftTime,
             });
         let model = Library {
             folder: None,
@@ -374,7 +398,11 @@ impl Component for Library {
             is_loaded: false,
             grid,
             thumbnails: Thumbnails::new(),
+            exiftool,
             details,
+            shown: Vec::new(),
+            uploaded: HashSet::new(),
+            shift_time: None,
             to_locate: Vec::new(),
             located: HashSet::new(),
             is_locating: false,
@@ -399,7 +427,7 @@ impl Component for Library {
         let show_day = {
             let adjustment = adjustment.clone();
             let label = widgets.day_label.clone();
-            move |items: &gtk::SingleSelection| {
+            move |items: &gtk::MultiSelection| {
                 let top = adjustment.value() / adjustment.upper();
                 if let Some(time) = time_at(items, position_at(top, items.n_items())) {
                     label.set_label(&day(time, ZonedDateTime::now().date()));
@@ -420,6 +448,7 @@ impl Component for Library {
             Input::Show { can_sync, activity } => {
                 self.can_sync = can_sync;
                 self.activity = activity;
+                self.update_locked();
             }
             Input::Load { folder, server } => {
                 self.folder = Some(folder.clone());
@@ -435,6 +464,8 @@ impl Component for Library {
             }
             Input::InImmich(path) => {
                 self.files.mark_done(&path);
+                self.uploaded.insert(path);
+                self.update_locked();
                 self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
@@ -452,11 +483,9 @@ impl Component for Library {
             Input::UploadWhenLocated => self.after_locating = After::Upload,
             // Some may not have been looked at yet, and the sync then holds back those without a location.
             Input::Sync => _ = sender.output(Output::Sync(Unlocated::HoldBack)),
-            Input::Selected => self.details.emit(details::Input::Show(self.selected())),
-            Input::Unselect => {
-                let selection = &self.grid.selection_model;
-                selection.set_selected(gtk::INVALID_LIST_POSITION);
-            }
+            Input::Selected => self.show_selected(),
+            Input::ShiftTime => self.open_shift_time(&sender, root),
+            Input::Unselect => _ = self.grid.selection_model.unselect_all(),
         }
     }
 
@@ -473,7 +502,9 @@ impl Component for Library {
                 server,
                 contents,
             } if self.folder.as_ref() == Some(&folder) && self.server == server => {
+                self.uploaded = contents.uploaded;
                 self.show(&folder, contents.files);
+                self.update_locked();
                 self.to_locate = contents.to_locate;
                 self.locate(&sender);
                 self.details.emit(details::Input::Refresh);
@@ -513,6 +544,11 @@ impl Library {
             return;
         }
         debug!("showing {} files in {}", self.files.len(), folder.display());
+        let selected: HashSet<PathBuf> = self
+            .selected()
+            .into_iter()
+            .map(|selected| selected.file.path)
+            .collect();
         self.grid.clear();
         let folder: Rc<Path> = folder.into();
         self.grid
@@ -522,6 +558,28 @@ impl Library {
                 marks: marks.clone(),
                 thumbnails: self.thumbnails.clone(),
             }));
+        self.select(&selected);
+    }
+
+    /// Selects the files with these paths again, and scrolls to the first.
+    fn select(&self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let selection = &self.grid.selection_model;
+        let positions = (0..selection.n_items()).filter(|position| {
+            let tile = self.grid.get_visible(*position);
+            tile.is_some_and(|tile| paths.contains(&tile.borrow().file.path))
+        });
+        let mut is_first = true;
+        for position in positions {
+            selection.select_item(position, false);
+            if std::mem::take(&mut is_first) {
+                self.grid
+                    .view
+                    .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+            }
+        }
     }
 
     /// Looks for photos without a location in the background, unless that is going on already.
@@ -608,18 +666,75 @@ impl Library {
     }
 
     fn has_selection(&self) -> bool {
-        self.grid.selection_model.selected_item().is_some()
+        !self.grid.selection_model.selection().is_empty()
     }
 
-    fn selected(&self) -> Option<Selected> {
-        let tile = self
-            .grid
-            .get_visible(self.grid.selection_model.selected())?;
-        let tile = tile.borrow();
-        Some(Selected {
-            file: tile.file.clone(),
-            is_done: tile.marks.is_done.clone(),
-        })
+    fn selected(&self) -> Vec<Selected> {
+        let positions = self.grid.selection_model.selection();
+        // The number of positions, which always fits as each is a `u32`.
+        let count = u32::try_from(positions.size()).unwrap_or(u32::MAX);
+        (0..count)
+            .filter_map(|index| {
+                let tile = self.grid.get_visible(positions.nth(index))?;
+                let tile = tile.borrow();
+                Some(Selected {
+                    file: tile.file.clone(),
+                    is_done: tile.marks.is_done.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Tells the panel which files are selected, if that has changed.
+    fn show_selected(&mut self) {
+        let mut selected = self.selected();
+        let files: Vec<_> = selected.iter().map(|one| one.file.clone()).collect();
+        if files == self.shown {
+            return;
+        }
+        self.details.emit(if selected.len() > 1 {
+            let size = files.iter().map(|file| file.size).sum();
+            details::Input::ShowSeveral(files.len(), size)
+        } else {
+            details::Input::Show(selected.pop())
+        });
+        self.shown = files;
+        self.update_locked();
+    }
+
+    /// Tells the panel whether the selected files can be changed.
+    fn update_locked(&self) {
+        let is_uploaded = |file: &&MediaFile| self.uploaded.contains(&file.path);
+        self.details.emit(details::Input::Locked(Locked {
+            uploaded: self.shown.iter().filter(is_uploaded).count(),
+            is_busy: self.activity != Activity::Idle,
+        }));
+    }
+
+    fn open_shift_time(&mut self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let can_change = |file: &&MediaFile| !self.uploaded.contains(&file.path);
+        let all: Vec<_> = self.files.iter().map(|(file, _)| file).collect();
+        let paired = other_halves(&self.shown, &all);
+        let dialog = ShiftTime::builder()
+            .launch(shift_time::Init {
+                folder,
+                exiftool: self.exiftool.clone(),
+                thumbnails: self.thumbnails.clone(),
+                files: self.shown.iter().filter(can_change).cloned().collect(),
+                paired: paired.into_iter().filter(can_change).cloned().collect(),
+            })
+            .forward(
+                sender.output_sender(),
+                |shift_time::Output::Write { description, edits }| Output::Edit {
+                    description,
+                    edits,
+                },
+            );
+        dialog.widget().present(Some(root));
+        self.shift_time = Some(dialog);
     }
 
     fn report_not_uploaded(&self, sender: &ComponentSender<Self>) {
@@ -695,6 +810,26 @@ impl Library {
     }
 }
 
+/// Finds the files that are a pair with one of `selected`, a raw photo and a JPEG with the same name, but aren't
+/// selected themselves.
+fn other_halves<'a>(selected: &[MediaFile], all: &[&'a MediaFile]) -> Vec<&'a MediaFile> {
+    let other_kind = |kind| match kind {
+        MediaKind::Raw => Some(MediaKind::Photo),
+        MediaKind::Photo => Some(MediaKind::Raw),
+        MediaKind::Video | MediaKind::Sidecar => None,
+    };
+    let wanted: HashSet<_> = selected
+        .iter()
+        .filter_map(|file| Some((file.path.with_extension(""), other_kind(file.kind)?)))
+        .collect();
+    let selected: HashSet<_> = selected.iter().map(|file| &file.path).collect();
+    all.iter()
+        .filter(|file| wanted.contains(&(file.path.with_extension(""), file.kind)))
+        .filter(|file| !selected.contains(&file.path))
+        .copied()
+        .collect()
+}
+
 struct Message {
     icon: &'static str,
     title: &'static str,
@@ -720,11 +855,7 @@ fn counts(files: usize, new: usize, unlocated: usize) -> String {
     if unlocated > 0 {
         return format!("{new} new · {unlocated} no location");
     }
-    let files = if files == 1 {
-        "1 item".to_owned()
-    } else {
-        format!("{files} items")
-    };
+    let files = items(files);
     match new {
         0 => format!("{files} · everything uploaded"),
         _ => format!("{files} · {new} not uploaded"),
@@ -732,7 +863,7 @@ fn counts(files: usize, new: usize, unlocated: usize) -> String {
 }
 
 /// When the photo at this position in the grid was taken.
-fn time_at(items: &gtk::SingleSelection, position: u32) -> Option<SystemTime> {
+fn time_at(items: &gtk::MultiSelection, position: u32) -> Option<SystemTime> {
     // Relm4 wraps each tile in an object, as GTK's lists only take those.
     let item = items
         .item(position)?
@@ -768,11 +899,21 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
     };
     let has_location = |file: &MediaFile| database.as_ref()?.saved_location(folder, file).ok()?;
 
+    let is_uploaded = |file: &MediaFile| {
+        let database = database.as_ref();
+        database
+            .is_some_and(|database| database.is_uploaded_anywhere(folder, file).unwrap_or(false))
+    };
+
     let mut to_locate = Vec::new();
+    let mut uploaded = HashSet::new();
     let files = library::list(folder)
         .into_iter()
         .map(|file| {
             let is_done = is_in_immich(&file);
+            if is_uploaded(&file) {
+                uploaded.insert(file.path.clone());
+            }
             let mut is_unlocated = false;
             if !is_done && location::is_expected(file.kind) {
                 match has_location(&file) {
@@ -787,7 +928,11 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
             }
         })
         .collect();
-    Contents { files, to_locate }
+    Contents {
+        files,
+        to_locate,
+        uploaded,
+    }
 }
 
 /// Returns the position of the item that is this far down the grid, where 0 is the top and 1 is the bottom.
@@ -991,5 +1136,27 @@ mod tests {
         assert!(!this_year.contains(&year.to_string()));
         let later = jiff::civil::date(year + 1, 1, 1);
         assert_eq!(day(time, later), format!("{this_year} {year}"));
+    }
+
+    #[test]
+    fn finds_the_other_half_of_a_pair() {
+        let file = |path: &str, kind| MediaFile {
+            path: path.into(),
+            kind,
+            size: 1,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let raw = file("/a/1.RAF", MediaKind::Raw);
+        let jpeg = file("/a/1.JPG", MediaKind::Photo);
+        let others = [
+            file("/b/1.JPG", MediaKind::Photo),
+            file("/a/2.JPG", MediaKind::Photo),
+            file("/a/1.MOV", MediaKind::Video),
+        ];
+        let all: Vec<_> = [&raw, &jpeg].into_iter().chain(&others).collect();
+        assert_eq!(other_halves(std::slice::from_ref(&raw), &all), [&jpeg]);
+        assert_eq!(other_halves(std::slice::from_ref(&jpeg), &all), [&raw]);
+        assert!(other_halves(&[raw.clone(), jpeg.clone()], &all).is_empty());
+        assert!(other_halves(&others, &all).is_empty());
     }
 }

@@ -35,7 +35,8 @@ pub struct Taken {
 }
 
 /// What to ask `exiftool` for. Everything [`plan`] and [`taken`] look at.
-pub(super) const TAGS: [&str; 12] = [
+pub(super) const TAGS: [&str; 13] = [
+    "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
     "-ModifyDate",

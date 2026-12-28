@@ -23,6 +23,18 @@ pub struct Config {
     pub servers: BTreeMap<ServerId, ServerConfig>,
     #[serde(skip_serializing_if = "ImportConfig::is_default")]
     pub import: ImportConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<CameraConfig>,
+}
+
+/// What was learned about a camera.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraConfig {
+    /// Its model, as it writes that in its photos.
+    pub id: String,
+    /// What to add to its time to get the right one, so negative if its clock is fast.
+    pub clock_offset_secs: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +127,21 @@ impl Config {
                 known: ids.join(", "),
             }
         })
+    }
+
+    /// What to add to the time of this camera to get the right one, if that was saved.
+    #[must_use]
+    pub fn clock_offset(&self, camera: &str) -> Option<i64> {
+        let camera = self.cameras.iter().find(|known| known.id == camera)?;
+        Some(camera.clock_offset_secs)
+    }
+
+    pub fn set_clock_offset(&mut self, camera: &str, seconds: i64) {
+        self.cameras.retain(|known| known.id != camera);
+        self.cameras.push(CameraConfig {
+            id: camera.to_owned(),
+            clock_offset_secs: seconds,
+        });
     }
 
     /// Returns the folder that files are imported into, which may not exist yet. Unless it is set, this is `Picha` in
@@ -214,6 +241,7 @@ mod tests {
             default: Some(home.clone()),
             servers: BTreeMap::from([(home, server)]),
             import: ImportConfig::default(),
+            cameras: Vec::new(),
         }
     }
 
@@ -325,5 +353,20 @@ mod tests {
         let server = config.servers[&"home".parse().unwrap()].clone();
         config.servers.insert("home-2".parse().unwrap(), server);
         assert_eq!(config.suggest_id("HOME").to_string(), "home-3");
+    }
+
+    #[test]
+    fn keeps_one_clock_offset_for_each_camera() {
+        let (_folder, path) = config_file("");
+        let mut config = with_url("http://photos.home");
+        config.set_clock_offset("X-T50", 3600);
+        config.set_clock_offset("HERO13 Black", 5);
+        config.set_clock_offset("X-T50", -37);
+        config.save(&path).unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.cameras.len(), 2);
+        assert_eq!(config.clock_offset("X-T50"), Some(-37));
+        assert_eq!(config.clock_offset("Other"), None);
     }
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 use adw::prelude::*;
 use jiff::ZonedDateTime;
 use picha_core::{
+    edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
     media::MediaKind,
     sync::{self, SyncError, SyncEvent},
@@ -27,6 +28,8 @@ pub enum Kind {
     Import(String),
     /// To the server with this name.
     Sync(String),
+    /// A change to metadata, with this description.
+    Edit(String),
 }
 
 impl Kind {
@@ -36,6 +39,7 @@ impl Kind {
             (Self::Import(source), false) => format!("Import from {source}"),
             (Self::Sync(server), true) => format!("Uploading to {server}"),
             (Self::Sync(server), false) => format!("Upload to {server}"),
+            (Self::Edit(description), _) => description.clone(),
         }
     }
 
@@ -44,7 +48,13 @@ impl Kind {
         match self {
             Self::Import(_) => "imported",
             Self::Sync(_) => "uploaded",
+            Self::Edit(_) => "changed",
         }
+    }
+
+    /// Whether it makes sense to do it again. A change to metadata has to be worked out and reviewed anew.
+    fn can_repeat(&self) -> bool {
+        !matches!(self, Self::Edit(_))
     }
 }
 
@@ -109,10 +119,19 @@ impl From<Result<sync::Summary, SyncError>> for Outcome {
     }
 }
 
+impl From<Result<edit::Summary, EditError>> for Outcome {
+    fn from(result: Result<edit::Summary, EditError>) -> Self {
+        result.map_or_else(Self::failed, |summary| {
+            Self::completed_or_cancelled(summary.is_cancelled)
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum Input {
     Import(ImportEvent),
     Sync(SyncEvent),
+    Edit(EditEvent),
     /// The job has been told to stop.
     Stopping,
     Ended(Outcome),
@@ -372,7 +391,7 @@ impl Component for JobRow {
                             gtk::Button {
                                 set_label: "Retry",
                                 #[watch]
-                                set_visible: !model.is_active(),
+                                set_visible: !model.is_active() && model.kind.can_repeat(),
                                 #[watch]
                                 set_sensitive: model.can_retry,
                                 connect_clicked[sender] => move |_| {
@@ -416,6 +435,16 @@ impl Component for JobRow {
         match input {
             Input::Import(event) => self.advance(&sender, |progress| progress.apply_import(event)),
             Input::Sync(event) => self.advance(&sender, |progress| progress.apply_sync(event)),
+            Input::Edit(event) => {
+                if let EditEvent::Written {
+                    path,
+                    original: Original::Missed,
+                } = &event
+                {
+                    warn!("the original of {} was not changed", path.display());
+                }
+                self.advance(&sender, |progress| progress.apply_edit(event));
+            }
             Input::Stopping => {
                 // The job may have ended just before the click arrived.
                 if self.state == State::Running {

@@ -9,6 +9,7 @@ use picha_core::{
     config::{self, Config, ConfigError},
     connection::{Connection, ConnectionError, find_connection},
     database::{Database, DatabaseError, Source},
+    edit::{self, EditError, EditEvent, PlannedEdit},
     exiftool::Exiftool,
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
@@ -23,6 +24,7 @@ use tracing::{debug, warn};
 
 use crate::{
     add_source::{self, AddSource},
+    details::items,
     folder_chooser::choose_folder,
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
@@ -89,6 +91,7 @@ pub struct App {
     toasts: adw::ToastOverlay,
     /// Why the sources couldn't be read, if the last attempt failed.
     sources_error: Option<String>,
+    exiftool: Exiftool,
 }
 
 /// What can be opened from the sidebar.
@@ -119,6 +122,8 @@ pub enum Job {
         server: ServerId,
         unlocated: Unlocated,
     },
+    /// Changing metadata.
+    Edit,
 }
 
 impl Job {
@@ -135,9 +140,21 @@ impl Job {
                 server == other_server
                     && (unlocated == other_unlocated || *unlocated == Unlocated::Upload)
             }
+            // Two changes needn't be about the same files.
+            (Self::Edit, _) => false,
             _ => self == other,
         }
     }
+}
+
+/// How to change metadata.
+enum EditWork {
+    Apply {
+        description: String,
+        edits: Vec<PlannedEdit>,
+    },
+    /// Undo the batch with this ID in the history.
+    Undo(i64),
 }
 
 /// A job with a row in the sidebar.
@@ -244,6 +261,16 @@ pub enum Input {
     OpenPreferences,
     PreferencesChanged(preferences::Output),
     Sync(Unlocated),
+    /// Change metadata. The user has reviewed this.
+    Edit {
+        description: String,
+        edits: Vec<PlannedEdit>,
+    },
+    /// Undo a change to metadata. The description is that of the change.
+    Undo {
+        batch: i64,
+        description: String,
+    },
 }
 
 /// What the work in the background sends back.
@@ -266,6 +293,12 @@ pub enum CommandOutput {
     SyncEnded(Result<sync::Summary, SyncError>),
     ImportEvent(ImportEvent),
     ImportEnded(Result<import::Summary, ImportError>),
+    EditEvent(EditEvent),
+    EditEnded {
+        result: Result<edit::Summary, EditError>,
+        /// What was done, if it wasn't itself to undo something.
+        description: Option<String>,
+    },
 }
 
 #[relm4::component(pub)]
@@ -550,12 +583,15 @@ impl Component for App {
                 sender.input_sender(),
                 |output| match output {
                     library::Output::Sync(unlocated) => Input::Sync(unlocated),
+                    library::Output::Edit { description, edits } => {
+                        Input::Edit { description, edits }
+                    }
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NeedsReview(photos) => Input::NeedsReview(photos),
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
                 },
             ),
-            source_page: SourcePage::builder().launch(exiftool).forward(
+            source_page: SourcePage::builder().launch(exiftool.clone()).forward(
                 sender.input_sender(),
                 |output| match output {
                     source_page::Output::Import(source, after) => Input::Import(source, after),
@@ -581,6 +617,7 @@ impl Component for App {
             percent: 0,
             toasts: adw::ToastOverlay::new(),
             sources_error: None,
+            exiftool,
         };
         model.look_up_server(&sender);
         load_sources(&sender);
@@ -675,6 +712,17 @@ impl Component for App {
             }
             Input::Import(source, after) => self.start_import(source, after, &sender),
             Input::Sync(unlocated) => self.start_sync(unlocated, &sender),
+            Input::Edit { description, edits } => {
+                let work = EditWork::Apply {
+                    description: description.clone(),
+                    edits,
+                };
+                self.start_edit(work, description, &sender);
+            }
+            Input::Undo { batch, description } => {
+                let title = edit::undo_description(&description);
+                self.start_edit(EditWork::Undo(batch), title, &sender);
+            }
         }
         self.update_pages();
     }
@@ -727,40 +775,7 @@ impl Component for App {
                 self.tell_running_job(job_row::Input::Import(event));
             }
             CommandOutput::ImportEnded(result) => {
-                self.load_library();
-                self.source_page.emit(source_page::Input::Reload);
-                self.count_new_files(&sender);
-                let is_open = matches!(
-                    (&self.job, &self.page),
-                    (Some(Job::Import(from)), Page::Source(open)) if from == open
-                );
-                let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
-                let imported = result.as_ref().map_or(0, |summary| summary.imported);
-                if is_open {
-                    self.source_page.emit(source_page::Input::Ended(imported));
-                }
-                let uploads_next = self.after_import == After::Upload
-                    && matches!(&result, Ok(summary) if !summary.is_cancelled);
-                let outcome = Outcome::from(result);
-                if !has_failures {
-                    let text = match (&outcome, imported) {
-                        (Outcome::Cancelled, _) => {
-                            format!("Import cancelled · {imported} imported")
-                        }
-                        (_, 0) => "Nothing new to import".to_owned(),
-                        _ => format!("{imported} imported"),
-                    };
-                    // The library shows the new files, and the page of the source has its own button for them.
-                    if imported > 0 && self.page != Page::Library && !is_open && !uploads_next {
-                        toast::show_with_review(text);
-                    } else {
-                        toast::show(text);
-                    }
-                }
-                self.end_job(outcome, has_failures);
-                if uploads_next {
-                    self.library.emit(library::Input::UploadWhenLocated);
-                }
+                self.import_ended(result, &sender);
             }
             CommandOutput::SyncEvent(event) => {
                 if let SyncEvent::Uploaded { path }
@@ -783,6 +798,13 @@ impl Component for App {
                     toast::show(upload_message(summary));
                 }
                 self.end_job(Outcome::from(result), has_failures);
+            }
+            CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
+            CommandOutput::EditEnded {
+                result,
+                description,
+            } => {
+                self.edit_ended(result, description, &sender);
             }
         }
         self.update_pages();
@@ -917,7 +939,7 @@ impl App {
         self.update_retries();
         let state = PageState {
             can_sync: self.can_sync(),
-            library_activity: self.activity(|job| matches!(job, Job::Sync { .. })),
+            library_activity: self.activity(|job| matches!(job, Job::Sync { .. } | Job::Edit)),
             source: self.open_source().cloned(),
             source_activity: self.activity(|job| {
                 matches!((job, &self.page), (Job::Import(from), Page::Source(open)) if from == open)
@@ -1085,6 +1107,72 @@ impl App {
         }
     }
 
+    fn import_ended(
+        &mut self,
+        result: Result<import::Summary, ImportError>,
+        sender: &ComponentSender<Self>,
+    ) {
+        self.load_library();
+        self.source_page.emit(source_page::Input::Reload);
+        self.count_new_files(sender);
+        let is_open = matches!(
+            (&self.job, &self.page),
+            (Some(Job::Import(from)), Page::Source(open)) if from == open
+        );
+        let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
+        let imported = result.as_ref().map_or(0, |summary| summary.imported);
+        if is_open {
+            self.source_page.emit(source_page::Input::Ended(imported));
+        }
+        let uploads_next = self.after_import == After::Upload
+            && matches!(&result, Ok(summary) if !summary.is_cancelled);
+        let outcome = Outcome::from(result);
+        if !has_failures {
+            let text = match (&outcome, imported) {
+                (Outcome::Cancelled, _) => {
+                    format!("Import cancelled · {imported} imported")
+                }
+                (_, 0) => "Nothing new to import".to_owned(),
+                _ => format!("{imported} imported"),
+            };
+            // The library shows the new files, and the page of the source has its own button for them.
+            if imported > 0 && self.page != Page::Library && !is_open && !uploads_next {
+                toast::show_with_review(text);
+            } else {
+                toast::show(text);
+            }
+        }
+        self.end_job(outcome, has_failures);
+        if uploads_next {
+            self.library.emit(library::Input::UploadWhenLocated);
+        }
+    }
+
+    fn edit_ended(
+        &mut self,
+        result: Result<edit::Summary, EditError>,
+        description: Option<String>,
+        sender: &ComponentSender<Self>,
+    ) {
+        self.load_library();
+        // An original that is linked to an imported file was changed too.
+        self.source_page.emit(source_page::Input::Reload);
+        self.count_new_files(sender);
+        let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
+        if let Ok(summary) = &result
+            && !has_failures
+        {
+            let text = edit_message(summary);
+            match (summary.batch, description) {
+                (Some(batch), Some(description)) if summary.changed > 0 => {
+                    toast::show_with_undo(text, batch, description);
+                }
+                _ => toast::show(text),
+            }
+        }
+        self.end_job(Outcome::from(result), has_failures);
+    }
+
     /// Keeps the row of the job that was running only if something in it needs attention.
     fn end_job(&mut self, outcome: Outcome, has_failures: bool) {
         let is_cancelled = outcome == Outcome::Cancelled;
@@ -1136,6 +1224,7 @@ impl App {
                         .any(|row| row.is_available && row.source.folder == *folder)
             }
             Job::Sync { server, .. } => self.can_sync() && self.server_id.as_ref() == Some(server),
+            Job::Edit => false,
         }
     }
 
@@ -1157,6 +1246,7 @@ impl App {
                 }
             }
             Job::Sync { unlocated, .. } => self.start_sync(unlocated, sender),
+            Job::Edit => {}
         }
     }
 
@@ -1211,6 +1301,25 @@ impl App {
                 .drop_on_shutdown()
         });
     }
+
+    /// Changes metadata in the background, which reports back through `update_cmd`.
+    fn start_edit(&mut self, work: EditWork, title: String, sender: &ComponentSender<Self>) {
+        if self.job.is_some() {
+            toast::show("Wait until the other job is done, then try again");
+            return;
+        }
+        let Some(folder) = self.import_folder.clone() else {
+            return;
+        };
+        self.start_job(Job::Edit, job_row::Kind::Edit(title), sender);
+
+        let (exiftool, cancel) = (self.exiftool.clone(), self.cancel.clone());
+        sender.command(move |output, shutdown| {
+            shutdown
+                .register(run_edit(exiftool, folder, work, cancel, output))
+                .drop_on_shutdown()
+        });
+    }
 }
 
 fn run_import(
@@ -1257,6 +1366,56 @@ async fn run_sync(
         forward
     );
     output.emit(CommandOutput::SyncEnded(result));
+}
+
+async fn run_edit(
+    exiftool: Exiftool,
+    folder: PathBuf,
+    work: EditWork,
+    cancel: CancellationToken,
+    output: Sender<CommandOutput>,
+) {
+    let (events, mut receiver) = mpsc::channel(100);
+    let forward = async {
+        while let Some(event) = receiver.recv().await {
+            output.emit(CommandOutput::EditEvent(event));
+        }
+    };
+    let (result, description) = match (Database::open_default(), work) {
+        (Err(error), _) => (Err(error.into()), None),
+        (Ok(database), EditWork::Apply { description, edits }) => {
+            let apply = edit::apply(
+                &exiftool,
+                database,
+                &folder,
+                &description,
+                edits,
+                &cancel,
+                events,
+            );
+            let (result, ()) = tokio::join!(apply, forward);
+            (result, Some(description))
+        }
+        (Ok(database), EditWork::Undo(batch)) => {
+            let undo = edit::undo(&exiftool, database, &folder, batch, &cancel, events);
+            let (result, ()) = tokio::join!(undo, forward);
+            (result, None)
+        }
+    };
+    output.emit(CommandOutput::EditEnded {
+        result,
+        description,
+    });
+}
+
+/// Says how a change to metadata went in which nothing failed.
+fn edit_message(summary: &edit::Summary) -> String {
+    let changed = items(summary.changed);
+    if summary.is_cancelled {
+        format!("Cancelled · {changed} changed")
+    } else {
+        format!("{changed} changed")
+    }
 }
 
 /// Says how an upload went in which nothing failed.

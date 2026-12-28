@@ -282,12 +282,12 @@ impl Component for SourcePage {
             title: "Library",
             done: "Imported",
             not_done: "Not imported yet",
+            can_edit: false,
         };
         let details = Details::builder()
             .launch((labels, exiftool))
-            .forward(sender.input_sender(), |details::Output::Close| {
-                Input::Unselect
-            });
+            // It has no buttons for anything else.
+            .forward(sender.input_sender(), |_| Input::Unselect);
         // The item in the menu finds the action by its name, with the name of the group in front.
         let import_and_upload = gio::SimpleAction::new("import-and-upload", None);
         import_and_upload.connect_activate({

@@ -91,6 +91,20 @@ pub enum FileError {
     Mismatch { path: PathBuf, problem: String },
 }
 
+impl FileError {
+    /// The file it is about, if that is known.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Scan(_) => None,
+            Self::Gone(path) | Self::Changed(path) | Self::Uploaded(path) => Some(path),
+            Self::Io { path, .. } | Self::Refused { path, .. } | Self::Mismatch { path, .. } => {
+                Some(path)
+            }
+        }
+    }
+}
+
 /// Why nothing, or nothing more, was changed.
 #[derive(Debug, thiserror::Error)]
 pub enum EditError {
@@ -107,42 +121,71 @@ pub enum EditError {
 /// How many files ended each way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// The batch in the history, to undo it with. `None` if there was nothing to change.
+    pub batch: Option<i64>,
     pub changed: usize,
     pub failed: usize,
     /// Whether it was cancelled before every file was dealt with.
     pub is_cancelled: bool,
 }
 
-/// Works out what `change` would do to each of these files, without changing any.
+/// A file whose tags have been read, to work out changes from.
+#[derive(Debug, Clone)]
+pub struct Editable {
+    pub file: MediaFile,
+    tags: Tags,
+}
+
+impl Editable {
+    #[must_use]
+    pub fn taken(&self) -> Taken {
+        plan::taken(self.file.kind, &self.tags)
+    }
+
+    /// The model of the camera.
+    #[must_use]
+    pub fn camera(&self) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|(tag, _)| tag.ends_with(":Model"))
+            .map(|(_, model)| model.trim())
+    }
+
+    /// Works out what `change` would do, without changing the file.
+    #[must_use]
+    pub fn plan(&self, change: Change) -> PlannedEdit {
+        let tags = plan::plan(self.file.kind, &self.tags, change);
+        PlannedEdit {
+            before: self.taken(),
+            after: plan::taken(self.file.kind, &plan::changed(&self.tags, &tags)),
+            tags,
+            modified: new_modified(self.file.modified, change),
+            file: self.file.clone(),
+        }
+    }
+}
+
+/// Reads what is needed to change these files. One that can't be read has no tags, and so nothing to change.
 ///
 /// # Errors
 ///
-/// Returns an error if `exiftool` can't be used. A file that can't be read has nothing to change.
-pub async fn plan(
-    exiftool: &Exiftool,
-    files: &[MediaFile],
-    change: Change,
-) -> Result<Vec<PlannedEdit>, EditError> {
-    let mut planned = Vec::with_capacity(files.len());
+/// Returns an error if `exiftool` can't be used.
+pub async fn read(exiftool: &Exiftool, files: &[MediaFile]) -> Result<Vec<Editable>, EditError> {
+    let mut editable = Vec::with_capacity(files.len());
     for batch in files.chunks(BATCH) {
         let paths: Vec<&Path> = batch.iter().map(|file| file.path.as_path()).collect();
         let mut found = read_tags(exiftool, &TAGS, &paths).await?;
-        for (file, path) in batch.iter().zip(paths) {
-            let tags = path::absolute(path)
+        editable.extend(batch.iter().map(|file| {
+            let tags = path::absolute(&file.path)
                 .ok()
-                .and_then(|path| found.remove(path.to_str()?))
-                .unwrap_or_default();
-            let changes = plan::plan(file.kind, &tags, change);
-            planned.push(PlannedEdit {
-                before: plan::taken(file.kind, &tags),
-                after: plan::taken(file.kind, &plan::changed(&tags, &changes)),
-                tags: changes,
-                modified: new_modified(file.modified, change),
+                .and_then(|path| found.remove(path.to_str()?));
+            Editable {
                 file: file.clone(),
-            });
-        }
+                tags: tags.unwrap_or_default(),
+            }
+        }));
     }
-    Ok(planned)
+    Ok(editable)
 }
 
 /// The library goes by the modified time, so a file whose clock is corrected moves to the right day there too.
@@ -270,7 +313,7 @@ pub async fn undo(
             modified: file.old_modified,
         })
         .collect();
-    let description = format!("Undo {}", database.edit_description(batch)?);
+    let description = undo_description(&database.edit_description(batch)?);
     let undo = database.add_edit_batch(&description, Some(batch), Timestamp::now())?;
     run(
         exiftool,
@@ -282,6 +325,16 @@ pub async fn undo(
         events,
     )
     .await
+}
+
+/// The description of what undoes a change with this one. Undoing an undo is called a redo.
+#[must_use]
+pub fn undo_description(description: &str) -> String {
+    match description.split_once(' ') {
+        Some(("Undo", rest)) => format!("Redo {rest}"),
+        Some(("Redo", rest)) => format!("Undo {rest}"),
+        _ => format!("Undo {description}"),
+    }
 }
 
 fn reversed(change: TagChange) -> TagChange {
@@ -307,7 +360,10 @@ async fn run(
         import_folder,
         batch,
     };
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        batch: Some(batch),
+        ..Summary::default()
+    };
     let files = rewrites.len();
     // Sending fails only if nobody is listening any more, which is no reason to stop.
     let _ = events.send(EditEvent::Found { files }).await;

@@ -1,8 +1,9 @@
-//! What the window shows about a sync or an import.
+//! What the window shows about a job, such as a sync or an import.
 
 use std::path::Path;
 
 use picha_core::{
+    edit::EditEvent,
     import::{self, ImportEvent},
     media::MediaKind,
     sync::{self, SyncEvent},
@@ -193,6 +194,22 @@ impl Progress {
         }
     }
 
+    pub fn apply_edit(&mut self, event: EditEvent) {
+        match event {
+            // Nothing is checked first.
+            EditEvent::Found { files } => self.found(files, 0.0),
+            EditEvent::Writing { path } => {
+                self.status = format!("Changing {} of {}", self.processed + 1, self.files);
+                self.file = name(&path);
+            }
+            EditEvent::Written { .. } => {
+                self.succeeded += 1;
+                self.processed += 1;
+            }
+            EditEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
+        }
+    }
+
     fn found(&mut self, files: usize, check_share: f64) {
         self.to_check = files;
         self.files = files;
@@ -276,7 +293,7 @@ fn name(path: &Path) -> String {
 mod tests {
     use std::{io, path::PathBuf};
 
-    use picha_core::sync::FileError;
+    use picha_core::{edit::Original, sync::FileError};
 
     use super::*;
 
@@ -310,6 +327,24 @@ mod tests {
         assert_fraction(&after([]), 0.0);
         assert_fraction(&after([SyncEvent::Found { files: 0 }]), 0.0);
         assert_eq!(after([]).percent(), 0);
+    }
+
+    #[test]
+    fn follows_changes_to_metadata() {
+        let mut progress = Progress::default();
+        progress.apply_edit(EditEvent::Found { files: 2 });
+        progress.apply_edit(EditEvent::Writing { path: path() });
+        assert_eq!(progress.status, "Changing 1 of 2");
+        progress.apply_edit(EditEvent::Written {
+            path: path(),
+            original: Original::Separate,
+        });
+        assert_fraction(&progress, 0.5);
+        let error = picha_core::edit::FileError::Uploaded(path());
+        progress.apply_edit(EditEvent::Failed { error });
+        assert_fraction(&progress, 1.0);
+        assert_eq!(progress.outcome("changed"), "1 changed, 1 failed");
+        assert_eq!(progress.failures[0].name, "a.jpg");
     }
 
     #[test]

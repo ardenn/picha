@@ -71,7 +71,8 @@ impl Fixture {
     }
 
     async fn plan(&self, change: Change) -> Vec<PlannedEdit> {
-        plan(&self.exiftool, &self.files(), change).await.unwrap()
+        let files = read(&self.exiftool, &self.files()).await.unwrap();
+        files.iter().map(|file| file.plan(change)).collect()
     }
 
     async fn apply(&self, edits: Vec<PlannedEdit>) -> (Summary, Vec<EditEvent>) {
@@ -92,11 +93,11 @@ impl Fixture {
         while let Some(event) = receiver.recv().await {
             events.push(event);
         }
-        (summary, events)
+        (without_batch(summary), events)
     }
 
     async fn undo(&self, batch: &EditBatch) -> Result<Summary, EditError> {
-        undo(
+        let summary = undo(
             &self.exiftool,
             self.database(),
             &self.path("imported"),
@@ -104,7 +105,8 @@ impl Fixture {
             &CancellationToken::new(),
             mpsc::channel(100).0,
         )
-        .await
+        .await?;
+        Ok(without_batch(summary))
     }
 
     fn history(&self) -> Vec<EditBatch> {
@@ -130,6 +132,14 @@ impl Fixture {
 /// Only compiles for work that can move between threads, as the window needs.
 fn can_be_spawned<T>(work: impl Future<Output = T> + Send) -> impl Future<Output = T> {
     work
+}
+
+/// Makes it easier to compare.
+fn without_batch(summary: Summary) -> Summary {
+    Summary {
+        batch: None,
+        ..summary
+    }
 }
 
 fn changed(count: usize) -> Summary {
@@ -189,14 +199,21 @@ async fn changes_a_photo_and_its_original_and_undoes_it() {
 
     // An undo can be undone.
     let undo = &fixture.history()[0];
+    assert_eq!(undo.description, "Undo Shift Time");
     assert_eq!(fixture.undo(undo).await.unwrap(), changed(2));
     assert_eq!(fixture.taken(&after[0].path).await, "2026:10:11 09:42:54");
+    assert_eq!(fixture.history()[0].description, "Redo Shift Time");
 }
 
 #[tokio::test]
 async fn setting_the_time_zone_is_noticed_as_a_change() {
     let fixture = Fixture::new(&["a.jpg"]);
     let before = &fixture.files()[0];
+    let folder = fixture.path("imported");
+    fixture
+        .database()
+        .save_location(&folder, before, true)
+        .unwrap();
     let offset = Offset::from_seconds(3 * 3600).unwrap();
     let planned = fixture.plan(Change::SetTimeZone(offset)).await;
     assert_eq!(planned[0].after.offset, Some(offset));
@@ -210,6 +227,8 @@ async fn setting_the_time_zone_is_noticed_as_a_change() {
         .unwrap();
     assert_eq!(saved, Some(hash_file(&after.path).unwrap()));
     assert!(fixture.database().is_imported(&saved.unwrap()).unwrap());
+    let has_location = fixture.database().saved_location(&folder, after).unwrap();
+    assert_eq!(has_location, Some(true));
 }
 
 #[tokio::test]
