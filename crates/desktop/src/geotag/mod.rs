@@ -35,11 +35,11 @@ use tracing::warn;
 use self::{
     map::{PhotoMap, Pin, Style},
     photo_item::PhotoItem,
-    session::{Clock, Placement, Session, write_span},
+    session::{Clock, Placement, Session, WrongZone, write_span},
     track_row::TrackRow,
 };
 use crate::{
-    details::coordinates,
+    details::{coordinates, utc_offset},
     review_changes::{self, ReviewChanges},
     thumbnails::Thumbnails,
     time_zones, toast,
@@ -64,6 +64,8 @@ pub struct Geotag {
     zones: gtk::StringList,
     /// One for each clock in `session`.
     offset_rows: Vec<adw::SpinRow>,
+    /// Also one for each clock. Only visible if its time zone looks wrong.
+    fix_zone_rows: Vec<adw::SwitchRow>,
     /// What a click on the map is for.
     picking: Option<Picking>,
     /// The dialog that was opened last. It stops working if this is dropped.
@@ -98,6 +100,8 @@ pub enum Input {
     Zone(u32),
     /// The offset of a clock was changed, in seconds.
     Offset(usize, i64),
+    /// Whether to replace the time zone in the photos by this clock.
+    FixZone(usize, bool),
     /// Other photos may be selected.
     Selected,
     Map(map::Event),
@@ -240,10 +244,10 @@ impl Component for Geotag {
                                 #[name = "zone_row"]
                                 adw::ComboRow {
                                     set_title: "Time Zone",
-                                    set_subtitle: "Where it isn't recorded",
+                                    set_subtitle: "Where the photos were taken",
                                     set_model: Some(&model.zones),
                                     #[watch]
-                                    set_visible: model.session.as_ref().is_some_and(Session::needs_zone),
+                                    set_visible: model.needs_zone(),
                                     connect_selected_notify[sender] => move |row| {
                                         sender.input(Input::Zone(row.selected()));
                                     },
@@ -441,6 +445,7 @@ impl Component for Geotag {
             }),
             zones: time_zones::names(),
             offset_rows: Vec::new(),
+            fix_zone_rows: Vec::new(),
             picking: None,
             review: None,
         };
@@ -489,6 +494,12 @@ impl Component for Geotag {
             Input::Offset(clock, seconds) => {
                 if let Some(session) = &mut self.session {
                     session.set_offset(clock, seconds);
+                    self.show_photos();
+                }
+            }
+            Input::FixZone(clock, fixes_zone) => {
+                if let Some(session) = &mut self.session {
+                    session.set_fixes_zone(clock, fixes_zone);
                     self.show_photos();
                 }
             }
@@ -544,6 +555,9 @@ impl Component for Geotag {
                     let position = time_zones::position(&self.zones, zone.filter(|_| !is_here));
                     widgets.zone_row.set_selected(position);
                     for (index, clock) in session.clocks.iter().enumerate() {
+                        let row = fix_zone_row(index, &sender);
+                        widgets.clocks_group.add(&row);
+                        self.fix_zone_rows.push(row);
                         let row = offset_row(index, clock, &sender);
                         widgets.clocks_group.add(&row);
                         self.offset_rows.push(row);
@@ -698,6 +712,31 @@ impl Geotag {
             }
         }
         self.map.show_photos(&pins);
+        self.show_wrong_zones(session);
+    }
+
+    fn show_wrong_zones(&self, session: &Session) {
+        for (index, row) in self.fix_zone_rows.iter().enumerate() {
+            let wrong = session.wrong_zone(index);
+            row.set_visible(wrong.is_some());
+            if let Some(WrongZone { recorded, expected }) = wrong {
+                let camera = session.clocks[index].camera.as_deref();
+                row.set_subtitle(&format!(
+                    "{} was set to {}, but it was {} there. The time stays the same.",
+                    camera.unwrap_or("The camera"),
+                    utc_offset(recorded.seconds()),
+                    utc_offset(expected.seconds()),
+                ));
+            }
+        }
+    }
+
+    /// Whether the time zone matters. It doesn't if every photo records its own, and that looks right.
+    fn needs_zone(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            session.needs_zone()
+                || (0..session.clocks.len()).any(|clock| session.wrong_zone(clock).is_some())
+        })
     }
 
     /// The positions of the selected photos in the session, in order.
@@ -840,6 +879,12 @@ impl Geotag {
         ) {
             row.set_value(to_value(clock.offset));
         }
+        if let (Some(row), Some(clock)) = (
+            self.fix_zone_rows.get(clock),
+            clocks.and_then(|clocks| clocks.get(clock)),
+        ) {
+            row.set_active(clock.fixes_zone);
+        }
     }
 
     fn open_review(&mut self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
@@ -887,11 +932,26 @@ impl Geotag {
     }
 }
 
+/// A row to correct the time zone in the photos by a clock.
+fn fix_zone_row(index: usize, sender: &ComponentSender<Geotag>) -> adw::SwitchRow {
+    // A row with a switch.
+    let row = adw::SwitchRow::new();
+    row.set_use_markup(false);
+    row.set_title("Correct Time Zone");
+    row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    row.set_visible(false);
+    let sender = sender.clone();
+    row.connect_active_notify(move |row| {
+        sender.input(Input::FixZone(index, row.is_active()));
+    });
+    row
+}
+
 /// A row to change the offset of a clock.
 fn offset_row(index: usize, clock: &Clock, sender: &ComponentSender<Geotag>) -> adw::SpinRow {
     // A row with a number, and buttons to change it.
     let row = adw::SpinRow::with_range(-MAX_OFFSET, MAX_OFFSET, 1.0);
-    row.set_title("Offset in Seconds");
+    row.set_title("Correct Time by Seconds");
     row.set_use_markup(false);
     let camera = clock.camera.as_deref().unwrap_or("Unknown camera");
     row.set_subtitle(&if clock.is_corrected {
@@ -900,7 +960,7 @@ fn offset_row(index: usize, clock: &Clock, sender: &ComponentSender<Geotag>) -> 
         camera.to_owned()
     });
     row.set_tooltip_text(Some(
-        "Added to the camera's time, so use minus if its clock was fast. The photos' times are corrected too.",
+        "For a clock that was fast or slow. Added to the photos' times, so use minus if it was fast.",
     ));
     row.set_value(to_value(clock.offset));
     let sender = sender.clone();
@@ -1108,6 +1168,27 @@ mod tests {
         page.emit(Input::Reset);
         wait_for("forgets that", &|model, _| {
             model.counts() == "1 exact · 1 unmatched" && model.located() == 1
+        });
+
+        // The photos say +03:00.
+        let at = |name| time_zones::position(&page.model().zones, Some(name));
+        let (dubai, nairobi) = (at("Asia/Dubai"), at("Africa/Nairobi"));
+        page.emit(Input::Zone(dubai));
+        wait_for("warns about the time zone", &|model, widgets| {
+            let row = &model.fix_zone_rows[0];
+            row.is_visible()
+                && row
+                    .subtitle()
+                    .unwrap()
+                    .contains("UTC+03:00, but it was UTC+04:00")
+                && widgets.zone_row.is_visible()
+        });
+        page.model().fix_zone_rows[0].set_active(true);
+        wait_for("fixes it", &|model, _| model.counts() == "2 unmatched");
+        page.model().fix_zone_rows[0].set_active(false);
+        page.emit(Input::Zone(nairobi));
+        wait_for("stops warning", &|model, _| {
+            !model.fix_zone_rows[0].is_visible() && model.counts() == "1 exact · 1 unmatched"
         });
 
         page.model().select(&[0]);

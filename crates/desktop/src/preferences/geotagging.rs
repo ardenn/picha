@@ -92,7 +92,7 @@ impl Component for Geotagging {
                 #[name = "zone_row"]
                 adw::ComboRow {
                     set_title: "Default Time Zone",
-                    set_subtitle: "Used when a camera doesn't record one",
+                    set_subtitle: "Where you usually take photos. Used if a camera records none, and to notice a wrong one.",
                     set_model: Some(&model.zones),
                     set_selected: time_zones::position(
                         &model.zones,

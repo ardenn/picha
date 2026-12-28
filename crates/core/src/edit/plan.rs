@@ -24,6 +24,8 @@ pub enum Change {
     SetLocation {
         location: Location,
         shift: SignedDuration,
+        /// Also records this time zone, as [`SetTimeZone`](Self::SetTimeZone) does.
+        zone: Option<Offset>,
     },
 }
 
@@ -114,9 +116,17 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
     match change {
         Change::ShiftTime(shift) => new = shifted_times(tags, shift),
         Change::SetLocation { .. } if kind == MediaKind::Video => {}
-        Change::SetLocation { location, shift } => {
+        Change::SetLocation {
+            location,
+            shift,
+            zone,
+        } => {
             if !shift.is_zero() {
                 new = shifted_times(tags, shift);
+            }
+            if let Some(offset) = zone {
+                let zoned = zone_tags(&with(tags, &new), offset);
+                new.extend(zoned);
             }
             new.extend(location_tags(location));
             if tags.contains_key(XMP_LATITUDE) || tags.contains_key(XMP_LONGITUDE) {
@@ -135,25 +145,7 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
                 );
             }
         }
-        Change::SetTimeZone(offset) => {
-            for (time, tag) in OFFSETS {
-                if tags
-                    .get(time)
-                    .is_some_and(|time| split_time(time).is_some())
-                {
-                    new.insert(tag.to_owned(), write_offset(offset));
-                }
-            }
-            // These hold the offset themselves.
-            for (tag, value) in tags.iter().filter(|(tag, _)| tag.starts_with("XMP-")) {
-                if let Some((time, rest)) = split_time(value)
-                    && is_time(tag)
-                    && !rest.is_empty()
-                {
-                    new.insert(tag.clone(), write_time(time) + &write_offset(offset));
-                }
-            }
-        }
+        Change::SetTimeZone(offset) => new = zone_tags(tags, offset),
     }
     let removed = removed
         .into_iter()
@@ -172,6 +164,36 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
         })
         .chain(removed)
         .collect()
+}
+
+/// The tags with these new values.
+fn with(tags: &Tags, new: &Tags) -> Tags {
+    let mut tags = tags.clone();
+    tags.extend(new.clone());
+    tags
+}
+
+/// The time zone of a photo, for each of its times.
+fn zone_tags(tags: &Tags, offset: Offset) -> Tags {
+    let mut new = Tags::new();
+    for (time, tag) in OFFSETS {
+        if tags
+            .get(time)
+            .is_some_and(|time| split_time(time).is_some())
+        {
+            new.insert(tag.to_owned(), write_offset(offset));
+        }
+    }
+    // These hold the offset themselves.
+    for (tag, value) in tags.iter().filter(|(tag, _)| tag.starts_with("XMP-")) {
+        if let Some((time, rest)) = split_time(value)
+            && is_time(tag)
+            && !rest.is_empty()
+        {
+            new.insert(tag.clone(), write_time(time) + &write_offset(offset));
+        }
+    }
+    new
 }
 
 fn shifted_times(tags: &Tags, shift: SignedDuration) -> Tags {
@@ -496,6 +518,7 @@ mod tests {
         let change = |shift| Change::SetLocation {
             location: new,
             shift: SignedDuration::from_secs(shift),
+            zone: None,
         };
         let changes = plan(MediaKind::Photo, &photo, change(37));
         let values: Vec<_> = changes
@@ -520,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn a_location_can_come_with_a_time_and_a_time_zone() {
+        let photo = tags(&[
+            ("ExifIFD:DateTimeOriginal", "2026:12:22 16:06:58"),
+            ("ExifIFD:OffsetTimeOriginal", "+01:00"),
+            ("XMP-photoshop:DateCreated", "2026:12:22 16:06:58+01:00"),
+        ]);
+        let change = Change::SetLocation {
+            location: Location {
+                position: Position {
+                    latitude: 51.5,
+                    longitude: 0.1,
+                },
+                elevation: None,
+            },
+            shift: SignedDuration::from_secs(2),
+            zone: Some(Offset::UTC),
+        };
+        let after = changed(&photo, &plan(MediaKind::Photo, &photo, change));
+        let taken = taken(MediaKind::Photo, &after);
+        assert_eq!(taken.time, Some(date(2026, 12, 22).at(16, 7, 0, 0)));
+        assert_eq!(taken.offset, Some(Offset::UTC));
+        assert_eq!(
+            after["XMP-photoshop:DateCreated"],
+            "2026:12:22 16:07:00+00:00"
+        );
+    }
+
+    #[test]
     fn a_location_in_xmp_is_replaced_too() {
         let photo = tags(&[
             ("XMP-exif:GPSLatitude", "51.5073981078333"),
@@ -537,6 +588,7 @@ mod tests {
                 elevation,
             },
             shift: SignedDuration::ZERO,
+            zone: None,
         };
         let changes = plan(MediaKind::Photo, &photo, place(Some(-3.0)));
         let xmp: Vec<_> = new_values(&changes)

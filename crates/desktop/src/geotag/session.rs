@@ -2,14 +2,21 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
-use jiff::{SignedDuration, Timestamp, civil::DateTime, tz::TimeZone};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::DateTime,
+    tz::{Offset, TimeZone},
+};
 use picha_core::{
     config::Config,
-    edit::{Change, Editable, PlannedEdit},
+    edit::{Change, Editable, PlannedEdit, Taken},
     geotag::{self, Match, MatchOptions},
     gpx::Track,
     metadata::{Location, Position},
 };
+
+/// How far a time zone can be from the time by the sun, in hours. The west of China is about 3 hours off.
+const MAX_FROM_SUN: f64 = 3.5;
 
 /// Where a photo goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,13 +81,22 @@ pub struct Photo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clock {
     pub camera: Option<String>,
-    /// Whether these are photos whose time Picha has corrected already. They have a clock of their own, so that the same
-    /// correction isn't made twice.
+    /// Whether these are photos whose time Picha has corrected already. They have a clock of their own, so that the
+    /// same correction isn't made twice.
     pub is_corrected: bool,
     /// What to add to its time to get the right one, in seconds.
     pub offset: i64,
     /// The offset it started with.
     suggested: i64,
+    /// Whether the time zone in its photos is replaced by the one of the place they were taken in.
+    pub fixes_zone: bool,
+}
+
+/// A camera that was set to another time zone than that of the place its photos were taken in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrongZone {
+    pub recorded: Offset,
+    pub expected: Offset,
 }
 
 /// A photo from the camera, and whether Picha has already corrected its time.
@@ -128,6 +144,7 @@ impl Session {
                         is_corrected,
                         offset: suggested,
                         suggested,
+                        fixes_zone: false,
                     });
                     clocks.len() - 1
                 });
@@ -164,6 +181,13 @@ impl Session {
     pub fn set_offset(&mut self, clock: usize, seconds: i64) {
         if let Some(clock) = self.clocks.get_mut(clock) {
             clock.offset = seconds;
+            self.update();
+        }
+    }
+
+    pub fn set_fixes_zone(&mut self, clock: usize, fixes_zone: bool) {
+        if let Some(clock) = self.clocks.get_mut(clock) {
+            clock.fixes_zone = fixes_zone;
             self.update();
         }
     }
@@ -209,7 +233,60 @@ impl Session {
     }
 
     fn moment(&self, photo: &Photo) -> Option<Timestamp> {
-        geotag::moment(photo.editable.taken(), &self.zone, self.shift(photo))
+        geotag::moment(self.taken(photo), &self.zone, self.shift(photo))
+    }
+
+    /// When a photo was taken, in the right time zone if that is to be fixed.
+    fn taken(&self, photo: &Photo) -> Taken {
+        let mut taken = photo.editable.taken();
+        if let Some(offset) = self.new_zone(photo) {
+            taken.offset = Some(offset);
+        }
+        taken
+    }
+
+    /// The time zone to write to a photo.
+    fn new_zone(&self, photo: &Photo) -> Option<Offset> {
+        let wrong = self.zone_difference(photo.editable.taken())?;
+        self.clocks[photo.clock]
+            .fixes_zone
+            .then_some(wrong.expected)
+    }
+
+    /// `None` if both are the same, or the photo doesn't record a time zone.
+    fn zone_difference(&self, taken: Taken) -> Option<WrongZone> {
+        let recorded = taken.offset?;
+        let moment = self.zone.to_timestamp(taken.time?).ok()?;
+        let expected = self.zone.to_offset(moment);
+        (recorded != expected).then_some(WrongZone { recorded, expected })
+    }
+
+    /// The first photo by this clock with another time zone than the chosen one. Those that keep their location don't
+    /// count.
+    pub fn wrong_zone(&self, clock: usize) -> Option<WrongZone> {
+        let fixes_zone = self.clocks.get(clock)?.fixes_zone;
+        self.photos
+            .iter()
+            .filter(|photo| photo.clock == clock && !matches!(photo.placement, Placement::Kept(_)))
+            .filter(|photo| fixes_zone || self.may_be_in_zone(photo))
+            .find_map(|photo| self.zone_difference(photo.editable.taken()))
+    }
+
+    /// Whether a photo can have been taken in the chosen time zone, going by how far east it is. This is only `false`
+    /// on another side of the world, such as for photos of a trip when the time zone is still that of home.
+    fn may_be_in_zone(&self, photo: &Photo) -> bool {
+        let on_track = || Some(self.track.points().first()?.location.position);
+        let Some(position) = photo.placement.position().or_else(on_track) else {
+            return true;
+        };
+        let Some(moment) = self.moment(photo) else {
+            return true;
+        };
+        // The sun moves by 15 degrees in an hour.
+        let by_sun = position.longitude / 15.0;
+        let by_zone = f64::from(self.zone.to_offset(moment).seconds()) / 3600.0;
+        let difference = (by_sun - by_zone).abs();
+        difference.min(24.0 - difference) <= MAX_FROM_SUN
     }
 
     /// When the first and the last photo were taken.
@@ -232,13 +309,29 @@ impl Session {
         })
     }
 
-    /// Corrects the clock of the camera that took a photo, going by where that was taken. Returns the position of the
-    /// clock, or `None` if no track passed there.
+    /// Corrects the clock of the camera that took a photo, going by where that was taken. If its time zone explains
+    /// more of the difference, that is fixed too. Returns the position of the clock, or `None` if no track passed
+    /// there.
     pub fn find_offset(&mut self, photo: usize, place: Position) -> Option<usize> {
         let photo = self.photos.get(photo)?;
-        let time = geotag::moment(photo.editable.taken(), &self.zone, SignedDuration::ZERO)?;
-        let offset = geotag::clock_offset(&self.track, time, place, &self.options)?;
+        let offset = |taken| {
+            let time = geotag::moment(taken, &self.zone, SignedDuration::ZERO)?;
+            geotag::clock_offset(&self.track, time, place, &self.options)
+        };
+        let taken = photo.editable.taken();
+        let as_recorded = (offset(taken)?, false);
+        let with_zone = self.zone_difference(taken).and_then(|wrong| {
+            let taken = Taken {
+                offset: Some(wrong.expected),
+                ..taken
+            };
+            Some((offset(taken)?, true))
+        });
+        let (offset, fixes_zone) = with_zone
+            .filter(|(offset, _)| offset.abs() < as_recorded.0.abs())
+            .unwrap_or(as_recorded);
         let clock = photo.clock;
+        self.set_fixes_zone(clock, fixes_zone);
         self.set_offset(clock, offset.as_secs());
         Some(clock)
     }
@@ -261,6 +354,7 @@ impl Session {
         Some(Change::SetLocation {
             location: photo.placement.new_location()?,
             shift: self.shift(photo),
+            zone: self.new_zone(photo),
         })
     }
 
@@ -456,6 +550,63 @@ mod tests {
         assert_eq!(session.find_offset(0, place(1.5)), Some(0));
         assert_eq!(session.clocks[0].offset, 13);
         assert_eq!(session.find_offset(0, place(9.0)), None);
+    }
+
+    /// One photo at 09:00:10 by a camera that was set to an hour west of Nairobi.
+    async fn session_in_another_zone() -> Session {
+        let folder = tempfile::tempdir().unwrap();
+        let tags = [
+            "-DateTimeOriginal=2026:10:11 09:00:10",
+            "-OffsetTimeOriginal=+02:00",
+        ];
+        write_photo(folder.path(), "a.jpg", &tags);
+        let (exiftool, task) = Exiftool::new();
+        tokio::spawn(task);
+        let mut files = edit::read(&exiftool, &library::list(folder.path()))
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.geotag.default_timezone = Some("Africa/Nairobi".to_owned());
+        let mut session = Session::new(vec![(files.remove(0), false)], Vec::new(), &config);
+        session.set_track(track());
+        session
+    }
+
+    #[tokio::test]
+    async fn fixes_a_wrong_time_zone_without_changing_the_time() {
+        let mut session = session_in_another_zone().await;
+        let hours = |hours: i8| jiff::tz::offset(hours);
+        let wrong = WrongZone {
+            recorded: hours(2),
+            expected: hours(3),
+        };
+        assert_eq!(session.wrong_zone(0), Some(wrong));
+        assert_eq!(placement(&session, "a.jpg"), Placement::Unmatched);
+
+        session.set_fixes_zone(0, true);
+        assert_eq!(placement(&session, "a.jpg").describe(), "Exact · 10 s");
+        // It stays, to be able to turn it off.
+        assert_eq!(session.wrong_zone(0), Some(wrong));
+        let edit = session.edits().0.remove(0);
+        assert_eq!(edit.after.time, edit.before.time);
+        assert_eq!(edit.after.offset, Some(hours(3)));
+    }
+
+    #[tokio::test]
+    async fn a_time_zone_on_another_side_of_the_world_is_not_suggested() {
+        let mut session = session_in_another_zone().await;
+        session.set_zone(TimeZone::get("America/New_York").unwrap());
+        assert_eq!(session.wrong_zone(0), None);
+        session.set_zone(TimeZone::get("Africa/Maputo").unwrap());
+        assert_eq!(session.wrong_zone(0), None);
+    }
+
+    #[tokio::test]
+    async fn finds_that_the_time_zone_is_wrong_rather_than_the_clock() {
+        let mut session = session_in_another_zone().await;
+        assert_eq!(session.find_offset(0, place(1.5)), Some(0));
+        let clock = &session.clocks[0];
+        assert_eq!((clock.offset, clock.fixes_zone), (40, true));
     }
 
     #[test]

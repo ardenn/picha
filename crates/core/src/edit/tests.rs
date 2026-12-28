@@ -256,6 +256,7 @@ async fn adds_a_location_and_removes_it_again() {
         .plan(Change::SetLocation {
             location,
             shift: SignedDuration::from_secs(37),
+            zone: None,
         })
         .await;
     assert_eq!(planned[0].location_before, None);
@@ -439,6 +440,7 @@ async fn both_places_with_a_location_change_and_come_back() {
             elevation: None,
         },
         shift: SignedDuration::ZERO,
+        zone: None,
     };
     let (summary, events) = fixture.apply(fixture.plan(change).await).await;
     assert_eq!(summary, changed(1), "{events:?}");
