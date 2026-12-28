@@ -4,18 +4,37 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, civil::DateTime, tz::Offset};
 
-use crate::media::MediaKind;
+use crate::{
+    media::MediaKind,
+    metadata::{Location, Position},
+};
 
 /// Tags by their name, with the group they are in, such as `ExifIFD:CreateDate`.
 pub(super) type Tags = BTreeMap<String, String>;
 
-/// A correction to the time a photo or video was taken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A correction to when or where a photo or video was taken.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Change {
     /// Moves the time, for a camera whose clock was wrong. In whole seconds.
     ShiftTime(SignedDuration),
     /// Records how far the camera's clock was from UTC. What the clock said stays the same.
     SetTimeZone(Offset),
+    /// Records where a photo was taken, replacing any location it has, and moves its time as [`ShiftTime`](Self::ShiftTime)
+    /// does. Nothing changes in a video, as it holds its location in another way.
+    SetLocation {
+        location: Location,
+        shift: SignedDuration,
+    },
+}
+
+impl Change {
+    /// How far it moves the time.
+    pub(super) fn shift(self) -> SignedDuration {
+        match self {
+            Self::ShiftTime(shift) | Self::SetLocation { shift, .. } => shift,
+            Self::SetTimeZone(_) => SignedDuration::ZERO,
+        }
+    }
 }
 
 /// One tag to write. `None` means that the file doesn't have it.
@@ -34,8 +53,8 @@ pub struct Taken {
     pub offset: Option<Offset>,
 }
 
-/// What to ask `exiftool` for. Everything [`plan`] and [`taken`] look at.
-pub(super) const TAGS: [&str; 13] = [
+/// What to ask `exiftool` for. Everything [`plan`], [`taken`] and [`location`] look at.
+pub(super) const TAGS: [&str; 19] = [
     "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
@@ -49,9 +68,24 @@ pub(super) const TAGS: [&str; 13] = [
     "-OffsetTimeOriginal",
     "-OffsetTimeDigitized",
     "-OffsetTime",
+    "-GPS:GPSLatitude",
+    "-GPS:GPSLatitudeRef",
+    "-GPS:GPSLongitude",
+    "-GPS:GPSLongitudeRef",
+    "-GPS:GPSAltitude",
+    "-GPS:GPSAltitudeRef",
 ];
 
-const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
+const LATITUDE: &str = "GPS:GPSLatitude";
+/// Which side of the equator it is, as the latitude itself is never negative.
+const LATITUDE_SIDE: &str = "GPS:GPSLatitudeRef";
+const LONGITUDE: &str = "GPS:GPSLongitude";
+const LONGITUDE_SIDE: &str = "GPS:GPSLongitudeRef";
+const ALTITUDE: &str = "GPS:GPSAltitude";
+/// 0 above sea level, and 1 below.
+const ALTITUDE_SIDE: &str = "GPS:GPSAltitudeRef";
+
+pub(super) const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
 /// Apple's tag for when a video was taken, which can hold an offset. Immich prefers it to the ones every video has.
 const VIDEO_TIME: &str = "Keys:CreationDate";
 /// In the telemetry of a `GoPro`, so it can't be changed. Programs that find it use it, unless there is a [`VIDEO_TIME`].
@@ -63,20 +97,21 @@ const OFFSETS: [(&str, &str); 3] = [
     ("IFD0:ModifyDate", "ExifIFD:OffsetTime"),
 ];
 
-/// Returns the tags to change in a file that has `tags`. There are none if it doesn't say when it was taken.
+/// Returns the tags to change in a file that has `tags`. There are none for its time if it doesn't say when it was taken.
 pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChange> {
     let mut new = Tags::new();
+    let mut removed = Vec::new();
     match change {
-        Change::ShiftTime(shift) => {
-            for (tag, value) in tags.iter().filter(|(tag, _)| is_time(tag)) {
-                if let Some(value) = shifted(value, shift) {
-                    new.insert(tag.clone(), value);
-                }
+        Change::ShiftTime(shift) => new = shifted_times(tags, shift),
+        Change::SetLocation { .. } if kind == MediaKind::Video => {}
+        Change::SetLocation { location, shift } => {
+            if !shift.is_zero() {
+                new = shifted_times(tags, shift);
             }
-            if let (None, Some(time)) = (tags.get(VIDEO_TIME), tags.get(GOPRO_TIME))
-                && let Some(time) = shifted(time, shift)
-            {
-                new.insert(VIDEO_TIME.to_owned(), time);
+            new.extend(location_tags(location));
+            // The height of the old place.
+            if location.elevation.is_none() {
+                removed = vec![ALTITUDE, ALTITUDE_SIDE];
             }
         }
         Change::SetTimeZone(offset) if kind == MediaKind::Video => {
@@ -107,14 +142,93 @@ pub(super) fn plan(kind: MediaKind, tags: &Tags, change: Change) -> Vec<TagChang
             }
         }
     }
+    let removed = removed
+        .into_iter()
+        .filter_map(|tag| tags.get_key_value(tag))
+        .map(|(tag, value)| TagChange {
+            tag: tag.clone(),
+            old: Some(value.clone()),
+            new: None,
+        });
     new.into_iter()
-        .filter(|(tag, value)| tags.get(tag) != Some(value))
+        .filter(|(tag, value)| !is_same_value(tag, tags.get(tag), Some(value)))
         .map(|(tag, value)| TagChange {
             old: tags.get(&tag).cloned(),
             new: Some(value),
             tag,
         })
+        .chain(removed)
         .collect()
+}
+
+fn shifted_times(tags: &Tags, shift: SignedDuration) -> Tags {
+    let mut new = Tags::new();
+    for (tag, value) in tags.iter().filter(|(tag, _)| is_time(tag)) {
+        if let Some(value) = shifted(value, shift) {
+            new.insert(tag.clone(), value);
+        }
+    }
+    if let (None, Some(time)) = (tags.get(VIDEO_TIME), tags.get(GOPRO_TIME))
+        && let Some(time) = shifted(time, shift)
+    {
+        new.insert(VIDEO_TIME.to_owned(), time);
+    }
+    new
+}
+
+fn location_tags(location: Location) -> Tags {
+    let Position {
+        latitude,
+        longitude,
+    } = location.position;
+    let side = |value: f64, positive: &str, negative: &str| {
+        if value < 0.0 { negative } else { positive }.to_owned()
+    };
+    // Seven decimals are about a centimetre.
+    let mut tags = Tags::from([
+        (LATITUDE.to_owned(), format!("{:.7}", latitude.abs())),
+        (LATITUDE_SIDE.to_owned(), side(latitude, "N", "S")),
+        (LONGITUDE.to_owned(), format!("{:.7}", longitude.abs())),
+        (LONGITUDE_SIDE.to_owned(), side(longitude, "E", "W")),
+    ]);
+    if let Some(elevation) = location.elevation {
+        tags.insert(ALTITUDE.to_owned(), format!("{:.1}", elevation.abs()));
+        tags.insert(ALTITUDE_SIDE.to_owned(), side(elevation, "0", "1"));
+    }
+    tags
+}
+
+/// Reads where a photo with `tags` was taken.
+pub(super) fn location(tags: &Tags) -> Option<Location> {
+    let number = |tag: &str| tags.get(tag)?.parse::<f64>().ok();
+    let signed = |tag, side, negative| {
+        let value = number(tag)?;
+        let is_negative = tags.get(side).is_some_and(|side| side == negative);
+        Some(if is_negative { -value } else { value })
+    };
+    let position = Position {
+        latitude: signed(LATITUDE, LATITUDE_SIDE, "S")?,
+        longitude: signed(LONGITUDE, LONGITUDE_SIDE, "W")?,
+    };
+    position.is_known().then_some(Location {
+        position,
+        elevation: signed(ALTITUDE, ALTITUDE_SIDE, "1"),
+    })
+}
+
+/// Whether a tag has this value. Coordinates and heights are stored as fractions, so they can come back slightly
+/// different.
+pub(super) fn is_same_value(tag: &str, a: Option<&String>, b: Option<&String>) -> bool {
+    let tolerance = match tag {
+        LATITUDE | LONGITUDE => 1e-7,
+        ALTITUDE => 0.01,
+        _ => return a == b,
+    };
+    let number = |value: Option<&String>| value?.parse::<f64>().ok();
+    match (number(a), number(b)) {
+        (Some(a), Some(b)) => (a - b).abs() <= tolerance,
+        _ => a == b,
+    }
 }
 
 /// Reads when a file with `tags` was taken.
@@ -312,6 +426,53 @@ mod tests {
             ("ExifIFD:OffsetTimeOriginal", "+00:00"),
         ]);
         assert!(plan(MediaKind::Photo, &done, utc).is_empty());
+    }
+
+    #[test]
+    fn replaces_a_location_and_corrects_the_time() {
+        let photo = tags(&[
+            ("ExifIFD:DateTimeOriginal", "2026:10:11 09:42:17"),
+            ("GPS:GPSLatitude", "51.5"),
+            ("GPS:GPSLatitudeRef", "N"),
+            ("GPS:GPSLongitude", "36.8219000000001"),
+            ("GPS:GPSLongitudeRef", "E"),
+            ("GPS:GPSAltitude", "12"),
+            ("GPS:GPSAltitudeRef", "1"),
+        ]);
+        let old = location(&photo).unwrap();
+        assert_eq!(old.elevation, Some(-12.0));
+
+        let new = Location {
+            position: Position {
+                latitude: -1.2921,
+                longitude: 36.8219,
+            },
+            elevation: None,
+        };
+        let change = |shift| Change::SetLocation {
+            location: new,
+            shift: SignedDuration::from_secs(shift),
+        };
+        let changes = plan(MediaKind::Photo, &photo, change(37));
+        let values: Vec<_> = changes
+            .iter()
+            .map(|change| (change.tag.as_str(), change.new.as_deref()))
+            .collect();
+        let expected = [
+            ("ExifIFD:DateTimeOriginal", Some("2026:10:11 09:42:54")),
+            ("GPS:GPSLatitude", Some("1.2921000")),
+            ("GPS:GPSLatitudeRef", Some("S")),
+            ("GPS:GPSAltitude", None),
+            ("GPS:GPSAltitudeRef", None),
+        ];
+        assert_eq!(values, expected);
+        let after = changed(&photo, &changes);
+        assert_eq!(
+            location(&after).unwrap().position.latitude.to_string(),
+            "-1.2921"
+        );
+        assert!(plan(MediaKind::Photo, &after, change(0)).is_empty());
+        assert!(plan(MediaKind::Video, &photo, change(37)).is_empty());
     }
 
     #[test]

@@ -14,7 +14,10 @@ use std::{
 
 use tempfile::TempDir;
 
-use super::{EditError, FileError, Original, TagChange, jpeg::is_same_picture, read_tags};
+use super::{
+    EditError, FileError, Original, TagChange, jpeg::is_same_picture, plan::is_same_value,
+    read_tags,
+};
 use crate::{
     database::{Database, DatabaseError, NewEdit},
     exiftool::{Exiftool, ExiftoolError},
@@ -243,7 +246,7 @@ impl Writer<'_> {
         }
         let wrong = tags
             .iter()
-            .find(|change| new.get(&change.tag) != change.new.as_ref());
+            .find(|change| !is_same_value(&change.tag, new.get(&change.tag), change.new.as_ref()));
         Ok(wrong.map(|change| format!("{} wasn't written", change.tag)))
     }
 

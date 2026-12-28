@@ -696,10 +696,12 @@ fn save_shift(camera: &str, seconds: i64) -> Result<(), ConfigError> {
 }
 
 /// Says what a change does, as in "Shift Time, −1 h 37 s".
-fn describe(change: Change) -> String {
+pub fn describe(change: Change) -> String {
     match change {
         Change::ShiftTime(shift) => format!("Shift Time, {}", write_shift(shift)),
         Change::SetTimeZone(offset) => format!("Set Time Zone, {}", utc_offset(offset.seconds())),
+        Change::SetLocation { shift, .. } if shift.is_zero() => "Geotag".to_owned(),
+        Change::SetLocation { shift, .. } => format!("Geotag, {}", write_shift(shift)),
     }
 }
 

@@ -562,6 +562,28 @@ impl Database {
         Ok(files.into_iter().map(|(_, file)| file).collect())
     }
 
+    /// Returns what a tag of a file was before the first change to it, and after the last one. `None` if it was never
+    /// changed, added or removed.
+    pub(crate) fn tag_history(
+        &self,
+        import_folder: &Path,
+        file: &MediaFile,
+        tag: &str,
+    ) -> Result<Option<(String, String)>, DatabaseError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT old_value, new_value FROM edited_tags JOIN edited_files ON edited_files.id = edited_tags.file
+             WHERE path = ?1 AND tag = ?2 ORDER BY edited_files.id",
+        )?;
+        let changes = statement
+            .query_map((import_path(import_folder, file)?, tag), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<(Option<String>, Option<String>)>, _>>()?;
+        let first = changes.first().and_then(|(old, _)| old.clone());
+        let last = changes.last().and_then(|(_, new)| new.clone());
+        Ok(first.zip(last))
+    }
+
     /// Returns what was changed, newest first. Batches in which no file was changed are left out.
     ///
     /// # Errors

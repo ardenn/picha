@@ -9,7 +9,9 @@ use super::*;
 use crate::{
     database::{EditBatch, EditState, Source},
     hash::hash_file,
-    import, library, source,
+    import, library,
+    metadata::{self, Position},
+    source,
 };
 
 const FORWARD: Change = Change::ShiftTime(SignedDuration::from_secs(37));
@@ -229,6 +231,56 @@ async fn setting_the_time_zone_is_noticed_as_a_change() {
     assert!(fixture.database().is_imported(&saved.unwrap()).unwrap());
     let has_location = fixture.database().saved_location(&folder, after).unwrap();
     assert_eq!(has_location, Some(true));
+}
+
+#[tokio::test]
+async fn adds_a_location_and_removes_it_again() {
+    let fixture = Fixture::new(&["a.jpg"]);
+    let folder = fixture.path("imported");
+    let is_corrected = async || {
+        let files = read(&fixture.exiftool, &fixture.files()).await.unwrap();
+        files[0]
+            .is_time_corrected(&fixture.database(), &folder)
+            .unwrap()
+    };
+    let before = Fixture::all_tags(&fixture.files()[0].path);
+    // Fractions that can't be stored exactly.
+    let location = Location {
+        position: Position {
+            latitude: -1.292_112_345,
+            longitude: 36.821_978_912,
+        },
+        elevation: Some(1912.345),
+    };
+    let planned = fixture
+        .plan(Change::SetLocation {
+            location,
+            shift: SignedDuration::from_secs(37),
+        })
+        .await;
+    assert_eq!(planned[0].location_before, None);
+    assert!(!is_corrected().await);
+
+    let (summary, events) = fixture.apply(planned).await;
+    assert_eq!(summary, changed(1), "{events:?}");
+    let file = fixture.files().remove(0);
+    let written = metadata::read(&fixture.exiftool, &file.path).await.unwrap();
+    let position = written.position.unwrap();
+    assert!((position.latitude - location.position.latitude).abs() < 1e-6);
+    assert!((position.longitude - location.position.longitude).abs() < 1e-6);
+    assert_eq!(fixture.taken(&file.path).await, "2026:10:11 09:42:54");
+    assert!(is_corrected().await);
+    // It has to be read again.
+    let saved = fixture.database().saved_location(&folder, &file).unwrap();
+    assert_eq!(saved, None);
+
+    let batch = &fixture.history()[0];
+    assert_eq!(fixture.undo(batch).await.unwrap(), changed(1));
+    assert_eq!(Fixture::all_tags(&file.path), before);
+    assert!(!is_corrected().await);
+    // And back, which compares the values with what they were stored as.
+    let undo = &fixture.history()[0];
+    assert_eq!(fixture.undo(undo).await.unwrap(), changed(1));
 }
 
 #[tokio::test]

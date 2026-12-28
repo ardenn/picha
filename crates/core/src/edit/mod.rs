@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     database::{Database, DatabaseError},
     exiftool::{Exiftool, ExiftoolError},
+    metadata::Location,
     scan::{MediaFile, ScanError},
 };
 
@@ -30,13 +31,15 @@ use write::{Expected, Rewrite, WriteError, Writer};
 const BATCH: usize = 50;
 
 /// What would change in a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannedEdit {
     pub file: MediaFile,
     /// Empty if there is nothing to change, such as when the file doesn't say when it was taken.
     pub tags: Vec<TagChange>,
     pub before: Taken,
     pub after: Taken,
+    pub location_before: Option<Location>,
+    pub location_after: Option<Location>,
     /// The modified time it gets, which is never the one it has. That is how Picha notices that a file has changed.
     modified: SystemTime,
 }
@@ -151,13 +154,39 @@ impl Editable {
             .map(|(_, model)| model.trim())
     }
 
+    #[must_use]
+    pub fn location(&self) -> Option<Location> {
+        plan::location(&self.tags)
+    }
+
+    /// Whether Picha has already corrected when this photo was taken, and that wasn't undone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_time_corrected(
+        &self,
+        database: &Database,
+        import_folder: &Path,
+    ) -> Result<bool, DatabaseError> {
+        let Some(time) = self.tags.get(plan::PHOTO_TIME) else {
+            return Ok(false);
+        };
+        let history = database.tag_history(import_folder, &self.file, plan::PHOTO_TIME)?;
+        // If the last value is another one, the history is about a different file that had this name.
+        Ok(history.is_some_and(|(first, last)| last == *time && first != *time))
+    }
+
     /// Works out what `change` would do, without changing the file.
     #[must_use]
     pub fn plan(&self, change: Change) -> PlannedEdit {
         let tags = plan::plan(self.file.kind, &self.tags, change);
+        let changed = plan::changed(&self.tags, &tags);
         PlannedEdit {
             before: self.taken(),
-            after: plan::taken(self.file.kind, &plan::changed(&self.tags, &tags)),
+            after: plan::taken(self.file.kind, &changed),
+            location_before: self.location(),
+            location_after: plan::location(&changed),
             tags,
             modified: new_modified(self.file.modified, change),
             file: self.file.clone(),
@@ -190,10 +219,7 @@ pub async fn read(exiftool: &Exiftool, files: &[MediaFile]) -> Result<Vec<Editab
 
 /// The library goes by the modified time, so a file whose clock is corrected moves to the right day there too.
 fn new_modified(modified: SystemTime, change: Change) -> SystemTime {
-    let shift = match change {
-        Change::ShiftTime(shift) => shift,
-        Change::SetTimeZone(_) => jiff::SignedDuration::ZERO,
-    };
+    let shift = change.shift();
     let moved = if shift.is_negative() {
         modified.checked_sub(shift.unsigned_abs())
     } else {
