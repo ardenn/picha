@@ -199,7 +199,7 @@ fn to_image(sample: &gst::Sample) -> Option<DynamicImage> {
         }
         "RGBA64_LE" => {
             // Two bytes for each colour. The last is how see-through it is, which a video isn't.
-            let pixels = data.chunks_exact(8).flat_map(|pixel| {
+            let pixels = data.as_chunks::<8>().0.iter().flat_map(|pixel| {
                 [0, 2, 4].map(|byte| u16::from_le_bytes([pixel[byte], pixel[byte + 1]]))
             });
             ImageBuffer::<Rgb<u16>, _>::from_raw(width, height, pixels.collect()).map(Into::into)

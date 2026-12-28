@@ -224,7 +224,7 @@ fn parse_tag(line: &str) -> Option<Tag> {
 fn parse(json: &[u8]) -> Result<Metadata, MetadataError> {
     // A list with an object for each file.
     let files: Vec<Tags> = serde_json::from_slice(json)?;
-    Ok(files.first().map(Tags::metadata).unwrap_or_default())
+    Ok(files.first().map_or_default(Tags::metadata))
 }
 
 /// The tags of one file. A value that looks like a number is given as one, even in a tag that holds text, so the types

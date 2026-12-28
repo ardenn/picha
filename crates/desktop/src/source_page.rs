@@ -485,8 +485,7 @@ impl SourcePage {
         }
         self.row
             .as_ref()
-            .map(|row| short_path(&row.source.folder, &glib::home_dir()))
-            .unwrap_or_default()
+            .map_or_default(|row| short_path(&row.source.folder, &glib::home_dir()))
     }
 
     fn is_available(&self) -> bool {

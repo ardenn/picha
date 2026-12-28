@@ -1069,8 +1069,7 @@ impl App {
             Page::Library => "Library".to_owned(),
             Page::Source(_) => self
                 .open_source()
-                .map(|row| row.source.name.clone())
-                .unwrap_or_default(),
+                .map_or_default(|row| row.source.name.clone()),
             Page::History => "History".to_owned(),
         }
     }
@@ -1914,8 +1913,7 @@ fn load_sources(sender: &ComponentSender<App>) {
 fn upload_config() -> UploadConfig {
     config::default_path()
         .and_then(|path| Config::load(&path))
-        .map(|config| config.upload)
-        .unwrap_or_default()
+        .map_or_default(|config| config.upload)
 }
 
 /// Reads which folder files are imported into, which is the one to sync.

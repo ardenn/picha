@@ -48,7 +48,7 @@ impl Series {
                 count += 1.0;
             }
         }
-        (count > 0.0).then(|| sum / count)
+        (count > 0.0).then_some(sum / count)
     }
 
     /// Leaves out values that would make no difference in a chart of this many columns. The lowest and the highest of

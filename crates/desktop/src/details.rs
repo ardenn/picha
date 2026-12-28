@@ -624,7 +624,7 @@ impl Details {
     }
 
     fn exposure(&self) -> String {
-        self.metadata().map(exposure).unwrap_or_default()
+        self.metadata().map_or_default(exposure)
     }
 
     fn taken(&self) -> String {
@@ -737,8 +737,7 @@ fn clock(taken: &LocalTime) -> String {
             Some(place) => format!("{place} time"),
             None => zone
                 .to_timestamp(taken.time)
-                .map(|moment| utc_offset(zone.to_offset(moment).seconds()))
-                .unwrap_or_default(),
+                .map_or_default(|moment| utc_offset(zone.to_offset(moment).seconds())),
         },
     }
 }

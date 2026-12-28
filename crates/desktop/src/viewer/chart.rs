@@ -129,7 +129,7 @@ impl Chart {
             let low = if kind.starts_at_zero { 0.0 } else { low };
             (low, high.max(low + kind.least_range))
         });
-        let write = |limit: Option<f64>| limit.map(kind.write).unwrap_or_default();
+        let write = |limit: Option<f64>| limit.map_or_default(kind.write);
         self.highest.set_label(&write(limits.map(|(_, high)| high)));
         self.lowest.set_label(&write(limits.map(|(low, _)| low)));
         self.contents.replace(Contents {

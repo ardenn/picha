@@ -210,7 +210,7 @@ fn shifted_times(tags: &Tags, shift: SignedDuration) -> Tags {
     if let (None, Some(time)) = (tags.get(VIDEO_TIME), tags.get(GOPRO_TIME))
         && let Some(time) = shifted(time, shift)
     {
-        let zone = gopro_offset(tags).map(write_offset).unwrap_or_default();
+        let zone = gopro_offset(tags).map_or_default(write_offset);
         new.insert(VIDEO_TIME.to_owned(), time + &zone);
     }
     new

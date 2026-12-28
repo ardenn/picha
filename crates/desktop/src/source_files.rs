@@ -320,8 +320,7 @@ impl RelmListItem for FileRow {
 /// The date and time in the computer's time zone, or nothing if it is too far off to be real.
 fn date(time: SystemTime) -> String {
     ZonedDateTime::try_from(time)
-        .map(|time| time.strftime("%-d %b %Y, %H:%M").to_string())
-        .unwrap_or_default()
+        .map_or_default(|time| time.strftime("%-d %b %Y, %H:%M").to_string())
 }
 
 #[cfg(test)]
