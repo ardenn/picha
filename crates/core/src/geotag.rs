@@ -1,6 +1,9 @@
 //! Working out where photos were taken, from when they were taken and a track.
 
+use std::sync::LazyLock;
+
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use tzf_rs::DefaultFinder;
 
 use crate::{
     edit::Taken,
@@ -124,6 +127,15 @@ pub fn distance(a: Position, b: Position) -> f64 {
     // The haversine formula, which stays precise for places close together.
     let h = north.sin().powi(2) + from.cos() * to.cos() * east.sin().powi(2);
     2.0 * EARTH_RADIUS * h.sqrt().min(1.0).asin()
+}
+
+/// The time zones of the world, which take a moment to load.
+static ZONES: LazyLock<DefaultFinder> = LazyLock::new(DefaultFinder::new);
+
+/// Finds the time zone of a place. This works offline.
+#[must_use]
+pub fn zone_at(position: Position) -> Option<TimeZone> {
+    TimeZone::get(ZONES.get_tz_name(position.longitude, position.latitude)).ok()
 }
 
 /// Works out the moment a photo was taken.
@@ -274,6 +286,21 @@ mod tests {
     use jiff::{civil::date, tz::Offset};
 
     use super::*;
+
+    #[test]
+    fn finds_the_time_zone_of_a_place() {
+        let name = |latitude, longitude| {
+            let zone = zone_at(Position {
+                latitude,
+                longitude,
+            })?;
+            zone.iana_name().map(str::to_owned)
+        };
+        assert_eq!(name(13.0969, -59.6145).as_deref(), Some("America/Barbados"));
+        assert_eq!(name(51.5074, 0.1278).as_deref(), Some("Europe/London"));
+        // At sea.
+        assert_eq!(name(13.0, -45.0).as_deref(), Some("Etc/GMT+3"));
+    }
 
     fn place(latitude: f64, longitude: f64) -> Position {
         Position {

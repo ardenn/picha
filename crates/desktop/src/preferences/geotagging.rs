@@ -92,7 +92,7 @@ impl Component for Geotagging {
                 #[name = "zone_row"]
                 adw::ComboRow {
                     set_title: "Default Time Zone",
-                    set_subtitle: "Where you usually take photos. Used if a camera records none, and to notice a wrong one.",
+                    set_subtitle: "Used if the camera records none and there is no track to tell",
                     set_model: Some(&model.zones),
                     set_selected: time_zones::position(
                         &model.zones,
@@ -113,7 +113,7 @@ impl Component for Geotagging {
     ) -> ComponentParts<Self> {
         let mut model = Geotagging {
             config,
-            zones: time_zones::names(),
+            zones: time_zones::names("This Computer’s"),
             folders_group: adw::PreferencesGroup::default(),
             folder_rows: Vec::new(),
             cameras_page: adw::PreferencesPage::default(),

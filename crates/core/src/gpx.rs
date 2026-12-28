@@ -60,6 +60,16 @@ impl Track {
         &self.points
     }
 
+    /// The point closest in time to this moment, or `None` if the track is empty.
+    #[must_use]
+    pub fn nearest(&self, time: Timestamp) -> Option<&TrackPoint> {
+        let split = self.points.partition_point(|point| point.time < time);
+        let around = &self.points[split.saturating_sub(1)..self.points.len().min(split + 1)];
+        around
+            .iter()
+            .min_by_key(|point| time.duration_since(point.time).abs())
+    }
+
     /// When it starts and ends, or `None` if it is empty.
     #[must_use]
     pub fn span(&self) -> Option<(Timestamp, Timestamp)> {
