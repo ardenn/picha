@@ -55,11 +55,12 @@ const HISTORY_ROW: i32 = 1;
 const UPLOAD_NOTIFICATION: &str = "upload";
 
 pub struct App {
-    /// On the welcome screen, which is shown instead of the rest while there is no server set up.
+    /// On the welcome screen, which is shown instead of the rest until there is a server and a source.
     welcome_form: Controller<ServerForm>,
     /// The server in use. `None` until one is found, which means looking for the default.
     server_id: Option<ServerId>,
     server: ServerState,
+    first_source: FirstSource,
     /// The servers to switch between.
     server_menu: gio::Menu,
     /// Switches to a server from `server_menu`. Its state is the ID of the one in use, which the menu marks.
@@ -219,6 +220,14 @@ struct JobEntry {
     can_retry: bool,
 }
 
+/// Whether the welcome screen still has to ask for a source, once there is a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstSource {
+    Needed,
+    /// There is one, or something was imported before the last one was removed.
+    NotNeeded,
+}
+
 /// How far the window has got with finding its server.
 enum ServerState {
     /// Still looking for the server and its key.
@@ -367,6 +376,8 @@ pub enum CommandOutput {
         result: Result<Connection, ConnectionError>,
     },
     Sources(Result<Vec<SourceRow>, DatabaseError>),
+    /// There is no source, and nothing was ever imported.
+    NeedsFirstSource,
     /// How many files in the source with this folder haven't been imported.
     NewFiles {
         folder: PathBuf,
@@ -437,16 +448,44 @@ impl Component for App {
 
                         // A centred title and description that fill the window, with a widget below.
                         adw::StatusPage {
-                            set_title: "Welcome to Picha",
-                            set_description: Some("Connect to your Immich server to get started."),
+                            #[watch]
+                            set_title: if model.needs_server() {
+                                "Welcome to Picha"
+                            } else {
+                                "Add Your First Source"
+                            },
+                            #[watch]
+                            set_description: Some(if model.needs_server() {
+                                "Connect to your Immich server to get started."
+                            } else {
+                                "Choose a camera card, or any other folder to import photos and videos from. You can add \
+                                 more later."
+                            }),
                             set_vexpand: true,
 
                             // Limits how wide its content gets, and centres it when there is more room.
                             adw::Clamp {
                                 set_maximum_size: 420,
 
-                                #[local_ref]
-                                welcome_form -> gtk::Box {},
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+
+                                    #[local_ref]
+                                    welcome_form -> gtk::Box {
+                                        #[watch]
+                                        set_visible: model.needs_server(),
+                                    },
+
+                                    gtk::Button {
+                                        set_label: "Choose Folder…",
+                                        set_halign: gtk::Align::Center,
+                                        add_css_class: "suggested-action",
+                                        add_css_class: "pill",
+                                        #[watch]
+                                        set_visible: !model.needs_server(),
+                                        connect_clicked => Input::ChooseSource,
+                                    },
+                                },
                             },
                         },
                     },
@@ -693,6 +732,7 @@ impl Component for App {
             welcome_form,
             server_id: id,
             server: ServerState::LookingUp,
+            first_source: FirstSource::NotNeeded,
             server_menu: gio::Menu::new(),
             server_action: add_server_action(&root, &sender),
             latest_lookup: 0,
@@ -898,6 +938,9 @@ impl Component for App {
             },
             CommandOutput::Sources(Ok(rows)) => {
                 self.sources_error = None;
+                if !rows.is_empty() {
+                    self.first_source = FirstSource::NotNeeded;
+                }
                 self.show_sources(rows);
                 self.count_new_files(&sender);
             }
@@ -911,6 +954,7 @@ impl Component for App {
                 }
             }
             CommandOutput::Sources(Err(error)) => self.show_sources_error(error),
+            CommandOutput::NeedsFirstSource => self.first_source = FirstSource::Needed,
             CommandOutput::NothingToSync => {
                 self.end_job(Outcome::Completed, false);
                 toast::show("Nothing has been imported yet");
@@ -1047,7 +1091,14 @@ impl App {
             .set_state(&in_use.unwrap_or_default().to_variant());
     }
 
+    /// Whether to show the welcome screen.
     fn needs_setup(&self) -> bool {
+        self.needs_server()
+            // Until the server is looked up, it isn't known which step comes first.
+            || self.first_source == FirstSource::Needed && !matches!(self.server, ServerState::LookingUp)
+    }
+
+    fn needs_server(&self) -> bool {
         matches!(self.server, ServerState::NotSetUp)
     }
 
@@ -2011,7 +2062,13 @@ fn add_server_action(
 }
 
 fn load_sources(sender: &ComponentSender<App>) {
-    sender.spawn_oneshot_command(|| CommandOutput::Sources(sources::load()));
+    sender.spawn_command(|output| {
+        output.emit(CommandOutput::Sources(sources::load()));
+        // An error has just been reported.
+        if let Ok(true) = sources::needs_first() {
+            output.emit(CommandOutput::NeedsFirstSource);
+        }
+    });
 }
 
 /// Reads how to upload files. If the settings can't be read, which is reported elsewhere, these are the defaults.

@@ -250,6 +250,16 @@ impl Database {
         Ok(statement.exists([checksum])?)
     }
 
+    /// Whether anything was ever imported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn has_imports(&self) -> Result<bool, DatabaseError> {
+        let mut statement = self.connection.prepare("SELECT 1 FROM imports")?;
+        Ok(statement.exists([])?)
+    }
+
     /// Returns the checksum of a file in `folder` from when it was last read, if it still looks the same: its path
     /// within the folder, its size and its modified time.
     ///
@@ -1117,6 +1127,7 @@ mod tests {
         let photo = hash_reader(&b"photo"[..]).unwrap();
         let time = Timestamp::UNIX_EPOCH;
         assert!(!database.is_imported(&photo).unwrap());
+        assert!(!database.has_imports().unwrap());
 
         let record = |source, imported| {
             database.record_import(&photo, Path::new(source), Path::new(imported), time)
@@ -1125,6 +1136,7 @@ mod tests {
         record("/phone/b.jpg", "2026-12-27/b.jpg").unwrap();
 
         assert!(database.is_imported(&photo).unwrap());
+        assert!(database.has_imports().unwrap());
         let another = hash_reader(&b"another photo"[..]).unwrap();
         assert!(!database.is_imported(&another).unwrap());
         let sources: String = database

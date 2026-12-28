@@ -89,6 +89,12 @@ pub fn load() -> Result<Vec<SourceRow>, DatabaseError> {
     rows(&Database::open_default()?)
 }
 
+/// Whether there has never been anything to import from. Without sources but with imports, the user removed them.
+pub fn needs_first() -> Result<bool, DatabaseError> {
+    let database = Database::open_default()?;
+    Ok(database.sources()?.is_empty() && !database.has_imports()?)
+}
+
 /// Saves a source, and returns the new list.
 pub fn add(source: &Source) -> Result<Vec<SourceRow>, DatabaseError> {
     let database = Database::open_default()?;
