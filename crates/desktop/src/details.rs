@@ -16,6 +16,7 @@ use picha_core::{
 use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, binding::BoolBinding, gtk,
 };
+use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::all_tags;
@@ -39,6 +40,8 @@ pub struct Details {
     metadata: Option<Result<Metadata, Unreadable>>,
     /// Reads the file that is selected.
     reading: Option<glib::JoinHandle<()>>,
+    /// Waits for its thumbnail.
+    waiting: Option<glib::JoinHandle<()>>,
 }
 
 /// The file has no metadata that can be read. The log says why.
@@ -74,6 +77,8 @@ pub struct Selected {
 pub enum Input {
     /// Another file was selected, or none.
     Show(Option<Selected>),
+    /// Show this thumbnail of the selected file until there is a preview. Comes after `Show`.
+    AwaitThumbnail(oneshot::Receiver<gdk::Texture>),
     /// This many files were selected, with this size in all.
     ShowSeveral(usize, u64),
     Locked(Locked),
@@ -81,6 +86,7 @@ pub enum Input {
     Refresh,
     Metadata(PathBuf, Result<Metadata, Unreadable>),
     Preview(PathBuf, gdk::Texture),
+    Thumbnail(PathBuf, gdk::Texture),
     ShowAllTags,
 }
 
@@ -290,6 +296,7 @@ impl Component for Details {
             preview: None,
             metadata: None,
             reading: None,
+            waiting: None,
         };
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -310,6 +317,17 @@ impl Component for Details {
                 });
                 self.selected = selected;
             }
+            Input::AwaitThumbnail(receiver) => {
+                self.waiting = self.selected.as_ref().map(|selected| {
+                    let path = selected.file.path.clone();
+                    glib::spawn_future_local(async move {
+                        // Fails if there is no thumbnail.
+                        if let Ok(thumbnail) = receiver.await {
+                            sender.input(Input::Thumbnail(path, thumbnail));
+                        }
+                    })
+                });
+            }
             Input::ShowSeveral(count, size) => {
                 self.clear();
                 self.selected = None;
@@ -319,7 +337,11 @@ impl Component for Details {
             // Another file can have been selected while these were on their way.
             Input::Metadata(path, metadata) if self.shows(&path) => self.metadata = Some(metadata),
             Input::Preview(path, preview) if self.shows(&path) => self.preview = Some(preview),
-            Input::Refresh | Input::Metadata(..) | Input::Preview(..) => {}
+            Input::Thumbnail(path, thumbnail) if self.shows(&path) => {
+                // The preview is sharper, and can be the first to arrive if the thumbnail has yet to be made.
+                self.preview.get_or_insert(thumbnail);
+            }
+            Input::Refresh | Input::Metadata(..) | Input::Preview(..) | Input::Thumbnail(..) => {}
         }
     }
 }
@@ -365,8 +387,9 @@ pub fn load_preview(path: &Path, side: u32) -> Option<gdk::Texture> {
 impl Details {
     /// Forgets the file that was shown.
     fn clear(&mut self) {
-        if let Some(reading) = self.reading.take() {
-            reading.abort();
+        let tasks = [self.reading.take(), self.waiting.take()];
+        for task in tasks.into_iter().flatten() {
+            task.abort();
         }
         self.preview = None;
         self.metadata = None;

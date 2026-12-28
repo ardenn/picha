@@ -780,6 +780,11 @@ impl Library {
         } else {
             details::Input::Show(selected.pop())
         });
+        if let (Some(folder), [file]) = (&self.folder, files.as_slice()) {
+            let position = self.grid.selection_model.selection().minimum();
+            let thumbnail = self.thumbnails.request(folder, file, position);
+            self.details.emit(details::Input::AwaitThumbnail(thumbnail));
+        }
         self.shown = files;
         self.update_locked();
     }
