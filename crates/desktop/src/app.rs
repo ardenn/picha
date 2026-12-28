@@ -294,7 +294,11 @@ pub enum Input {
     Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
-    Sync(Unlocated),
+    Sync {
+        unlocated: Unlocated,
+        /// All files but these are left out, if given.
+        only: Option<Vec<PathBuf>>,
+    },
     /// Change metadata. The user has reviewed this.
     Edit {
         description: String,
@@ -659,7 +663,7 @@ impl Component for App {
             library: Library::builder().launch(exiftool.clone()).forward(
                 sender.input_sender(),
                 |output| match output {
-                    library::Output::Sync(unlocated) => Input::Sync(unlocated),
+                    library::Output::Sync { unlocated, only } => Input::Sync { unlocated, only },
                     library::Output::Edit { description, edits } => {
                         Input::Edit { description, edits }
                     }
@@ -792,7 +796,7 @@ impl Component for App {
                 self.update_server_menu();
             }
             Input::Import(source, after) => self.start_import(source, after, &sender),
-            Input::Sync(unlocated) => self.start_sync(unlocated, None, &sender),
+            Input::Sync { unlocated, only } => self.start_sync(unlocated, only, &sender),
             Input::Edit { description, edits } => {
                 // Otherwise it isn't started, and can be tried again from there.
                 if self.job.is_none() {

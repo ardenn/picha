@@ -319,6 +319,7 @@ impl Component for SourcePage {
                 details::Output::Close
                 | details::Output::ShiftTime
                 | details::Output::Geotag
+                | details::Output::Upload
                 | details::Output::Trash => Input::Unselect,
             },
         );

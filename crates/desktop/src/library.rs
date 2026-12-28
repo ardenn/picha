@@ -129,6 +129,8 @@ pub enum Input {
     ShowNew,
     /// The button to upload was clicked.
     Sync,
+    /// Upload only the selected files.
+    UploadSelected,
     /// Upload what is new once the folder has been read, or ask for a review if that includes photos without a location.
     /// Comes after `Load`.
     UploadWhenLocated,
@@ -137,7 +139,11 @@ pub enum Input {
 #[derive(Debug)]
 pub enum Output {
     /// Upload what isn't in Immich yet.
-    Sync(Unlocated),
+    Sync {
+        unlocated: Unlocated,
+        /// Leaves out all files but these, if given.
+        only: Option<Vec<PathBuf>>,
+    },
     /// Change metadata. The user has reviewed this.
     Edit {
         description: String,
@@ -155,6 +161,14 @@ pub enum Output {
     NeedsReview(usize),
     /// How many files aren't in Immich has changed.
     NotUploaded(usize),
+}
+
+impl Output {
+    /// Uploads files, except for photos that turn out to have no location.
+    fn hold_back(only: Option<Vec<PathBuf>>) -> Self {
+        let unlocated = Unlocated::HoldBack;
+        Self::Sync { unlocated, only }
+    }
 }
 
 /// Which photos to add locations to.
@@ -482,6 +496,7 @@ impl Component for Library {
                 details::Output::Geotag => Input::LocateSelected,
                 details::Output::View => Input::ViewSelected,
                 details::Output::ViewMap => Input::ViewMap,
+                details::Output::Upload => Input::UploadSelected,
                 details::Output::Trash => Input::Trash,
             });
         let model = Library {
@@ -573,11 +588,14 @@ impl Component for Library {
                 self.set_filter(Filter::New);
             }
             Input::Sync if self.files.unlocated_files() > 0 => {
-                self.ask_about_unlocated(&sender, root);
+                let unlocated = self.files.unlocated_files();
+                let others = self.files.new_files() - unlocated;
+                ask_about_unlocated(unlocated, others, None, &sender, root);
             }
+            Input::UploadSelected => self.upload_selected(&sender, root),
             Input::UploadWhenLocated => self.after_locating = After::Upload,
             // Some may not have been looked at yet, and the sync then holds back those without a location.
-            Input::Sync => _ = sender.output(Output::Sync(Unlocated::HoldBack)),
+            Input::Sync => _ = sender.output(Output::hold_back(None)),
             Input::Selected => self.show_selected(),
             Input::ShiftTime => self.open_shift_time(&sender, root),
             Input::LocateSelected => self.geotag(&self.shown, &sender),
@@ -798,43 +816,40 @@ impl Library {
             return;
         }
         let output = match self.files.unlocated_files() {
-            0 => Output::Sync(Unlocated::HoldBack),
+            0 => Output::hold_back(None),
             unlocated => Output::NeedsReview(unlocated),
         };
         // Only fails if the window has been closed.
         let _ = sender.output(output);
     }
 
-    /// Asks what to do with the photos that have no location, and then uploads the rest or everything.
-    fn ask_about_unlocated(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
-        let unlocated = self.files.unlocated_files();
-        let others = self.files.new_files() - unlocated;
-        let (heading, body) = unlocated_question(unlocated);
-        let question = adw::AlertDialog::new(Some(&heading), Some(body));
-        question.add_response("cancel", "Cancel");
-        question.add_response("all", "Upload All Without Locations");
-        if others > 0 {
-            question.add_response("others", &format!("Upload the Other {others}"));
+    /// The selected files that aren't on this server yet.
+    fn selected_new(&self) -> impl Iterator<Item = (&MediaFile, &Marks)> {
+        let selected: HashSet<&PathBuf> = self.shown.iter().map(|file| &file.path).collect();
+        self.files
+            .iter()
+            .filter(move |(file, marks)| !marks.is_done.value() && selected.contains(&file.path))
+    }
+
+    /// Uploads the selected files, after a question if some are photos without a location.
+    fn upload_selected(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
+        let (mut unlocated, mut files) = (0, Vec::new());
+        for (file, marks) in self.selected_new() {
+            unlocated += usize::from(marks.is_unlocated.value());
+            files.push(file.path.clone());
         }
-        question.add_response("locate", "Add Locations");
-        question.set_response_appearance("locate", adw::ResponseAppearance::Suggested);
-        question.set_default_response(Some("locate"));
-        question.set_close_response("cancel");
-        let sender = sender.clone();
-        question.connect_response(None, move |_, response| {
-            let unlocated = match response {
-                "others" => Unlocated::HoldBack,
-                "all" => Unlocated::Upload,
-                "locate" => {
-                    sender.input(Input::AddLocations);
-                    return;
-                }
-                _ => return,
-            };
+        if unlocated > 0 {
+            ask_about_unlocated(
+                unlocated,
+                files.len() - unlocated,
+                Some(files),
+                sender,
+                root,
+            );
+        } else if !files.is_empty() {
             // Only fails if the window has been closed.
-            let _ = sender.output(Output::Sync(unlocated));
-        });
-        question.present(Some(root));
+            let _ = sender.output(Output::hold_back(Some(files)));
+        }
     }
 
     fn is_upload_suggested(&self) -> bool {
@@ -903,6 +918,11 @@ impl Library {
         let is_uploaded = |file: &&MediaFile| self.uploaded.contains(&file.path);
         self.details.emit(details::Input::Locked(Locked {
             uploaded: self.shown.iter().filter(is_uploaded).count(),
+            can_upload: if self.can_sync {
+                self.selected_new().count()
+            } else {
+                0
+            },
             is_busy: self.activity != Activity::Idle,
             are_frames: self.are_frames_selected(),
         }));
@@ -1069,6 +1089,50 @@ struct Message {
 }
 
 /// The heading and text of the question about photos without a location.
+/// Asks what to do with the photos that have no location, and then uploads the rest or everything. If `only` is given,
+/// this is about those files, which are the selected ones.
+fn ask_about_unlocated(
+    unlocated: usize,
+    others: usize,
+    only: Option<Vec<PathBuf>>,
+    sender: &ComponentSender<Library>,
+    root: &adw::ToolbarView,
+) {
+    let (heading, body) = unlocated_question(unlocated);
+    let question = adw::AlertDialog::new(Some(&heading), Some(body));
+    question.add_response("cancel", "Cancel");
+    question.add_response("all", "Upload All Without Locations");
+    if others > 0 {
+        question.add_response("others", &format!("Upload the Other {others}"));
+    }
+    question.add_response("locate", "Add Locations");
+    question.set_response_appearance("locate", adw::ResponseAppearance::Suggested);
+    question.set_default_response(Some("locate"));
+    question.set_close_response("cancel");
+    let sender = sender.clone();
+    question.connect_response(None, move |_, response| {
+        let unlocated = match response {
+            "others" => Unlocated::HoldBack,
+            "all" => Unlocated::Upload,
+            "locate" => {
+                sender.input(if only.is_some() {
+                    Input::LocateSelected
+                } else {
+                    Input::AddLocations
+                });
+                return;
+            }
+            _ => return,
+        };
+        // Only fails if the window has been closed.
+        let _ = sender.output(Output::Sync {
+            unlocated,
+            only: only.clone(),
+        });
+    });
+    question.present(Some(root));
+}
+
 fn unlocated_question(photos: usize) -> (String, &'static str) {
     if photos == 1 {
         (

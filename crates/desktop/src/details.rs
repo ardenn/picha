@@ -75,6 +75,8 @@ pub struct Labels {
 pub struct Locked {
     /// How many of them are uploaded.
     pub uploaded: usize,
+    /// How many of them could be uploaded to this server now.
+    pub can_upload: usize,
     /// Whether a job is running.
     pub is_busy: bool,
     /// Whether all of them were saved from videos, and so can be moved to the trash.
@@ -117,6 +119,8 @@ pub enum Output {
     View,
     /// The same, with the map and charts of a video.
     ViewMap,
+    /// Upload only the selected files.
+    Upload,
     /// Move the selected files to the trash.
     Trash,
 }
@@ -290,6 +294,18 @@ impl Component for Details {
                         #[watch]
                         set_visible: model.several.is_none(),
                         connect_clicked => Input::ShowAllTags,
+                    },
+                },
+
+                gtk::Button {
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.locked.can_upload > 0,
+                    #[watch]
+                    set_label: &model.upload_label(),
+                    set_tooltip_text: Some("Upload only what is selected"),
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::Upload);
                     },
                 },
 
@@ -485,6 +501,14 @@ impl Details {
 
     fn can_edit(&self) -> bool {
         !self.locked.is_busy && self.locked.uploaded < self.count()
+    }
+
+    fn upload_label(&self) -> String {
+        if self.count() > 1 {
+            format!("Upload {}", items(self.locked.can_upload))
+        } else {
+            "Upload This File".to_owned()
+        }
     }
 
     fn can_view(&self) -> bool {
