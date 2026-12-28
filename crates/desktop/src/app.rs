@@ -789,8 +789,10 @@ impl Component for App {
                 }
             }
             Input::AskToClose => {
-                let is_export = matches!(self.job, Some(Job::Overlay(_)));
-                ask_to_close(is_export, &sender, root);
+                // Once that is answered, the window only waits for the job to stop.
+                if let Some(job) = self.job.as_ref().filter(|_| !self.closes_after_job) {
+                    ask_to_close(job, &sender, root);
+                }
             }
             Input::Close => self.close(root),
             Input::Focused => {
@@ -969,9 +971,6 @@ impl Component for App {
                 }
                 let has_failed = !matches!(result, Ok(()) | Err(OverlayError::Cancelled));
                 self.end_job(Outcome::from(result), has_failed);
-                if self.closes_after_job {
-                    root.close();
-                }
             }
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
             CommandOutput::EditEnded {
@@ -980,6 +979,9 @@ impl Component for App {
             } => {
                 self.edit_ended(result, description, &sender);
             }
+        }
+        if self.closes_after_job {
+            self.close(root);
         }
         self.update_pages();
     }
@@ -1385,7 +1387,7 @@ impl App {
         self.server_action.set_enabled(job.is_none());
         let is_upload = matches!(job, Some(Job::Sync { .. }));
         let is_export = matches!(job, Some(Job::Overlay(_)));
-        self.asks_to_close.set(is_upload || is_export);
+        self.asks_to_close.set(job.is_some());
         self.stay_awake(is_export || (is_upload && self.keep_awake));
         self.job = job;
         self.percent = 0;
@@ -1428,13 +1430,15 @@ impl App {
         }
     }
 
-    /// Closes the window, whatever is running.
+    /// Stops what is running and closes the window, at once or after the last file.
     fn close(&mut self, window: &adw::ApplicationWindow) {
         self.stop_job();
-        if matches!(self.job, Some(Job::Overlay(_))) {
-            // The unfinished copy, which can be huge, has to be deleted first.
-            self.closes_after_job = true;
-        } else {
+        self.closes_after_job = match self.job {
+            // They finish the file they are at, and an export deletes its unfinished copy, which can be huge.
+            Some(Job::Import(_) | Job::Edit | Job::Overlay(_)) => true,
+            Some(Job::Sync { .. }) | None => false,
+        };
+        if !self.closes_after_job {
             self.asks_to_close.set(false);
             window.close();
         }
@@ -1888,20 +1892,29 @@ fn hold_closing(
     });
 }
 
-/// Asks whether to close the window while files are being uploaded, or while a video is being exported.
-fn ask_to_close(is_export: bool, sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
-    let (title, text, stay) = if is_export {
-        (
-            "Stop Exporting?",
-            "The video isn't finished, and what there is of it will be deleted.",
-            "Keep Exporting",
-        )
-    } else {
-        (
+/// Asks whether to close the window while this job is running.
+fn ask_to_close(job: &Job, sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
+    let (title, text, stay) = match job {
+        Job::Import(_) => (
+            "Stop Importing?",
+            "Picha closes after the file it is copying. The rest can be imported next time.",
+            "Keep Importing",
+        ),
+        Job::Sync { .. } => (
             "Stop Uploading?",
             "Files that aren't finished will be uploaded from the start next time.",
             "Keep Uploading",
-        )
+        ),
+        Job::Edit => (
+            "Stop Changing Metadata?",
+            "Picha closes after the file it is changing. The rest stay as they are.",
+            "Keep Changing",
+        ),
+        Job::Overlay(_) => (
+            "Stop Exporting?",
+            "The video isn't finished, and what there is of it will be deleted.",
+            "Keep Exporting",
+        ),
     };
     // A short question with a button for each answer.
     let question = adw::AlertDialog::new(Some(title), Some(text));
