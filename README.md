@@ -79,7 +79,8 @@ Picha needs GTK 4.22, libadwaita 1.9, libshumate 1.6, Clapper 0.10, GStreamer, e
 
 ```sh
 sudo dnf install gcc gtk4-devel libadwaita-devel libshumate-devel clapper-devel gstreamer1-devel \
-  gstreamer1-plugins-base-devel gstreamer1-plugin-libav perl-Image-ExifTool ffmpeg-free glycin-thumbnailer
+  gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav \
+  perl-Image-ExifTool ffmpeg-free glycin-thumbnailer
 cargo run -p picha-desktop
 ```
 

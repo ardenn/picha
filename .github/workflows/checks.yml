@@ -23,8 +23,9 @@ jobs:
         env:
           PACKAGES: >-
             git gcc rustup gtk4-devel libadwaita-devel libshumate-devel clapper-devel
-            gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugin-libav
-            perl-Image-ExifTool ffmpeg-free glycin-thumbnailer dbus-daemon
+            gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good
+            gstreamer1-plugins-bad-free gstreamer1-plugin-libav perl-Image-ExifTool ffmpeg-free glycin-thumbnailer
+            dbus-daemon
       - uses: actions/checkout@v7
       - name: Install Rust
         run: |
