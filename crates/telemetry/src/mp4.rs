@@ -35,6 +35,20 @@ pub struct Packet {
     pub duration: Duration,
 }
 
+impl Packet {
+    /// Reads its contents, for [`gpmf::read_items`](crate::gpmf::read_items).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read.
+    pub fn read(&self, file: &mut (impl Read + Seek)) -> io::Result<Vec<u8>> {
+        file.seek(SeekFrom::Start(self.position))?;
+        let mut contents = vec![0; self.size as usize];
+        file.read_exact(&mut contents)?;
+        Ok(contents)
+    }
+}
+
 /// Finds the packets of the telemetry track, in the order they were recorded.
 ///
 /// # Errors
