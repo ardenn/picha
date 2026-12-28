@@ -1,6 +1,7 @@
 //! The grid of photos in the import folder.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     time::SystemTime,
@@ -8,19 +9,25 @@ use std::{
 
 use adw::{gdk, glib, prelude::*};
 use jiff::{ZonedDateTime, civil::Date};
-use picha_core::{ServerId, database::Database, library, media::MediaKind, scan::MediaFile};
+use picha_core::{
+    ServerId,
+    database::Database,
+    library,
+    location::{self, LocationError},
+    media::MediaKind,
+    scan::MediaFile,
+    sync::Unlocated,
+};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-    adw,
-    binding::BoolBinding,
-    gtk,
+    adw, gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     details::{self, Details, Labels, Selected},
-    file_set::{FileSet, Filter},
+    file_set::{FileSet, Filter, Listed, Marks},
     progress::Activity,
     thumbnails::Thumbnails,
 };
@@ -41,6 +48,11 @@ pub struct Library {
     thumbnails: Thumbnails,
     /// The panel about the selected file.
     details: Controller<Details>,
+    /// New photos of which it isn't known whether they have a location.
+    to_locate: Vec<MediaFile>,
+    /// Photos that were looked at, so that one that can't be read isn't tried over and over.
+    located: HashSet<MediaFile>,
+    is_locating: bool,
     /// Whether a sync could be started now.
     can_sync: bool,
     activity: Activity,
@@ -65,12 +77,14 @@ pub enum Input {
     Unselect,
     /// A filter was chosen.
     Filter(Filter),
+    /// The button to upload was clicked.
+    Sync,
 }
 
 #[derive(Debug)]
 pub enum Output {
     /// Upload what isn't in Immich yet.
-    Sync,
+    Sync(Unlocated),
     /// Stop the sync that is running.
     Cancel,
     /// How many files aren't in Immich has changed.
@@ -83,15 +97,23 @@ pub enum CommandOutput {
     Loaded {
         folder: PathBuf,
         server: Option<ServerId>,
-        files: Vec<ListedFile>,
+        contents: Contents,
     },
+    /// These photos in a folder have no location.
+    Unlocated {
+        folder: PathBuf,
+        photos: Vec<PathBuf>,
+    },
+    /// There are no more photos to look at for now.
+    Located(Result<(), LocationError>),
 }
 
-/// A file in the folder, and whether the server has it.
+/// What was found in a folder.
 #[derive(Debug)]
-pub struct ListedFile {
-    file: MediaFile,
-    is_in_immich: bool,
+pub struct Contents {
+    files: Vec<Listed>,
+    /// New photos of which it isn't known whether they have a location.
+    to_locate: Vec<MediaFile>,
 }
 
 #[relm4::component(pub)]
@@ -125,6 +147,10 @@ impl Component for Library {
                         set_label: Some("New"),
                     },
                     add = adw::Toggle {
+                        set_name: Some(Filter::NoLocation.name()),
+                        set_label: Some("No Location"),
+                    },
+                    add = adw::Toggle {
                         set_name: Some(Filter::Done.name()),
                         set_label: Some("Uploaded"),
                     },
@@ -144,17 +170,15 @@ impl Component for Library {
                     #[watch]
                     set_label: &model.sync_label(),
                     set_tooltip_text: Some("Upload what Immich doesn't have yet"),
-                    // With nothing to upload, a sync only checks what Immich still has.
+                    // With nothing to upload, a sync only checks what Immich still has. Photos without a location are
+                    // better not uploaded yet.
                     #[watch]
-                    set_class_active: ("suggested-action", model.files.new_files() > 0),
+                    set_class_active: ("suggested-action", model.is_upload_suggested()),
                     #[watch]
                     set_visible: !model.activity.is_here(),
                     #[watch]
                     set_sensitive: model.can_sync,
-                    connect_clicked[sender] => move |_| {
-                        // Only fails if the window has been closed.
-                        let _ = sender.output(Output::Sync);
-                    },
+                    connect_clicked => Input::Sync,
                 },
 
                 pack_end = &gtk::Button {
@@ -262,7 +286,7 @@ impl Component for Library {
         let files = FileSet::new();
         let mut grid = TypedGridView::<Tile, gtk::SingleSelection>::new();
         let shows = files.predicate();
-        grid.add_filter(move |tile| shows(&tile.is_in_immich));
+        grid.add_filter(move |tile| shows(&tile.marks));
         // Otherwise the first file would be selected from the start.
         grid.selection_model.set_autoselect(false);
         grid.selection_model.set_can_unselect(true);
@@ -288,6 +312,9 @@ impl Component for Library {
             grid,
             thumbnails: Thumbnails::new(),
             details,
+            to_locate: Vec::new(),
+            located: HashSet::new(),
+            is_locating: false,
             can_sync: false,
             activity: Activity::Idle,
         };
@@ -324,7 +351,7 @@ impl Component for Library {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, input: Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
             Input::Show { can_sync, activity } => {
                 self.can_sync = can_sync;
@@ -334,11 +361,11 @@ impl Component for Library {
                 self.folder = Some(folder.clone());
                 self.server.clone_from(&server);
                 sender.spawn_oneshot_command(move || {
-                    let files = list(&folder, server.as_ref());
+                    let contents = list(&folder, server.as_ref());
                     CommandOutput::Loaded {
                         folder,
                         server,
-                        files,
+                        contents,
                     }
                 });
             }
@@ -350,6 +377,11 @@ impl Component for Library {
             // Moves out the files that have been labelled since the filter was chosen.
             Input::Opening => self.set_filter(self.files.filter()),
             Input::Filter(filter) => self.set_filter(filter),
+            Input::Sync if self.files.unlocated_files() > 0 => {
+                self.ask_about_unlocated(&sender, root);
+            }
+            // Some may not have been looked at yet, and the sync then holds back those without a location.
+            Input::Sync => _ = sender.output(Output::Sync(Unlocated::HoldBack)),
             Input::Selected => self.details.emit(details::Input::Show(self.selected())),
             Input::Unselect => {
                 let selection = &self.grid.selection_model;
@@ -369,23 +401,43 @@ impl Component for Library {
             CommandOutput::Loaded {
                 folder,
                 server,
-                files,
+                contents,
             } if self.folder.as_ref() == Some(&folder) && self.server == server => {
-                self.show(&folder, files);
+                self.show(&folder, contents.files);
+                self.to_locate = contents.to_locate;
+                self.locate(&sender);
                 self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
             CommandOutput::Loaded { .. } => {}
+            CommandOutput::Unlocated { folder, photos } => {
+                if self.folder.as_ref() == Some(&folder) {
+                    for photo in photos {
+                        self.files.mark_unlocated(&photo);
+                    }
+                }
+            }
+            CommandOutput::Located(result) => {
+                self.is_locating = false;
+                if let Err(error) = result {
+                    warn!(
+                        "could not look for locations: {:#}",
+                        anyhow::Error::from(error)
+                    );
+                }
+                // They weren't there yet when it was chosen.
+                if self.files.filter() == Filter::NoLocation {
+                    self.set_filter(Filter::NoLocation);
+                }
+                self.locate(&sender);
+            }
         }
     }
 }
 
 impl Library {
-    fn show(&mut self, folder: &Path, listed: Vec<ListedFile>) {
+    fn show(&mut self, folder: &Path, listed: Vec<Listed>) {
         self.is_loaded = true;
-        let listed = listed
-            .into_iter()
-            .map(|listed| (listed.file, listed.is_in_immich));
         // Replacing the tiles would scroll back to the top, so it is only done after a change.
         if !self.files.replace(listed) {
             return;
@@ -394,12 +446,71 @@ impl Library {
         self.grid.clear();
         let folder: Rc<Path> = folder.into();
         self.grid
-            .extend_from_iter(self.files.iter().map(|(file, is_in_immich)| Tile {
+            .extend_from_iter(self.files.iter().map(|(file, marks)| Tile {
                 file: file.clone(),
                 folder: Rc::clone(&folder),
-                is_in_immich: is_in_immich.clone(),
+                marks: marks.clone(),
                 thumbnails: self.thumbnails.clone(),
             }));
+    }
+
+    /// Looks for photos without a location in the background, unless that is going on already.
+    fn locate(&mut self, sender: &ComponentSender<Self>) {
+        let Some(folder) = self.folder.clone().filter(|_| !self.is_locating) else {
+            return;
+        };
+        let mut photos = std::mem::take(&mut self.to_locate);
+        photos.retain(|photo| self.located.insert(photo.clone()));
+        if photos.is_empty() {
+            return;
+        }
+        debug!("looking for the locations of {} photos", photos.len());
+        self.is_locating = true;
+        sender.spawn_command(move |output| {
+            let result = Database::open_default()
+                .map_err(LocationError::from)
+                .and_then(|database| {
+                    location::find_missing(&database, &folder, &photos, |photos| {
+                        let folder = folder.clone();
+                        // Fails if the window has been closed.
+                        output
+                            .send(CommandOutput::Unlocated { folder, photos })
+                            .is_ok()
+                    })
+                });
+            output.emit(CommandOutput::Located(result));
+        });
+    }
+
+    /// Asks what to do with the photos that have no location, and then uploads the rest or everything.
+    fn ask_about_unlocated(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
+        let unlocated = self.files.unlocated_files();
+        let others = self.files.new_files() - unlocated;
+        let (heading, body) = unlocated_question(unlocated);
+        let question = adw::AlertDialog::new(Some(&heading), Some(body));
+        question.add_response("cancel", "Cancel");
+        question.add_response("all", "Upload All Without Locations");
+        if others > 0 {
+            question.add_response("others", &format!("Upload the Other {others}"));
+            question.set_response_appearance("others", adw::ResponseAppearance::Suggested);
+            question.set_default_response(Some("others"));
+        }
+        question.set_close_response("cancel");
+        let sender = sender.clone();
+        question.connect_response(None, move |_, response| {
+            let unlocated = match response {
+                "others" => Unlocated::HoldBack,
+                "all" => Unlocated::Upload,
+                _ => return,
+            };
+            // Only fails if the window has been closed.
+            let _ = sender.output(Output::Sync(unlocated));
+        });
+        question.present(Some(root));
+    }
+
+    fn is_upload_suggested(&self) -> bool {
+        self.files.new_files() > 0 && self.files.unlocated_files() == 0
     }
 
     fn set_filter(&mut self, filter: Filter) {
@@ -418,7 +529,7 @@ impl Library {
         let tile = tile.borrow();
         Some(Selected {
             file: tile.file.clone(),
-            is_done: tile.is_in_immich.clone(),
+            is_done: tile.marks.is_done.clone(),
         })
     }
 
@@ -442,6 +553,11 @@ impl Library {
             };
         }
         match self.files.filter() {
+            Filter::NoLocation => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing Without a Location",
+                text: "Every photo that isn't uploaded yet has one.",
+            },
             Filter::Done => Message {
                 icon: "document-send-symbolic",
                 title: "Nothing Uploaded Yet",
@@ -463,12 +579,18 @@ impl Library {
         if self.files.is_empty() {
             return String::new();
         }
-        counts(self.files.len(), self.files.new_files())
+        counts(
+            self.files.len(),
+            self.files.new_files(),
+            self.files.unlocated_files(),
+        )
     }
 
     fn sync_label(&self) -> String {
         match self.files.new_files() {
             0 => "Sync".to_owned(),
+            // Asks something first.
+            _ if self.files.unlocated_files() > 0 => "Upload…".to_owned(),
             new => format!("Upload {new}"),
         }
     }
@@ -480,7 +602,25 @@ struct Message {
     text: &'static str,
 }
 
-fn counts(files: usize, new: usize) -> String {
+/// The heading and text of the question about photos without a location.
+fn unlocated_question(photos: usize) -> (String, &'static str) {
+    if photos == 1 {
+        (
+            "1 Photo Has No Location".to_owned(),
+            "It won't appear on Immich's map, and Picha can't add a location once it is uploaded.",
+        )
+    } else {
+        (
+            format!("{photos} Photos Have No Location"),
+            "They won't appear on Immich's map, and Picha can't add a location once they are uploaded.",
+        )
+    }
+}
+
+fn counts(files: usize, new: usize, unlocated: usize) -> String {
+    if unlocated > 0 {
+        return format!("{new} not uploaded · {unlocated} without a location");
+    }
     let files = if files == 1 {
         "1 item".to_owned()
     } else {
@@ -517,8 +657,8 @@ fn day(time: SystemTime, today: Date) -> String {
     time.strftime(format).to_string()
 }
 
-/// Lists what is in `folder`, and looks up which of it is in Immich.
-fn list(folder: &Path, server: Option<&ServerId>) -> Vec<ListedFile> {
+/// Lists what is in `folder`, and looks up which of it is in Immich, and which has no location.
+fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
     // The window reports a problem with the database when it reads the sources. Until then there are just no badges.
     let database = Database::open_default().ok();
     let is_in_immich = |file: &MediaFile| {
@@ -527,13 +667,28 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Vec<ListedFile> {
         };
         database.is_uploaded(server, folder, file).unwrap_or(false)
     };
-    library::list(folder)
+    let has_location = |file: &MediaFile| database.as_ref()?.saved_location(folder, file).ok()?;
+
+    let mut to_locate = Vec::new();
+    let files = library::list(folder)
         .into_iter()
-        .map(|file| ListedFile {
-            is_in_immich: is_in_immich(&file),
-            file,
+        .map(|file| {
+            let is_done = is_in_immich(&file);
+            let mut is_unlocated = false;
+            if !is_done && location::is_expected(file.kind) {
+                match has_location(&file) {
+                    Some(has_location) => is_unlocated = !has_location,
+                    None => to_locate.push(file.clone()),
+                }
+            }
+            Listed {
+                file,
+                is_done,
+                is_unlocated,
+            }
         })
-        .collect()
+        .collect();
+    Contents { files, to_locate }
 }
 
 /// Returns the position of the item that is this far down the grid, where 0 is the top and 1 is the bottom.
@@ -554,7 +709,8 @@ struct Tile {
     file: MediaFile,
     /// The import folder.
     folder: Rc<Path>,
-    is_in_immich: BoolBinding,
+    /// Done means that it is in Immich.
+    marks: Marks,
     thumbnails: Thumbnails,
 }
 
@@ -567,8 +723,10 @@ struct TileWidgets {
     picture: gtk::Picture,
     /// Says that the file is in Immich.
     badge: gtk::Label,
-    /// Makes `badge` follow the tile.
-    badge_binding: Option<glib::Binding>,
+    /// Says that the photo has no location. It never shows along with `badge`.
+    warning: gtk::Label,
+    /// Make the labels follow the tile.
+    bindings: Vec<glib::Binding>,
     name: gtk::Label,
     /// Waits for the thumbnail.
     waiting: Option<glib::JoinHandle<()>>,
@@ -620,6 +778,17 @@ impl RelmGridItem for Tile {
                         add_css_class: "badge",
                         add_css_class: "done",
                     },
+
+                    #[name = "warning"]
+                    add_overlay = &gtk::Label {
+                        set_label: "No Location",
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Start,
+                        set_margin_all: 6,
+                        // Both are in `style.css`.
+                        add_css_class: "badge",
+                        add_css_class: "warning",
+                    },
                 },
 
                 #[name = "name"]
@@ -637,7 +806,8 @@ impl RelmGridItem for Tile {
             icon,
             picture,
             badge,
-            badge_binding: None,
+            warning,
+            bindings: Vec::new(),
             name,
             waiting: None,
         };
@@ -655,10 +825,14 @@ impl RelmGridItem for Tile {
         widgets.name.set_label(&name.to_string_lossy());
 
         // Copies the value now, and again each time it changes.
-        let binding = self
-            .is_in_immich
-            .bind_property("value", &widgets.badge, "visible");
-        widgets.badge_binding = Some(binding.sync_create().build());
+        let labels = [
+            (&self.marks.is_done, &widgets.badge),
+            (&self.marks.is_unlocated, &widgets.warning),
+        ];
+        widgets.bindings = labels
+            .map(|(mark, label)| mark.bind_property("value", label, "visible"))
+            .map(|binding| binding.sync_create().build())
+            .into();
 
         let position = widgets.item.position();
         let receiver = self.thumbnails.request(&self.folder, &self.file, position);
@@ -679,7 +853,7 @@ impl RelmGridItem for Tile {
             // Drops the receiver, which withdraws the request.
             waiting.abort();
         }
-        if let Some(binding) = widgets.badge_binding.take() {
+        for binding in widgets.bindings.drain(..) {
             binding.unbind();
         }
         widgets.picture.set_paintable(gdk::Paintable::NONE);
@@ -700,8 +874,12 @@ mod tests {
 
     #[test]
     fn counts_items() {
-        assert_eq!(counts(1240, 52), "1240 items · 52 not uploaded");
-        assert_eq!(counts(1, 0), "1 item · everything uploaded");
+        assert_eq!(counts(1240, 52, 0), "1240 items · 52 not uploaded");
+        assert_eq!(counts(1, 0, 0), "1 item · everything uploaded");
+        assert_eq!(
+            counts(1625, 437, 2),
+            "437 not uploaded · 2 without a location"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Uploading everything new in a folder.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io, panic,
     path::{Path, PathBuf},
     time::Duration,
@@ -16,6 +16,7 @@ use crate::{
     database::{Database, DatabaseError},
     hash::{Checksum, hash_file},
     immich::{Client, ImmichError, Upload, UploadStatus},
+    location::{self, LocationError},
     media::MediaKind,
     scan::{MediaFile, ScanError, scan},
 };
@@ -66,6 +67,15 @@ pub enum SkipReason {
     AlreadyInImmich,
     /// Immich doesn't accept sidecars as files of their own.
     Sidecar,
+    /// It is a photo without a location, and those are held back.
+    NoLocation,
+}
+
+/// What to do with new photos that have no location. Immich can't show those on its map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlocated {
+    HoldBack,
+    Upload,
 }
 
 /// Why one file could not be synced.
@@ -108,6 +118,8 @@ pub enum SyncError {
     Server(#[from] ImmichError),
     #[error(transparent)]
     Database(#[from] DatabaseError),
+    #[error("could not check which photos have a location")]
+    Location(#[source] LocationError),
     #[error("lost the server (uploaded {uploaded} so far)")]
     Lost {
         uploaded: usize,
@@ -119,7 +131,10 @@ pub enum SyncError {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub uploaded: usize,
+    /// Includes those in `held_back`.
     pub skipped: usize,
+    /// How many photos were left for later, as they have no location.
+    pub held_back: usize,
     pub failed: usize,
     /// Whether it was cancelled before every file was dealt with.
     pub is_cancelled: bool,
@@ -138,6 +153,8 @@ pub struct Records {
 /// What the server has is saved in `records`, along with the checksum of each file, so that a file that still looks the
 /// same isn't read again by the next sync.
 ///
+/// New photos without a location are skipped if `unlocated` says so.
+///
 /// Cancelling stops it straight away, even during an upload. That file is left for the next sync, which skips it if the
 /// server got all of it after all.
 ///
@@ -148,23 +165,34 @@ pub struct Records {
 ///
 /// # Errors
 ///
-/// Returns an error if `folder` isn't there, if the server can't be asked which files it has or is lost later on, or if
-/// the database fails.
+/// Returns an error if `folder` isn't there, if the server can't be asked which files it has or is lost later on, if it
+/// can't be found out which photos have a location, or if the database fails.
 /// Problems with single files are sent as events.
 pub async fn sync(
     client: &Client,
     records: Records,
     folder: &Path,
+    unlocated: Unlocated,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
-    sync_with_retry_delays(client, records, folder, cancel, events, &RETRY_DELAYS).await
+    sync_with_retry_delays(
+        client,
+        records,
+        folder,
+        unlocated,
+        cancel,
+        events,
+        &RETRY_DELAYS,
+    )
+    .await
 }
 
 async fn sync_with_retry_delays(
     client: &Client,
     records: Records,
     folder: &Path,
+    unlocated: Unlocated,
     cancel: &CancellationToken,
     events: Sender<SyncEvent>,
     retry_delays: &[Duration],
@@ -192,9 +220,30 @@ async fn sync_with_retry_delays(
     let Records { database, server } = &progress.records;
     database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
+    let held_back = match unlocated {
+        Unlocated::HoldBack => {
+            let new = hashed
+                .iter()
+                .filter(|(_, checksum)| !existing.contains_key(checksum))
+                .map(|(file, _)| file);
+            find_unlocated(folder, new, &mut progress)
+                .await
+                .map_err(SyncError::Location)?
+        }
+        Unlocated::Upload => HashSet::new(),
+    };
+
     for (file, checksum) in hashed {
         if progress.should_stop() {
             break;
+        }
+        if held_back.contains(&file.path) {
+            let event = SyncEvent::Skipped {
+                path: file.path,
+                reason: SkipReason::NoLocation,
+            };
+            progress.report(event).await;
+            continue;
         }
         let outcome = tokio::select! {
             // Checked first, as an upload that has just finished should still be counted.
@@ -224,7 +273,10 @@ impl Progress<'_> {
     async fn report(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::Uploaded { .. } => self.summary.uploaded += 1,
-            SyncEvent::Skipped { .. } => self.summary.skipped += 1,
+            SyncEvent::Skipped { reason, .. } => {
+                self.summary.skipped += 1;
+                self.summary.held_back += usize::from(reason == SkipReason::NoLocation);
+            }
             SyncEvent::Failed { .. } => self.summary.failed += 1,
             SyncEvent::Found { .. }
             | SyncEvent::Hashing { .. }
@@ -307,6 +359,33 @@ async fn hash_files(
         }
     }
     Ok(hashed)
+}
+
+/// Finds the photos among these files that have no location. If this is cancelled, the rest are left out.
+async fn find_unlocated(
+    folder: &Path,
+    files: impl Iterator<Item = &MediaFile>,
+    progress: &mut Progress<'_>,
+) -> Result<HashSet<PathBuf>, LocationError> {
+    let mut unlocated = HashSet::new();
+    let mut unknown = Vec::new();
+    for file in files.filter(|file| location::is_expected(file.kind)) {
+        match progress.records.database.saved_location(folder, file)? {
+            Some(true) => {}
+            Some(false) => _ = unlocated.insert(file.path.clone()),
+            None => unknown.push(file.clone()),
+        }
+    }
+    for batch in unknown.chunks(location::BATCH) {
+        if progress.should_stop() {
+            break;
+        }
+        let batch = batch.to_vec();
+        let found = run_blocking(move || location::read(&batch)).await?;
+        location::save(&progress.records.database, folder, &found)?;
+        unlocated.extend(location::missing(found));
+    }
+    Ok(unlocated)
 }
 
 /// Uploads a file if Immich doesn't have it yet, and returns the event that says how it went.
@@ -499,6 +578,7 @@ mod tests {
             &client(&server.uri()),
             new_records(),
             folder.path(),
+            Unlocated::Upload,
             &CancellationToken::new(),
             sender,
             &[Duration::from_millis(1); 2],
@@ -552,6 +632,7 @@ mod tests {
         let expected = Summary {
             uploaded: 1,
             skipped: 2,
+            held_back: 0,
             failed: 0,
             is_cancelled: false,
         };
@@ -572,6 +653,7 @@ mod tests {
             &client(&server.uri()),
             records_at(&state),
             folder.path(),
+            Unlocated::Upload,
             &CancellationToken::new(),
             sender,
         )
@@ -695,6 +777,7 @@ mod tests {
                 &client,
                 new_records(),
                 folder.path(),
+                Unlocated::Upload,
                 &cancel,
                 sender,
                 &delays
@@ -734,6 +817,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn holds_back_new_photos_without_a_location() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.mp4", "b"), ("old.jpg", "old")]);
+        let server = server_with(&[folder.path().join("old.jpg")]).await;
+        answer_upload(&server, "b.mp4", uploaded_as("created")).await;
+
+        let (sender, _receiver) = mpsc::channel(100);
+        let summary = sync(
+            &client(&server.uri()),
+            new_records(),
+            folder.path(),
+            Unlocated::HoldBack,
+            &CancellationToken::new(),
+            sender,
+        )
+        .await
+        .unwrap();
+
+        let expected = Summary {
+            uploaded: 1,
+            skipped: 2,
+            held_back: 1,
+            ..Summary::default()
+        };
+        assert_eq!(summary, expected);
+    }
+
+    #[tokio::test]
     async fn stops_if_the_server_is_unreachable() {
         let folder = folder_with(&[("a.jpg", "a")]);
         let (sender, _receiver) = mpsc::channel(100);
@@ -741,6 +851,7 @@ mod tests {
             &client("http://127.0.0.1:1"),
             new_records(),
             folder.path(),
+            Unlocated::Upload,
             &CancellationToken::new(),
             sender,
         )
@@ -770,7 +881,14 @@ mod tests {
         };
         let client = client(&server.uri());
         let (result, ()) = tokio::join!(
-            sync(&client, new_records(), folder.path(), &cancel, sender),
+            sync(
+                &client,
+                new_records(),
+                folder.path(),
+                Unlocated::Upload,
+                &cancel,
+                sender
+            ),
             cancel_on_upload
         );
         let expected = Summary {
@@ -791,6 +909,7 @@ mod tests {
             &client("http://127.0.0.1:1"),
             new_records(),
             folder.path(),
+            Unlocated::Upload,
             &cancel,
             sender,
         )

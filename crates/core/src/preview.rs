@@ -193,7 +193,7 @@ fn run(program: &'static str, command: &mut Command, file: &Path) -> Result<Outp
     }
 }
 
-fn program_error(program: &'static str, file: &Path, output: &Output) -> PreviewError {
+pub(crate) fn program_error(program: &'static str, file: &Path, output: &Output) -> PreviewError {
     PreviewError::Program {
         program,
         path: file.to_owned(),

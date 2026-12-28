@@ -19,7 +19,10 @@ use crate::{ServerId, hash::Checksum, scan::MediaFile};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
-const STEPS: &[M] = &[M::up(include_str!("migrations/1-initial.sql"))];
+const STEPS: &[M] = &[
+    M::up(include_str!("migrations/1-initial.sql")),
+    M::up(include_str!("migrations/2-locations.sql")),
+];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
 static OPENING: Mutex<()> = Mutex::new(());
@@ -271,6 +274,50 @@ impl Database {
              ON CONFLICT DO UPDATE SET sha1 = excluded.sha1",
         )?;
         statement.execute((look.path, look.size, look.modified_ns, checksum))?;
+        Ok(())
+    }
+
+    /// Returns whether a photo in `folder` had a location when it was last read, if it still looks the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn saved_location(
+        &self,
+        folder: &Path,
+        photo: &MediaFile,
+    ) -> Result<Option<bool>, DatabaseError> {
+        let Some(look) = Look::new(folder, photo) else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT has_location FROM photo_locations WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
+        )?;
+        let has_location = statement
+            .query_row((look.path, look.size, look.modified_ns), |row| row.get(0))
+            .optional()?;
+        Ok(has_location)
+    }
+
+    /// Saves whether a photo in `folder` has a location, for [`saved_location`](Self::saved_location) to find.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn save_location(
+        &self,
+        folder: &Path,
+        photo: &MediaFile,
+        has_location: bool,
+    ) -> Result<(), DatabaseError> {
+        let Some(look) = Look::new(folder, photo) else {
+            return Ok(());
+        };
+        let mut statement = self.connection.prepare_cached(
+            "INSERT INTO photo_locations (path, size, modified_ns, has_location) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET has_location = excluded.has_location",
+        )?;
+        statement.execute((look.path, look.size, look.modified_ns, has_location))?;
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use picha_core::{
     database::{Database, DatabaseError, Source},
     immich::{Client, ImmichError},
     import::{self, ImportError, ImportEvent, import},
-    sync::{self, Records, SyncError, SyncEvent, sync},
+    sync::{self, Records, SyncError, SyncEvent, Unlocated, sync},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -113,7 +113,29 @@ pub enum Job {
     /// Importing from the source with this folder.
     Import(PathBuf),
     /// Uploading to this server.
-    Sync(ServerId),
+    Sync {
+        server: ServerId,
+        unlocated: Unlocated,
+    },
+}
+
+impl Job {
+    /// Whether this deals with every file that `other` did, and maybe more.
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Sync { server, unlocated },
+                Self::Sync {
+                    server: other_server,
+                    unlocated: other_unlocated,
+                },
+            ) => {
+                server == other_server
+                    && (unlocated == other_unlocated || *unlocated == Unlocated::Upload)
+            }
+            _ => self == other,
+        }
+    }
 }
 
 /// A job with a row in the sidebar.
@@ -217,7 +239,7 @@ pub enum Input {
     Cancel,
     OpenPreferences,
     PreferencesChanged(preferences::Output),
-    Sync,
+    Sync(Unlocated),
 }
 
 /// What the work in the background sends back.
@@ -521,7 +543,7 @@ impl Component for App {
             library: Library::builder()
                 .launch(())
                 .forward(sender.input_sender(), |output| match output {
-                    library::Output::Sync => Input::Sync,
+                    library::Output::Sync(unlocated) => Input::Sync(unlocated),
                     library::Output::Cancel => Input::Cancel,
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
                 }),
@@ -639,7 +661,7 @@ impl Component for App {
                 self.update_server_menu();
             }
             Input::Import(source) => self.start_import(source, &sender),
-            Input::Sync => self.start_sync(&sender),
+            Input::Sync(unlocated) => self.start_sync(unlocated, &sender),
         }
         self.update_pages();
     }
@@ -737,18 +759,12 @@ impl Component for App {
                 // Files can also have been deleted from Immich.
                 self.load_library();
                 let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
-                let uploaded = result.as_ref().map_or(0, |summary| summary.uploaded);
-                let outcome = Outcome::from(result);
-                if !has_failures {
-                    toast::show(match (&outcome, uploaded) {
-                        (Outcome::Cancelled, _) => {
-                            format!("Upload cancelled · {uploaded} uploaded")
-                        }
-                        (_, 0) => "Nothing new to upload".to_owned(),
-                        _ => format!("{uploaded} uploaded"),
-                    });
+                if let Ok(summary) = &result
+                    && !has_failures
+                {
+                    toast::show(upload_message(summary));
                 }
-                self.end_job(outcome, has_failures);
+                self.end_job(Outcome::from(result), has_failures);
             }
         }
         self.update_pages();
@@ -878,7 +894,7 @@ impl App {
         self.update_retries();
         let state = PageState {
             can_sync: self.can_sync(),
-            library_activity: self.activity(|job| matches!(job, Job::Sync(_))),
+            library_activity: self.activity(|job| matches!(job, Job::Sync { .. })),
             source: self.open_source().cloned(),
             source_activity: self.activity(|job| {
                 matches!((job, &self.page), (Job::Import(from), Page::Source(open)) if from == open)
@@ -1059,7 +1075,7 @@ impl App {
                 !has_failures
             } else {
                 // The new one went over the same files again, unless it was cancelled.
-                entry.job == job && !is_cancelled
+                job.covers(&entry.job) && !is_cancelled
             }
         });
     }
@@ -1095,7 +1111,7 @@ impl App {
                         .iter()
                         .any(|row| row.is_available && row.source.folder == *folder)
             }
-            Job::Sync(server) => self.can_sync() && self.server_id.as_ref() == Some(server),
+            Job::Sync { server, .. } => self.can_sync() && self.server_id.as_ref() == Some(server),
         }
     }
 
@@ -1116,7 +1132,7 @@ impl App {
                     self.start_import(source, sender);
                 }
             }
-            Job::Sync(_) => self.start_sync(sender),
+            Job::Sync { unlocated, .. } => self.start_sync(unlocated, sender),
         }
     }
 
@@ -1143,7 +1159,7 @@ impl App {
     }
 
     /// Runs a sync in the background, which reports back through `update_cmd`.
-    fn start_sync(&mut self, sender: &ComponentSender<Self>) {
+    fn start_sync(&mut self, unlocated: Unlocated, sender: &ComponentSender<Self>) {
         // A second click can arrive before the buttons are disabled.
         if self.job.is_some() {
             return;
@@ -1157,12 +1173,16 @@ impl App {
         };
         let client = server.client.clone();
         let kind = job_row::Kind::Sync(server.name.clone());
-        self.start_job(Job::Sync(id.clone()), kind, sender);
+        let job = Job::Sync {
+            server: id.clone(),
+            unlocated,
+        };
+        self.start_job(job, kind, sender);
 
         let cancel = self.cancel.clone();
-        sender.command(|output, shutdown| {
+        sender.command(move |output, shutdown| {
             shutdown
-                .register(run_sync(client, id, folder, cancel, output))
+                .register(run_sync(client, id, folder, unlocated, cancel, output))
                 .drop_on_shutdown()
         });
     }
@@ -1185,6 +1205,7 @@ async fn run_sync(
     client: Client,
     server: ServerId,
     folder: PathBuf,
+    unlocated: Unlocated,
     cancel: CancellationToken,
     output: Sender<CommandOutput>,
 ) {
@@ -1206,8 +1227,26 @@ async fn run_sync(
             output.emit(CommandOutput::SyncEvent(event));
         }
     };
-    let (result, ()) = tokio::join!(sync(&client, records, &folder, &cancel, events), forward);
+    let (result, ()) = tokio::join!(
+        sync(&client, records, &folder, unlocated, &cancel, events),
+        forward
+    );
     output.emit(CommandOutput::SyncEnded(result));
+}
+
+/// Says how an upload went in which nothing failed.
+fn upload_message(summary: &sync::Summary) -> String {
+    let uploaded = summary.uploaded;
+    if summary.is_cancelled {
+        return format!("Upload cancelled · {uploaded} uploaded");
+    }
+    match (uploaded, summary.held_back) {
+        (0, 0) => "Nothing new to upload".to_owned(),
+        (_, 0) => format!("{uploaded} uploaded"),
+        (_, held_back) => {
+            format!("{uploaded} uploaded · {held_back} without a location held back")
+        }
+    }
 }
 
 /// Lets the menu and Ctrl+, open the preferences.

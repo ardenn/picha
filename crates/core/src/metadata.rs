@@ -1,11 +1,15 @@
 //! What a photo or video says about itself: the camera, the exposure, and when and where it was taken.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use jiff::{civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset};
 use serde_json::Value;
 
-use crate::preview::{PreviewError, exiftool};
+use crate::preview::{self, PreviewError, exiftool};
 
 /// Why the metadata of a file can't be read.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +78,29 @@ pub fn read(file: &Path) -> Result<Metadata, MetadataError> {
     options.extend(TAGS);
     let json = exiftool(&options, file)?;
     parse(&json)
+}
+
+/// Finds out which of these files say where they were taken, in one go. Any that can't be opened are left out.
+pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, MetadataError> {
+    let Some(first) = files.first() else {
+        return Ok(HashMap::new());
+    };
+    let program = "exiftool";
+    let output = Command::new(program)
+        .args(["-json", "-GPSLatitude#", "-GPSLongitude#", "--"])
+        .args(files)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| PreviewError::Run { program, source })?;
+    // It also reports failure if it could read all but one, so what counts is whether it printed anything.
+    if output.stdout.is_empty() {
+        return Err(preview::program_error(program, first, &output).into());
+    }
+    let files: Vec<Tags> = serde_json::from_slice(&output.stdout)?;
+    Ok(files
+        .iter()
+        .filter_map(|tags| Some((tags.text("SourceFile")?, tags.position().is_some())))
+        .collect())
 }
 
 fn parse(json: &[u8]) -> Result<Metadata, MetadataError> {

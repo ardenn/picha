@@ -6,15 +6,13 @@ use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{media::MediaKind, scan::MediaFile, source::SourceFile};
 use relm4::{
-    adw,
-    binding::BoolBinding,
-    gtk,
+    adw, gtk,
     typed_view::list::{RelmListItem, TypedListView},
 };
 
 use crate::{
     details::Selected,
-    file_set::{FileSet, Filter},
+    file_set::{FileSet, Filter, Listed, Marks},
 };
 
 pub struct SourceFiles {
@@ -28,7 +26,7 @@ impl SourceFiles {
         let files = FileSet::new();
         let mut list = TypedListView::<FileRow, gtk::SingleSelection>::new();
         let shows = files.predicate();
-        list.add_filter(move |row| shows(&row.is_imported));
+        list.add_filter(move |row| shows(&row.marks));
         // Otherwise the first file would be selected from the start.
         list.selection_model.set_autoselect(false);
         list.selection_model.set_can_unselect(true);
@@ -57,7 +55,7 @@ impl SourceFiles {
         let row = row.borrow();
         Some(Selected {
             file: row.file.clone(),
-            is_done: row.is_imported.clone(),
+            is_done: row.marks.is_done.clone(),
         })
     }
 
@@ -106,16 +104,19 @@ impl SourceFiles {
 
     /// Shows these files instead. If they are the same ones, they keep their places, even if they no longer match.
     pub fn show(&mut self, listed: Vec<SourceFile>) {
-        let listed = listed
-            .into_iter()
-            .map(|listed| (listed.file, listed.is_imported));
+        let listed = listed.into_iter().map(|listed| Listed {
+            file: listed.file,
+            is_done: listed.is_imported,
+            // Only matters once it is in the library.
+            is_unlocated: false,
+        });
         // Replacing the rows would scroll back to the top, so it is only done after a change.
         if self.files.replace(listed) {
             self.list.clear();
             self.list
-                .extend_from_iter(self.files.iter().map(|(file, is_imported)| FileRow {
+                .extend_from_iter(self.files.iter().map(|(file, marks)| FileRow {
                     file: file.clone(),
-                    is_imported: is_imported.clone(),
+                    marks: marks.clone(),
                 }));
         }
     }
@@ -134,7 +135,8 @@ fn initial_filter(new: usize) -> Filter {
 /// A photo or video in the list.
 struct FileRow {
     file: MediaFile,
-    is_imported: BoolBinding,
+    /// Done means imported.
+    marks: Marks,
 }
 
 /// The widgets that show one file, and later on another.
@@ -226,7 +228,8 @@ impl RelmListItem for FileRow {
 
         // Copies the value now, and again each time it changes.
         let binding = self
-            .is_imported
+            .marks
+            .is_done
             .bind_property("value", &widgets.badge, "visible");
         widgets.badge_binding = Some(binding.sync_create().build());
     }

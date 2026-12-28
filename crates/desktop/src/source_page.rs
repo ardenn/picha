@@ -450,7 +450,7 @@ impl SourcePage {
                 title: "Nothing Imported Yet",
                 text: "Files get here once you import them.",
             },
-            Filter::New | Filter::All => Message {
+            Filter::New | Filter::NoLocation | Filter::All => Message {
                 icon: "object-select-symbolic",
                 title: "Nothing New to Import",
                 text: "Everything here has been imported.",

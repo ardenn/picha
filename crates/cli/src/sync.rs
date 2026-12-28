@@ -8,7 +8,7 @@ use picha_core::{
     connection::find_connection,
     database::Database,
     immich::Client,
-    sync::{Records, SkipReason, Summary, SyncEvent, sync},
+    sync::{Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
 };
 use tokio::sync::mpsc::{self, Receiver};
 
@@ -45,7 +45,14 @@ pub async fn run(
     let never_cancelled = CancellationToken::new();
     let (sender, receiver) = mpsc::channel(100);
     let (result, ()) = tokio::join!(
-        sync(&client, records, &folder, &never_cancelled, sender),
+        sync(
+            &client,
+            records,
+            &folder,
+            Unlocated::Upload,
+            &never_cancelled,
+            sender
+        ),
         show_events(&mut output, receiver)
     );
 
@@ -86,6 +93,7 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 let reason = match reason {
                     SkipReason::AlreadyInImmich => "already in Immich",
                     SkipReason::Sidecar => "Immich doesn't accept sidecars",
+                    SkipReason::NoLocation => "it has no location",
                 };
                 output.detail(format_args!("Skipped {}: {reason}", path.display()));
                 output.file_finished();
