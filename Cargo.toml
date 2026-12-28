@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+cairo-rs = "0.22.9"
 clapper-player = { version = "0.10.1", features = ["v0_10"] }
 clapper-player-gtk = { version = "0.10.1", features = ["v0_10"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }

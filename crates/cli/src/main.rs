@@ -72,6 +72,11 @@ enum Command {
         /// Save the track as GeoJSON, for maps.
         #[arg(long, value_name = "FILE")]
         geojson: Option<PathBuf>,
+        /// Save a copy of the video with the speed, altitude, distance and way on top, as an MP4.
+        ///
+        /// Only of the given chapter. The copy has no telemetry of its own.
+        #[arg(long, value_name = "FILE")]
+        overlay: Option<PathBuf>,
     },
     /// Set up the Immich servers to use.
     #[command(subcommand)]
@@ -125,8 +130,12 @@ async fn main() -> anyhow::Result<ExitCode> {
             gpx,
             csv,
             geojson,
+            overlay,
         }) => {
             telemetry::run(&video, gpx.as_deref(), csv.as_deref(), geojson.as_deref())?;
+            if let Some(copy) = overlay {
+                telemetry::save_overlay(video, copy).await?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Server(command)) => {

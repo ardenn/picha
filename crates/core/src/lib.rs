@@ -17,6 +17,7 @@ pub mod local_time;
 pub mod location;
 pub mod media;
 pub mod metadata;
+pub mod overlay;
 pub mod preview;
 pub mod scan;
 mod server_id;

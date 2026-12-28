@@ -108,17 +108,17 @@ const XMP_ALTITUDE_SIDE: &str = "XMP-exif:GPSAltitudeRef";
 
 pub(super) const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
 /// Apple's tag for when a video was taken, which can hold an offset. Immich prefers it to the ones every video has.
-const VIDEO_TIME: &str = "Keys:CreationDate";
+pub(crate) const VIDEO_TIME: &str = "Keys:CreationDate";
 /// Apple's tag for where a video was taken: the latitude, the longitude and sometimes the height, with spaces between
 /// them. Immich prefers it to the telemetry of a `GoPro`, which it also reads.
-const VIDEO_LOCATION: &str = "Keys:GPSCoordinates";
+pub(crate) const VIDEO_LOCATION: &str = "Keys:GPSCoordinates";
 /// The same, as many cameras write it. A `GoPro` only does if it knew where it was at the start.
 const CAMERA_LOCATION: &str = "UserData:GPSCoordinates";
 /// In the telemetry of a `GoPro`, so it can't be changed. Programs that find it use it, unless there is a [`VIDEO_TIME`].
 const GOPRO_TIME: &str = "GoPro:CreationDate";
 /// How far [`GOPRO_TIME`] is from UTC, in minutes.
 const GOPRO_ZONE: &str = "GoPro:TimeZone";
-const QUICKTIME_TIME: &str = "QuickTime:CreateDate";
+pub(crate) const QUICKTIME_TIME: &str = "QuickTime:CreateDate";
 /// The times in a photo, and where the offset of each goes.
 const OFFSETS: [(&str, &str); 3] = [
     (PHOTO_TIME, "ExifIFD:OffsetTimeOriginal"),
@@ -274,7 +274,7 @@ fn location_tags(location: Location) -> Tags {
     tags
 }
 
-fn video_location(location: Location) -> String {
+pub(crate) fn video_location(location: Location) -> String {
     let Position {
         latitude,
         longitude,
@@ -445,7 +445,7 @@ fn split_time(value: &str) -> Option<(DateTime, &str)> {
     Some((time, rest))
 }
 
-fn write_time(time: DateTime) -> String {
+pub(crate) fn write_time(time: DateTime) -> String {
     time.strftime("%Y:%m:%d %H:%M:%S").to_string()
 }
 

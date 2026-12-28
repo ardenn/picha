@@ -46,6 +46,55 @@ pub(crate) fn early(video: &Path, side: u32) -> Result<DynamicImage, FrameError>
     reader.frame(length.map_or(second, |length| second.min(length / 2)))
 }
 
+/// What has to be known about a video to make another one like it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Format {
+    /// In pixels, before the frames are turned the right way up.
+    pub width: i32,
+    pub height: i32,
+    /// How many frames there are for each second.
+    pub rate: gst::Fraction,
+    pub length: Duration,
+    /// Whether it has more than 8 bits for each colour.
+    pub is_deep: bool,
+    /// How its numbers stand for colours, in the words of `GStreamer`.
+    pub colorimetry: Option<String>,
+    pub orientation: Orientation,
+    pub has_sound: bool,
+}
+
+/// Opens a video to find out its format.
+pub(crate) fn format(video: &Path) -> Result<Format, FrameError> {
+    let reader = Reader::open(video, "identity")?;
+    let sample = reader
+        .sink
+        .try_pull_preroll(TIMEOUT)
+        .ok_or_else(|| reader.error("it has no frames"))?;
+    let read = || {
+        let caps = sample.caps()?.structure(0)?;
+        let name: String = caps.get("format").ok()?;
+        Some(Format {
+            width: caps.get("width").ok()?,
+            height: caps.get("height").ok()?,
+            rate: caps.get("framerate").ok()?,
+            length: reader.pipeline.query_duration::<gst::ClockTime>()?.into(),
+            is_deep: is_deep(&name),
+            colorimetry: caps.get("colorimetry").ok(),
+            orientation: orientation(&reader.sink),
+            has_sound: reader.has_sound(),
+        })
+    };
+    read().ok_or_else(|| reader.error("the frames have an unknown layout"))
+}
+
+/// Whether a layout of `GStreamer` has more than 8 bits for each colour, going by its name.
+fn is_deep(layout: &str) -> bool {
+    // In `NV12` and `I420`, which have 8, the number is how many bits a pixel takes or only a name.
+    ["10", "P012", "P016", "12LE", "12BE", "16LE", "16BE", "Y212"]
+        .iter()
+        .any(|part| layout.contains(part))
+}
+
 /// A video that is open and paused.
 struct Reader<'a> {
     video: &'a Path,
@@ -108,6 +157,17 @@ impl<'a> Reader<'a> {
         Ok(image)
     }
 
+    fn has_sound(&self) -> bool {
+        let source = self.pipeline.by_name("source");
+        let pads = source.map_or_default(|source| source.src_pads());
+        pads.iter()
+            .filter_map(gst::prelude::PadExt::current_caps)
+            .any(|caps| {
+                caps.structure(0)
+                    .is_some_and(|caps| caps.name().starts_with("audio/"))
+            })
+    }
+
     fn wait(&self) -> Result<(), FrameError> {
         let (result, ..) = self.pipeline.state(TIMEOUT);
         match result {
@@ -126,11 +186,11 @@ impl<'a> Reader<'a> {
 }
 
 /// Stops when it is dropped. GStreamer complains about a pipeline that is freed while it runs.
-struct Running(gst::Pipeline);
+pub(crate) struct Running(pub gst::Pipeline);
 
 impl Running {
     /// The error that made it stop.
-    fn reason(&self) -> String {
+    pub fn reason(&self) -> String {
         let message = self
             .0
             .bus()
@@ -205,5 +265,20 @@ fn to_image(sample: &gst::Sample) -> Option<DynamicImage> {
             ImageBuffer::<Rgb<u16>, _>::from_raw(width, height, pixels.collect()).map(Into::into)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_how_many_bits_a_layout_has() {
+        for layout in ["P010_10LE", "I420_10LE", "I422_12LE", "Y444_16LE", "Y210"] {
+            assert!(is_deep(layout), "{layout}");
+        }
+        for layout in ["NV12", "I420", "YV12", "NV16", "Y42B", "NV12_4L4"] {
+            assert!(!is_deep(layout), "{layout}");
+        }
     }
 }

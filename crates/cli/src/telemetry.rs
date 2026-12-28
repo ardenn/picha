@@ -2,11 +2,16 @@
 
 use std::{
     fs::File,
-    io::{BufWriter, Write},
-    path::Path,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, bail};
+use picha_core::{
+    CancellationToken,
+    exiftool::Exiftool,
+    overlay::{self, Colours, Overlay},
+};
 use picha_telemetry::{Recording, chapters::find_chapters, export::Format, track::totals};
 
 pub fn run(
@@ -39,6 +44,28 @@ pub fn run(
             save(&recording, path, format)?;
         }
     }
+    Ok(())
+}
+
+pub async fn save_overlay(video: PathBuf, copy: PathBuf) -> anyhow::Result<()> {
+    let (exiftool, task) = Exiftool::new();
+    tokio::spawn(task);
+    let overlay = Overlay {
+        video,
+        copy: copy.clone(),
+        replace: false,
+        colours: Colours::default(),
+    };
+    let on_progress = |done: f64| {
+        // Only for the user to see, so it doesn't matter if it fails.
+        let mut output = io::stderr();
+        let _ = write!(output, "\rMaking the copy: {:.0}%", done * 100.0);
+        let _ = output.flush();
+    };
+    let result = overlay::save(&exiftool, overlay, on_progress, CancellationToken::new()).await;
+    eprintln!();
+    result.context("could not save the video with its telemetry")?;
+    println!("Saved {}", copy.display());
     Ok(())
 }
 
