@@ -18,7 +18,9 @@ use crate::{
     edit::plan::write_offset,
     exiftool::{Exiftool, ExiftoolError},
     frame::{self, FrameError},
-    metadata::{self, Metadata, MetadataError},
+    gopro::Gps,
+    media::MediaKind,
+    metadata::{self, Location, Metadata, MetadataError},
     scan::MediaFile,
     sync::run_blocking,
 };
@@ -57,7 +59,8 @@ pub struct Still {
 /// A video with more than 8 bits for each colour gives a PNG with 16.
 ///
 /// It goes beside the video if that is in `import_folder`, and otherwise in the folder for today, as with an import. It
-/// gets the camera and location of the video, and the time at which the frame was filmed.
+/// gets the camera of the video, and the time and place at which the frame was filmed. The place is that of the whole
+/// video if there is no GPS to tell more.
 ///
 /// # Errors
 ///
@@ -79,14 +82,25 @@ pub async fn save(
     };
 
     let video = still.video.path.clone();
-    let image = run_blocking(move || frame::exact(&video, still.position)).await?;
+    let (image, location) = run_blocking(move || {
+        let gps = Gps::read(&video).ok().flatten();
+        let location = gps.and_then(|gps| gps.at(still.position));
+        frame::exact(&video, still.position).map(|image| (image, location))
+    })
+    .await?;
+    let location = location.or_else(|| {
+        Some(Location {
+            position: metadata.position?,
+            elevation: None,
+        })
+    });
     let folder = path.parent().unwrap_or(import_folder).to_owned();
     let photo = run_blocking(move || write_png(&image, &folder))
         .await
         .map_err(failed)?;
 
     let mut options = vec!["-overwrite_original".to_owned()];
-    options.extend(tags(&metadata, still.position));
+    options.extend(tags(&metadata, still.position, location));
     let options: Vec<_> = options.iter().map(String::as_str).collect();
     let answer = exiftool.run(&options, &[&photo]).await?;
     if !answer.is_ok {
@@ -115,14 +129,33 @@ pub async fn save(
 /// Whether this is a photo that [`save`] made, going by its name.
 #[must_use]
 pub fn is_still(path: &Path) -> bool {
-    let stem = path.file_stem().and_then(|stem| stem.to_str());
-    let parts = stem.and_then(|stem| stem.rsplit_once(MARK));
-    path.extension().is_some_and(|extension| extension == "png")
-        && parts.is_some_and(|(video, frame)| {
-            !video.is_empty()
-                && !frame.is_empty()
-                && frame.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    source(path).is_some()
+}
+
+/// The name of the video that a photo by [`save`] is from, without its extension, and the number of the frame.
+fn source(still: &Path) -> Option<(&str, u32)> {
+    if still.extension()? != "png" {
+        return None;
+    }
+    let (video, frame) = still.file_stem()?.to_str()?.rsplit_once(MARK)?;
+    let is_number = !frame.is_empty() && frame.bytes().all(|byte| byte.is_ascii_digit());
+    (is_number && !video.is_empty()).then_some((video, frame.parse().ok()?))
+}
+
+/// Finds out where a photo that [`save`] made was filmed, from the GPS of its video.
+///
+/// Returns `None` if the video isn't beside it any more, or if its GPS didn't know.
+pub async fn find_location(exiftool: &Exiftool, still: &Path) -> Option<Location> {
+    let (name, frame) = source(still)?;
+    let folder = fs::read_dir(still.parent()?).ok()?;
+    let video = folder.filter_map(Result::ok).find_map(|entry| {
+        let path = entry.path();
+        let is_it = path.file_stem()? == name && MediaKind::from_path(&path)? == MediaKind::Video;
+        is_it.then_some(path)
+    })?;
+    let frame_rate = metadata::read(exiftool, &video).await.ok()?.frame_rate?;
+    let position = Duration::try_from_secs_f64((f64::from(frame) + 0.5) / frame_rate).ok()?;
+    run_blocking(move || Gps::read(&video).ok()??.at(position)).await
 }
 
 /// Where the photo goes, such as `2026-12-28/GX010171_frame170.png`.
@@ -163,7 +196,7 @@ fn write_png(image: &DynamicImage, folder: &Path) -> io::Result<TempPath> {
 }
 
 /// What to tell `exiftool` to write, for a frame at `position` in a video that says this about itself.
-fn tags(video: &Metadata, position: Duration) -> Vec<String> {
+fn tags(video: &Metadata, position: Duration, location: Option<Location>) -> Vec<String> {
     let mut tags = Vec::new();
     // The model alone if the video doesn't give the make, as with a GoPro.
     if let Some(camera) = &video.camera {
@@ -189,13 +222,23 @@ fn tags(video: &Metadata, position: Duration) -> Vec<String> {
             }
         }
     }
-    if let Some(position) = video.position {
+    if let Some(Location {
+        position,
+        elevation,
+    }) = location
+    {
         let north = if position.latitude < 0.0 { 'S' } else { 'N' };
         let east = if position.longitude < 0.0 { 'W' } else { 'E' };
         tags.push(format!("-GPS:GPSLatitude={}", position.latitude.abs()));
         tags.push(format!("-GPS:GPSLatitudeRef={north}"));
         tags.push(format!("-GPS:GPSLongitude={}", position.longitude.abs()));
         tags.push(format!("-GPS:GPSLongitudeRef={east}"));
+        if let Some(elevation) = elevation {
+            let side = u8::from(elevation < 0.0);
+            tags.push(format!("-GPS:GPSAltitude={:.1}", elevation.abs()));
+            // As a number, which is 1 below sea level.
+            tags.push(format!("-GPS:GPSAltitudeRef#={side}"));
+        }
     }
     tags
 }
@@ -406,9 +449,18 @@ mod tests {
             taken: Some(date(2026, 11, 15).at(20, 35, 59, 0)),
             ..Metadata::default()
         };
-        let tags = tags(&video, Duration::from_millis(1418));
+        let location = Location {
+            position: Position {
+                latitude: 13.10,
+                longitude: -59.59,
+            },
+            elevation: Some(-1.3),
+        };
+        let tags = tags(&video, Duration::from_millis(1418), Some(location));
         assert!(tags.contains(&"-ExifIFD:DateTimeOriginal=2026:11:15 20:36:00".to_owned()));
         assert!(tags.contains(&"-ExifIFD:SubSecTimeOriginal=418".to_owned()));
+        assert!(tags.contains(&"-GPS:GPSAltitude=1.3".to_owned()));
+        assert!(tags.contains(&"-GPS:GPSAltitudeRef#=1".to_owned()));
     }
 
     #[test]
