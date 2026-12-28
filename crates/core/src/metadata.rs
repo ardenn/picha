@@ -75,7 +75,7 @@ pub struct Location {
 }
 
 /// What to ask for. A `#` gives the bare number, rather than text for people to read.
-const TAGS: [&str; 20] = [
+const TAGS: [&str; 21] = [
     "-Make",
     "-Model",
     "-LensModel",
@@ -97,6 +97,8 @@ const TAGS: [&str; 20] = [
     // Without this, `exiftool` keeps quiet about tags that it has no name for, such as the next one.
     "-u",
     "-GoPro_MTYP",
+    // In minutes.
+    "-GoPro:TimeZone#",
 ];
 
 /// Reads the metadata of a file.
@@ -269,7 +271,7 @@ impl Tags {
         })
     }
 
-    /// Photos have the first of these, iPhone videos the second, and other videos the last.
+    /// Photos have the first of these, videos by an iPhone or a GoPro the second, and other videos the last.
     fn taken(&self) -> Option<(DateTime, Option<Offset>)> {
         if let Some((taken, offset)) = self.time("DateTimeOriginal") {
             let recorded = || parse_offset(&self.text("OffsetTimeOriginal")?);
@@ -277,7 +279,12 @@ impl Tags {
         }
         // The last should be in UTC, but many cameras write their local time, so its offset counts as unknown.
         self.time("CreationDate")
+            .map(|(taken, offset)| (taken, offset.or_else(|| self.gopro_offset())))
             .or_else(|| self.time("CreateDate"))
+    }
+
+    fn gopro_offset(&self) -> Option<Offset> {
+        minutes_offset(&self.text("TimeZone")?)
     }
 
     /// Reads a time such as "2026:10:11 09:42:17", which can have an offset after it.
@@ -304,6 +311,12 @@ pub(crate) fn parse_offset(text: &str) -> Option<Offset> {
         "Z" => Some(Offset::UTC),
         text => BrokenDownTime::parse("%:z", text).ok()?.offset(),
     }
+}
+
+/// Reads the time zone of a GoPro, in minutes.
+pub(crate) fn minutes_offset(minutes: &str) -> Option<Offset> {
+    let minutes: i32 = minutes.parse().ok()?;
+    Offset::from_seconds(minutes.checked_mul(60)?).ok()
 }
 
 /// Joins the make and model, unless the model already starts with the make, as in "Canon" and "Canon EOS R6".
@@ -421,6 +434,10 @@ mod tests {
         );
         assert_eq!(phone.taken, Some(date(2026, 10, 11).at(9, 42, 17, 0)));
         assert_eq!(phone.offset, Offset::from_seconds(-8 * 3600).ok());
+
+        let gopro = parse_one(r#""CreationDate": "2026:10:11 09:42:17", "TimeZone": 180"#);
+        assert_eq!(gopro.taken, phone.taken);
+        assert_eq!(gopro.offset, Offset::from_seconds(3 * 3600).ok());
 
         let camera = parse_one(r#""CreateDate": "2026:10:11 09:42:17""#);
         assert_eq!(camera.taken, phone.taken);

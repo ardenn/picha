@@ -6,7 +6,7 @@ use jiff::{SignedDuration, civil::DateTime, tz::Offset};
 
 use crate::{
     media::MediaKind,
-    metadata::{Location, Position},
+    metadata::{Location, Position, minutes_offset},
 };
 
 /// Tags by their name, with the group they are in, such as `ExifIFD:CreateDate`.
@@ -56,13 +56,14 @@ pub struct Taken {
 }
 
 /// What to ask `exiftool` for. Everything [`plan`], [`taken`] and [`location`] look at.
-pub(super) const TAGS: [&str; 23] = [
+pub(super) const TAGS: [&str; 24] = [
     "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
     "-ModifyDate",
     "-DateCreated",
     "-CreationDate",
+    "-GoPro:TimeZone",
     "-TrackCreateDate",
     "-TrackModifyDate",
     "-MediaCreateDate",
@@ -102,6 +103,9 @@ pub(super) const PHOTO_TIME: &str = "ExifIFD:DateTimeOriginal";
 const VIDEO_TIME: &str = "Keys:CreationDate";
 /// In the telemetry of a `GoPro`, so it can't be changed. Programs that find it use it, unless there is a [`VIDEO_TIME`].
 const GOPRO_TIME: &str = "GoPro:CreationDate";
+/// How far [`GOPRO_TIME`] is from UTC, in minutes.
+const GOPRO_ZONE: &str = "GoPro:TimeZone";
+const QUICKTIME_TIME: &str = "QuickTime:CreateDate";
 /// The times in a photo, and where the offset of each goes.
 const OFFSETS: [(&str, &str); 3] = [
     (PHOTO_TIME, "ExifIFD:OffsetTimeOriginal"),
@@ -206,7 +210,8 @@ fn shifted_times(tags: &Tags, shift: SignedDuration) -> Tags {
     if let (None, Some(time)) = (tags.get(VIDEO_TIME), tags.get(GOPRO_TIME))
         && let Some(time) = shifted(time, shift)
     {
-        new.insert(VIDEO_TIME.to_owned(), time);
+        let zone = gopro_offset(tags).map(write_offset).unwrap_or_default();
+        new.insert(VIDEO_TIME.to_owned(), time + &zone);
     }
     new
 }
@@ -300,17 +305,21 @@ pub(super) fn is_same_value(tag: &str, a: Option<&String>, b: Option<&String>) -
 /// Reads when a file with `tags` was taken.
 pub(super) fn taken(kind: MediaKind, tags: &Tags) -> Taken {
     let times: &[&str] = match kind {
-        MediaKind::Video => &[VIDEO_TIME, GOPRO_TIME, "QuickTime:CreateDate"],
+        MediaKind::Video => &[VIDEO_TIME, GOPRO_TIME, QUICKTIME_TIME],
         MediaKind::Photo | MediaKind::Raw | MediaKind::Sidecar => {
             &[PHOTO_TIME, "ExifIFD:CreateDate"]
         }
     };
-    let found = times.iter().find_map(|time| split_time(tags.get(*time)?));
-    let Some((time, rest)) = found else {
+    let found = times
+        .iter()
+        .find_map(|tag| Some((*tag, split_time(tags.get(*tag)?)?)));
+    let Some((tag, (time, rest))) = found else {
         return Taken::default();
     };
     let offset = match kind {
-        MediaKind::Video => read_offset(rest),
+        // The last of the times is in UTC in a GoPro, but in local time in many other cameras.
+        MediaKind::Video if tag == QUICKTIME_TIME => None,
+        MediaKind::Video => read_offset(rest).or_else(|| gopro_offset(tags)),
         _ => tags
             .get("ExifIFD:OffsetTimeOriginal")
             .and_then(|offset| read_offset(offset)),
@@ -319,6 +328,10 @@ pub(super) fn taken(kind: MediaKind, tags: &Tags) -> Taken {
         time: Some(time),
         offset,
     }
+}
+
+fn gopro_offset(tags: &Tags) -> Option<Offset> {
+    minutes_offset(tags.get(GOPRO_ZONE)?)
 }
 
 /// Whether a tag has a time by the camera's clock, and can be written.
@@ -437,12 +450,14 @@ mod tests {
     fn overrides_the_time_in_the_telemetry_of_a_gopro() {
         let tags = tags(&[
             ("GoPro:CreationDate", "2026:11:15 18:33:41"),
+            ("GoPro:TimeZone", "60"),
             ("QuickTime:CreateDate", "2026:11:15 17:33:41"),
             ("Track1:MediaCreateDate", "2026:11:15 17:33:41"),
         ]);
+        assert_eq!(taken(MediaKind::Video, &tags).offset, Some(hours(1)));
         let changes = plan(MediaKind::Video, &tags, SLOW);
         let expected = [
-            ("Keys:CreationDate", "2026:11:15 18:34:18"),
+            ("Keys:CreationDate", "2026:11:15 18:34:18+01:00"),
             ("QuickTime:CreateDate", "2026:11:15 17:34:18"),
             ("Track1:MediaCreateDate", "2026:11:15 17:34:18"),
         ];
@@ -452,7 +467,7 @@ mod tests {
         // The second time, there is one to shift.
         let tags = changed(&tags, &changes);
         let changes = plan(MediaKind::Video, &tags, SLOW);
-        assert_eq!(changes[0].new.as_deref(), Some("2026:11:15 18:34:55"));
+        assert_eq!(changes[0].new.as_deref(), Some("2026:11:15 18:34:55+01:00"));
     }
 
     #[test]
