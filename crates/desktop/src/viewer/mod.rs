@@ -766,7 +766,7 @@ mod tests {
 
     /// Plays a real video, as the map and charts follow the player.
     #[test]
-    #[ignore = "needs a desktop, and the path of a GoPro video with GPS in `PICHA_TEST_VIDEO`"]
+    #[ignore = "needs a desktop, and the path of a 30 fps GoPro video with GPS in `PICHA_TEST_VIDEO`"]
     fn map_and_charts_follow_the_video() {
         let video = PathBuf::from(std::env::var_os("PICHA_TEST_VIDEO").unwrap());
         adw::init().unwrap();
@@ -800,6 +800,9 @@ mod tests {
         });
         wait_for("follows the player", &|_, telemetry, _| {
             telemetry.position() > 0.5
+        });
+        wait_for("offers fast speeds", &|_, _, video| {
+            video.speed_names() == ["slow", "half", "normal", "double", "quadruple", "octuple"]
         });
         viewer.emit(Input::ControlVideo(video::Input::Pause));
         viewer.emit(Input::Telemetry(telemetry::Output::Seek(3.0)));

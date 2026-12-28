@@ -26,30 +26,43 @@ pub enum Speed {
     Half,
     /// A quarter, or slower if the video has the frames for it.
     Slow,
+    Double,
+    Quadruple,
+    Octuple,
 }
 
 impl Speed {
+    /// Those that are faster than normal.
+    const FAST: [Self; 3] = [Self::Double, Self::Quadruple, Self::Octuple];
+
     /// The name of its button.
     fn name(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Half => "half",
             Self::Slow => "slow",
+            Self::Double => "double",
+            Self::Quadruple => "quadruple",
+            Self::Octuple => "octuple",
         }
     }
 
     fn from_name(name: &str) -> Option<Self> {
         [Self::Normal, Self::Half, Self::Slow]
             .into_iter()
+            .chain(Self::FAST)
             .find(|speed| speed.name() == name)
     }
 
-    /// How many times slower than normal.
+    /// How many times longer it takes than at normal speed.
     pub fn divisor(self, frame_rate: f64) -> f64 {
         match self {
             Self::Normal => 1.0,
             Self::Half => 2.0,
             Self::Slow => (frame_rate / SMOOTH_FRAME_RATE).round().max(4.0),
+            Self::Double => 0.5,
+            Self::Quadruple => 0.25,
+            Self::Octuple => 0.125,
         }
     }
 }
@@ -85,6 +98,10 @@ pub struct Video {
     reported: Option<f64>,
     /// The button for `Speed::Slow`, as its label depends on the video.
     slow_toggle: adw::Toggle,
+    speeds: adw::ToggleGroup,
+    /// The buttons for `Speed::FAST`. They are only in `speeds` for a video that isn't slow motion, as that has too
+    /// many frames to play even faster.
+    fast_toggles: [adw::Toggle; 3],
 }
 
 #[derive(Debug)]
@@ -239,18 +256,19 @@ impl Component for Video {
                     set_label: &model.summary(),
                 },
                 // A row of buttons of which one is always chosen.
-                adw::ToggleGroup {
+                #[local_ref]
+                speeds -> adw::ToggleGroup {
                     add_css_class: "filters",
-                    add = adw::Toggle {
-                        set_name: Some(Speed::Normal.name()),
-                        set_label: Some("Normal"),
-                    },
+                    add: model.slow_toggle.clone(),
                     add = adw::Toggle {
                         set_name: Some(Speed::Half.name()),
                         set_label: Some("½"),
                         set_tooltip: "Half Speed",
                     },
-                    add: model.slow_toggle.clone(),
+                    add = adw::Toggle {
+                        set_name: Some(Speed::Normal.name()),
+                        set_label: Some("Normal"),
+                    },
                     // Without this, showing the speed would count as choosing it.
                     #[watch]
                     #[block_signal(speed_chosen)]
@@ -297,7 +315,17 @@ impl Component for Video {
                 .name(Speed::Slow.name())
                 .tooltip("Slow Motion")
                 .build(),
+            speeds: adw::ToggleGroup::new(),
+            fast_toggles: Speed::FAST.map(|speed| {
+                let times = 1.0 / speed.divisor(SMOOTH_FRAME_RATE);
+                adw::Toggle::builder()
+                    .name(speed.name())
+                    .label(format!("{times}×"))
+                    .tooltip(format!("{times} Times as Fast"))
+                    .build()
+            }),
         };
+        let speeds = &model.speeds;
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -428,6 +456,16 @@ impl Video {
             && (self.position - position).abs() < 0.1
     }
 
+    /// The names of the speeds that can be chosen.
+    #[cfg(test)]
+    pub fn speed_names(&self) -> Vec<String> {
+        let toggles = self.speeds.toggles();
+        let toggles = (0..toggles.n_items()).filter_map(|index| toggles.item(index));
+        toggles
+            .filter_map(|toggle| Some(toggle.downcast::<adw::Toggle>().ok()?.name().into()))
+            .collect()
+    }
+
     fn open(&mut self, path: PathBuf, sender: &ComponentSender<Self>) {
         self.stream = current_stream(&self.player);
         self.close();
@@ -530,6 +568,19 @@ impl Video {
         });
     }
 
+    /// Adds or removes the buttons for the fast speeds, once it is known whether the video is slow motion.
+    fn offer_fast_speeds(&self) {
+        let is_fit = self.frame_rate.is_some_and(|rate| !is_slow_motion(rate));
+        for toggle in &self.fast_toggles {
+            let is_there = self.speeds.toggle_by_name(&toggle.name()).is_some();
+            if is_fit && !is_there {
+                self.speeds.add(toggle.clone());
+            } else if !is_fit && is_there {
+                self.speeds.remove(toggle);
+            }
+        }
+    }
+
     /// Slow motion is slow unless the user chose otherwise.
     fn speed(&self) -> Speed {
         self.chosen_speed.unwrap_or_else(|| {
@@ -543,7 +594,7 @@ impl Video {
 
     fn set_speed(&self) {
         self.player.set_speed(1.0 / self.divisor(self.speed()));
-        // Slowed down, it is only noise.
+        // Slowed down or sped up, it is mostly noise.
         self.player.set_mute(self.speed() != Speed::Normal);
     }
 
@@ -563,6 +614,7 @@ impl Video {
         }
         self.frame_rate = Some(frame_rate);
         self.label_slow_toggle();
+        self.offer_fast_speeds();
         self.set_speed();
         self.start();
         let _ = sender.output(Output::Format {
@@ -600,6 +652,7 @@ impl Video {
         let sound = match self.speed() {
             Speed::Normal => "With sound",
             Speed::Half | Speed::Slow => "No sound when slowed",
+            Speed::Double | Speed::Quadruple | Speed::Octuple => "No sound when sped up",
         };
         let length = length(self.duration * self.divisor(self.speed()));
         format!("{sound} · plays for {length}")
@@ -646,6 +699,17 @@ mod tests {
         assert_eq!(fraction(Speed::Slow.divisor(29.97)), "¼");
         assert_eq!(fraction(Speed::Slow.divisor(119.88)), "¼");
         assert_eq!(fraction(Speed::Slow.divisor(359.64)), "1/12");
+    }
+
+    #[test]
+    fn every_speed_has_a_name_of_its_own() {
+        for speed in [Speed::Normal, Speed::Half, Speed::Slow]
+            .into_iter()
+            .chain(Speed::FAST)
+        {
+            assert_eq!(Speed::from_name(speed.name()), Some(speed));
+        }
+        assert_eq!(Speed::from_name("warp"), None);
     }
 
     #[test]
