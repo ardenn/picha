@@ -1,7 +1,7 @@
 //! Reading GPMF, the format of a GoPro's telemetry.
 //!
-//! A packet is a tree of items. Each has a name of four letters, a type, and rows of data. `DEVC` is a camera, and has a
-//! `STRM` for each sensor. In there, the last item has the values, and those before it describe them, such as `STNM`
+//! A packet is a tree of items. Each has a name of four letters, a type, and rows of data. `DEVC` is a camera, and has
+//! a `STRM` for each sensor. In there, the last item has the values, and those before it describe them, such as `STNM`
 //! with a name and `SCAL` with what to divide by.
 //!
 //! The format is described at <https://github.com/gopro/gpmf-parser>.
@@ -31,8 +31,8 @@ pub fn read_items(packet: &[u8]) -> Items<'_> {
     Items { rest: packet }
 }
 
-/// Goes through items that follow one another. It stops after the first that is damaged, as there is no telling where the
-/// next one starts.
+/// Goes through items that follow one another. It stops after the first that is damaged, as there is no telling where
+/// the next one starts.
 #[derive(Debug, Clone)]
 pub struct Items<'a> {
     rest: &'a [u8],
@@ -86,13 +86,13 @@ impl<'a> Item<'a> {
         Items { rest }
     }
 
-    /// Its text, or `None` if it has something else.
+    /// Its text or date, or `None` if it has something else.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         // It is in Latin-1, for the likes of "m/s²", where each byte is the number of a Unicode character.
         let text: String = self.data.iter().copied().map(char::from).collect();
         // A shorter text than there is room for has zeros after it.
-        (self.kind == b'c').then(|| text.trim_end_matches('\0').to_owned())
+        matches!(self.kind, b'c' | b'U').then(|| text.trim_end_matches('\0').to_owned())
     }
 
     /// Its numbers, row by row, or `None` if it has anything else.
@@ -143,17 +143,18 @@ fn read_number(row: &mut &[u8], kind: u8) -> Option<f64> {
 }
 
 #[cfg(test)]
+pub(crate) fn make_item(name: [u8; 4], kind: u8, row_size: u8, data: &[u8]) -> Vec<u8> {
+    let rows = u16::try_from(data.len() / usize::from(row_size)).unwrap();
+    let mut item = [name, [kind, row_size, 0, 0]].concat();
+    item[6..].copy_from_slice(&rows.to_be_bytes());
+    item.extend(data);
+    item.resize(item.len().next_multiple_of(4), 0);
+    item
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn make_item(name: [u8; 4], kind: u8, row_size: u8, data: &[u8]) -> Vec<u8> {
-        let rows = u16::try_from(data.len() / usize::from(row_size)).unwrap();
-        let mut item = [name, [kind, row_size, 0, 0]].concat();
-        item[6..].copy_from_slice(&rows.to_be_bytes());
-        item.extend(data);
-        item.resize(item.len().next_multiple_of(4), 0);
-        item
-    }
 
     fn only_item(packet: &[u8]) -> Item<'_> {
         let items: Vec<_> = read_items(packet).collect();

@@ -18,6 +18,7 @@ glib-build-tools = "0.22"
 gst = { package = "gstreamer", version = "0.25.4" }
 gst-app = { package = "gstreamer-app", version = "0.25.2" }
 picha-core = { path = "crates/core" }
+picha-telemetry = { path = "crates/telemetry" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 jiff = "1.1.1"
 relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_48"] }

@@ -1,1 +1,1 @@
-doc-valid-idents = ["GoPro", "GStreamer", ".."]
+doc-valid-idents = ["GoPro", "GStreamer", "GeoJSON", ".."]
