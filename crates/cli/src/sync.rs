@@ -1,6 +1,6 @@
 //! The `picha sync` command.
 
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, time::Instant};
 
 use picha_core::{
     CancellationToken, ServerId,
@@ -9,6 +9,7 @@ use picha_core::{
     database::Database,
     immich::Client,
     sync::{Records, SkipReason, Summary, SyncEvent, Unlocated, sync},
+    transfer::Transfer,
 };
 use tokio::sync::mpsc::{self, Receiver};
 
@@ -69,15 +70,19 @@ pub async fn run(
 async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Receiver<SyncEvent>) {
     // Every file is checked before the first one is uploaded, so these are counted separately.
     let mut checked = 0;
+    let mut transfer = Transfer::default();
     while let Some(event) = events.recv().await {
+        transfer.apply(&event, Instant::now());
         match event {
             SyncEvent::Found { files } => output.found(files),
             SyncEvent::Hashing { .. } => {
                 checked += 1;
                 output.progress_at("Checking", checked);
             }
-            SyncEvent::Checked { to_upload } => output.left(to_upload),
-            SyncEvent::Uploading { .. } => output.progress("Uploading"),
+            SyncEvent::Checked { to_upload, .. } => output.left(to_upload),
+            SyncEvent::Uploading { .. } | SyncEvent::Sending { .. } => {
+                output.progress_with("Uploading", &note(&transfer));
+            }
             SyncEvent::Retrying { path, wait, reason } => {
                 output.detail(format_args!(
                     "Trying {} again in {wait:?}: {:#}",
@@ -104,5 +109,15 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 output.file_finished();
             }
         }
+    }
+}
+
+/// How much is done and how long the rest will take, such as `45%, 3 min left`.
+fn note(transfer: &Transfer) -> String {
+    let percent = transfer.done() * 100 / transfer.total().max(1);
+    match transfer.time_left(Instant::now()) {
+        None => format!("{percent}%"),
+        Some(left) if left.as_secs() < 60 => format!("{percent}%, less than a minute left"),
+        Some(left) => format!("{percent}%, {} min left", left.as_secs().div_ceil(60)),
     }
 }

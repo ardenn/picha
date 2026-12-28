@@ -10,6 +10,7 @@ use picha_core::{
     immich::{Client, UploadStatus},
     scan::scan,
 };
+use tokio::sync::watch;
 
 fn client(api_key: &str) -> Client {
     let server = env::var("PICHA_IMMICH_URL").expect("PICHA_IMMICH_URL is set");
@@ -58,8 +59,14 @@ async fn uploads_a_file_only_once() {
     let checksum = hash_file(&file.path).unwrap();
     let client = client(&api_key());
 
-    let first = client.upload(&file, checksum).await.unwrap();
-    let second = client.upload(&file, checksum).await.unwrap();
+    let first = client
+        .upload(&file, checksum, watch::Sender::new(0))
+        .await
+        .unwrap();
+    let second = client
+        .upload(&file, checksum, watch::Sender::new(0))
+        .await
+        .unwrap();
     let existing = client.find_existing(&[checksum]).await.unwrap();
 
     assert_eq!(first.status, UploadStatus::Created);

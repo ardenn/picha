@@ -1,4 +1,4 @@
-//! Noticing uploads that have stopped moving.
+//! Following how much of an upload has been sent, and noticing if it has stopped moving.
 
 use std::{
     io,
@@ -28,14 +28,13 @@ pub(super) struct Patience {
 /// A file that is being uploaded. It is only read as fast as the network takes it, so reads show that it is moving.
 pub(super) struct WatchedFile {
     file: File,
-    /// Holds no value: receivers only see that something was sent, or that this was dropped.
-    moved_sender: watch::Sender<()>,
+    /// How many bytes were read so far. Receivers also see when this is dropped.
+    sent_sender: watch::Sender<u64>,
 }
 
 impl WatchedFile {
-    pub fn new(file: File) -> (Self, watch::Receiver<()>) {
-        let (moved_sender, moved_receiver) = watch::channel(());
-        (Self { file, moved_sender }, moved_receiver)
+    pub fn new(file: File, sent_sender: watch::Sender<u64>) -> Self {
+        Self { file, sent_sender }
     }
 }
 
@@ -45,22 +44,25 @@ impl AsyncRead for WatchedFile {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
         let result = Pin::new(&mut self.file).poll_read(context, buffer);
         if result.is_ready() {
-            self.moved_sender.send_replace(());
+            let read = buffer.filled().len() - before;
+            // Lossless, as a `usize` has at most 64 bits. This also notifies the receivers.
+            self.sent_sender.send_modify(|sent| *sent += read as u64);
         }
         result
     }
 }
 
-/// Waits until an upload has stalled, and returns the error to report. `moved_receiver` comes from its [`WatchedFile`],
-/// which has to be dropped once it has been read.
+/// Waits until an upload has stalled, and returns the error to report. `sent_receiver` belongs to its [`WatchedFile`], which
+/// has to be dropped once it has been read.
 pub(super) async fn stalled(
-    mut moved_receiver: watch::Receiver<()>,
+    mut sent_receiver: watch::Receiver<u64>,
     patience: Patience,
 ) -> ImmichError {
     loop {
-        match timeout(patience.sending, moved_receiver.changed()).await {
+        match timeout(patience.sending, sent_receiver.changed()).await {
             Ok(Ok(())) => {}
             // The file was dropped, so all of it has been sent.
             Ok(Err(_)) => {

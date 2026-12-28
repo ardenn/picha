@@ -2,13 +2,20 @@
 
 use std::{
     collections::HashSet,
+    convert::Infallible,
+    future::pending,
     io, panic,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use jiff::Timestamp;
-use tokio::{fs, sync::mpsc::Sender, task, time::sleep};
+use tokio::{
+    fs,
+    sync::{mpsc::Sender, watch},
+    task,
+    time::sleep,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,6 +35,9 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+/// How long to wait between two reports of how much of a file has been sent.
+const SENDING_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Something that happened during a sync, for showing progress.
 #[derive(Debug)]
 pub enum SyncEvent {
@@ -42,10 +52,19 @@ pub enum SyncEvent {
     /// Every file has been checked. Those that need no upload have been skipped, and this many are left.
     Checked {
         to_upload: usize,
+        /// Their total size.
+        bytes: u64,
     },
-    /// Sent again for each new attempt.
+    /// Sent again for each new attempt, which starts from the beginning of the file.
     Uploading {
         path: PathBuf,
+        /// In bytes.
+        size: u64,
+    },
+    /// How many bytes of a file have been sent. Comes a few times a second at most.
+    Sending {
+        path: PathBuf,
+        sent: u64,
     },
     /// An upload failed, and will be tried again after a wait.
     Retrying {
@@ -252,6 +271,7 @@ async fn sync_with_retry_delays(
     }
     let event = SyncEvent::Checked {
         to_upload: to_upload.len(),
+        bytes: to_upload.iter().map(|(file, _)| file.size).sum(),
     };
     progress.report(event).await;
 
@@ -296,6 +316,7 @@ impl Progress<'_> {
             | SyncEvent::Hashing { .. }
             | SyncEvent::Checked { .. }
             | SyncEvent::Uploading { .. }
+            | SyncEvent::Sending { .. }
             | SyncEvent::Retrying { .. } => {}
         }
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
@@ -456,8 +477,9 @@ async fn upload_with_retries(
     let mut retry_delays = retry_delays.iter();
     loop {
         let path = file.path.clone();
-        progress.report(SyncEvent::Uploading { path }).await;
-        let result = upload(client, file, checksum).await;
+        let size = file.size;
+        progress.report(SyncEvent::Uploading { path, size }).await;
+        let result = upload(client, file, checksum, &progress.events).await;
 
         let Some(&wait) = retry_delays.next() else {
             return result;
@@ -480,6 +502,7 @@ async fn upload(
     client: &Client,
     file: &MediaFile,
     checksum: Checksum,
+    events: &Sender<SyncEvent>,
 ) -> Result<Upload, FileError> {
     let path = &file.path;
     let read_error = |source| FileError::Read {
@@ -492,11 +515,32 @@ async fn upload(
         return Err(FileError::Changed { path: path.clone() });
     }
 
-    let upload = client.upload(file, checksum).await;
-    upload.map_err(|source| FileError::Upload {
+    let (sent_sender, sent_receiver) = watch::channel(0);
+    let result = tokio::select! {
+        result = client.upload(file, checksum, sent_sender) => result,
+        never = report_sent(path, sent_receiver, events) => match never {},
+    };
+    result.map_err(|source| FileError::Upload {
         path: path.clone(),
         source,
     })
+}
+
+/// Reports how much of a file has been sent, but not more often than is useful to show. Never ends by itself.
+async fn report_sent(
+    path: &Path,
+    mut sent_receiver: watch::Receiver<u64>,
+    events: &Sender<SyncEvent>,
+) -> Infallible {
+    // Only the latest value is kept, so those that arrive during the sleep are left out. The last one never is.
+    while sent_receiver.changed().await.is_ok() {
+        let sent = *sent_receiver.borrow_and_update();
+        let path = path.to_owned();
+        // Fails only if nobody is listening any more, which is no reason to stop uploading.
+        let _ = events.send(SyncEvent::Sending { path, sent }).await;
+        sleep(SENDING_INTERVAL).await;
+    }
+    pending().await
 }
 
 /// Runs slow disk or CPU work on a thread set aside for it, so that it doesn't hold up async tasks.
@@ -597,7 +641,10 @@ mod tests {
         .await;
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
-            events.push(describe(&event));
+            // How many of these there are depends on the speed of the computer.
+            if !matches!(event, SyncEvent::Sending { .. }) {
+                events.push(describe(&event));
+            }
         }
         (result, events)
     }
@@ -606,12 +653,15 @@ mod tests {
         let name = |path: &Path| path.file_name().unwrap().display().to_string();
         match event {
             SyncEvent::Found { files } => format!("found {files}"),
-            SyncEvent::Checked { to_upload } => format!("{to_upload} to upload"),
+            SyncEvent::Checked { to_upload, bytes } => {
+                format!("{to_upload} to upload, {bytes} bytes")
+            }
             SyncEvent::Hashing { path } => format!("hashing {}", name(path)),
-            SyncEvent::Uploading { path } => format!("uploading {}", name(path)),
+            SyncEvent::Uploading { path, .. } => format!("uploading {}", name(path)),
             SyncEvent::Retrying { path, reason, .. } => {
                 format!("retrying {}: {reason}", name(path))
             }
+            SyncEvent::Sending { path, sent } => format!("sent {sent} of {}", name(path)),
             SyncEvent::Uploaded { path } => format!("uploaded {}", name(path)),
             SyncEvent::Skipped { path, reason } => format!("skipped {}: {reason:?}", name(path)),
             SyncEvent::Failed {
@@ -637,7 +687,7 @@ mod tests {
                 "hashing new.jpg",
                 "hashing old.jpg",
                 "skipped old.jpg: AlreadyInImmich",
-                "1 to upload",
+                "1 to upload, 3 bytes",
                 "uploading new.jpg",
                 "uploaded new.jpg",
             ]
@@ -650,6 +700,29 @@ mod tests {
             is_cancelled: false,
         };
         assert_eq!(summary, expected);
+    }
+
+    #[tokio::test]
+    async fn reports_how_much_was_sent() {
+        let folder = folder_with(&[("a.jpg", "12345")]);
+        let server = server_with(&[]).await;
+        // Gives the last report time to arrive.
+        let delay = Duration::from_millis(200);
+        answer_upload(&server, "a.jpg", uploaded_as("created").set_delay(delay)).await;
+        let file = scan(folder.path()).next().unwrap().unwrap();
+        let checksum = hash_file(&file.path).unwrap();
+
+        let (sender, mut receiver) = mpsc::channel(100);
+        upload(&client(&server.uri()), &file, checksum, &sender)
+            .await
+            .unwrap();
+        drop(sender);
+
+        let mut last = None;
+        while let Some(event) = receiver.recv().await {
+            last = Some(describe(&event));
+        }
+        assert_eq!(last.as_deref(), Some("sent 5 of a.jpg"));
     }
 
     #[tokio::test]
@@ -822,7 +895,7 @@ mod tests {
         let checksum = hash_file(&file.path).unwrap();
         std::fs::write(&file.path, "after, and longer").unwrap();
 
-        let error = upload(&client("http://host"), &file, checksum)
+        let error = upload(&client("http://host"), &file, checksum, &mpsc::channel(1).0)
             .await
             .unwrap_err();
 
@@ -887,7 +960,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let cancel_on_upload = async {
             while let Some(event) = receiver.recv().await {
-                if matches!(event, SyncEvent::Uploading { path } if path.ends_with("b.jpg")) {
+                if matches!(event, SyncEvent::Uploading { path, .. } if path.ends_with("b.jpg")) {
                     cancel.cancel();
                 }
             }

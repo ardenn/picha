@@ -25,6 +25,7 @@ pub mod special;
 pub mod still;
 pub mod sync;
 pub mod thumbnail;
+pub mod transfer;
 
 pub use server_id::{ServerId, ServerIdError};
 

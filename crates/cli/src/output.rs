@@ -92,8 +92,19 @@ impl<O: Write, E: Write> Output<O, E> {
     }
 
     pub fn progress_at(&mut self, action: &str, number: usize) {
+        let files = self.files;
+        self.show_progress(format_args!("{action} {number} of {files}"));
+    }
+
+    /// Like [`Self::progress`], followed by a note, such as `Uploading 3 of 10 · 25%`.
+    pub fn progress_with(&mut self, action: &str, note: &str) {
+        let (number, files) = (self.finished + 1, self.files);
+        self.show_progress(format_args!("{action} {number} of {files} · {note}"));
+    }
+
+    fn show_progress(&mut self, text: Arguments) {
         if self.can_show_progress {
-            let _ = write!(self.stderr, "{CLEAR}{action} {number} of {}", self.files);
+            let _ = write!(self.stderr, "{CLEAR}{text}");
             let _ = self.stderr.flush();
             self.is_progress_shown = true;
         }

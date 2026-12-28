@@ -15,7 +15,7 @@ use reqwest::{
     redirect,
 };
 use serde::{Deserialize, Serialize};
-use tokio::fs::File;
+use tokio::{fs::File, sync::watch};
 use tokio_util::io::ReaderStream;
 
 pub use self::error::{AddressError, ImmichError};
@@ -150,6 +150,9 @@ impl Client {
     ///
     /// Dropping the future ends the upload. The server may still have received the whole file by then.
     ///
+    /// `sent` is told how many bytes of the file have been sent, which runs slightly ahead of what the server has. It is
+    /// dropped once the whole file is sent.
+    ///
     /// The server stores the modified time as the capture date only if the file's own metadata has none.
     ///
     /// # Errors
@@ -160,6 +163,7 @@ impl Client {
         &self,
         file: &MediaFile,
         checksum: Checksum,
+        sent: watch::Sender<u64>,
     ) -> Result<Upload, ImmichError> {
         let modified = Timestamp::try_from(file.modified)?.to_string();
         let opened = File::open(&file.path)
@@ -167,7 +171,8 @@ impl Client {
             .map_err(ImmichError::OpenFile)?;
         let metadata = opened.metadata().await.map_err(ImmichError::OpenFile)?;
         let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-        let (watched, moved_receiver) = WatchedFile::new(opened);
+        let sent_receiver = sent.subscribe();
+        let watched = WatchedFile::new(opened, sent);
         let body = Body::wrap_stream(ReaderStream::with_capacity(watched, UPLOAD_CHUNK));
         let part = Part::stream_with_length(body, metadata.len()).file_name(name.into_owned());
         let form = Form::new()
@@ -182,7 +187,7 @@ impl Client {
             .multipart(form);
         tokio::select! {
             result = async { Ok(send(request).await?.json().await?) } => result,
-            error = stalled(moved_receiver, self.upload_patience) => Err(error),
+            error = stalled(sent_receiver, self.upload_patience) => Err(error),
         }
     }
 }
@@ -393,8 +398,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let upload = client(&server.uri()).upload(&file, checksum).await.unwrap();
+        let (sent, sent_receiver) = watch::channel(0);
+        let upload = client(&server.uri())
+            .upload(&file, checksum, sent)
+            .await
+            .unwrap();
 
+        assert_eq!(*sent_receiver.borrow(), 10);
         let expected = Upload {
             asset_id: "a1".to_owned(),
             status: UploadStatus::Created,
@@ -424,7 +434,7 @@ mod tests {
         };
         let checksum = checksum_of("anything");
         tokio::select! {
-            result = client.upload(&file, checksum) => result,
+            result = client.upload(&file, checksum, watch::Sender::new(0)) => result,
             () = server => unreachable!("it never ends"),
         }
     }
@@ -478,7 +488,7 @@ mod tests {
         folder.close().unwrap();
 
         let error = client("http://host")
-            .upload(&file, checksum)
+            .upload(&file, checksum, watch::Sender::new(0))
             .await
             .unwrap_err();
 

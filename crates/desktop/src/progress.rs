@@ -1,12 +1,13 @@
 //! What the window shows about a job, such as a sync or an import.
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use picha_core::{
     edit::EditEvent,
     import::{self, ImportEvent},
     media::MediaKind,
     sync::{self, SyncEvent},
+    transfer::Transfer,
 };
 
 /// The status of a job that has only just started.
@@ -36,6 +37,8 @@ pub struct Progress {
     failed: usize,
     /// Whether the files that need nothing have been left out of the total.
     is_total_known: bool,
+    /// How much was uploaded, in bytes. `None` for other jobs, and until the files have been checked.
+    pub transfer: Option<Transfer>,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
@@ -115,6 +118,12 @@ impl Progress {
     }
 
     pub fn apply_sync(&mut self, event: SyncEvent) {
+        if matches!(event, SyncEvent::Checked { .. }) {
+            self.transfer = Some(Transfer::default());
+        }
+        if let Some(transfer) = &mut self.transfer {
+            transfer.apply(&event, Instant::now());
+        }
         match event {
             SyncEvent::Found { files } => self.found(files, SYNC_CHECK_SHARE),
             SyncEvent::Hashing { path } => {
@@ -122,13 +131,15 @@ impl Progress {
                 self.status = format!("Checking {} of {}", self.checked, self.files);
                 self.file = name(&path);
             }
-            SyncEvent::Checked { to_upload } => {
+            SyncEvent::Checked { to_upload, .. } => {
                 // Those that couldn't be read stay part of the total.
                 self.files = to_upload + self.failed;
                 self.processed = self.failed;
                 self.is_total_known = true;
             }
-            SyncEvent::Uploading { path } => {
+            // Counted by `transfer`.
+            SyncEvent::Sending { .. } => {}
+            SyncEvent::Uploading { path, .. } => {
                 self.status = format!("Uploading {} of {}", self.processed + 1, self.files);
                 self.file = name(&path);
             }
@@ -269,8 +280,13 @@ impl Progress {
         if self.to_check == 0 {
             return 0.0;
         }
+        // Videos are many times larger than photos, so the number of files says little about an upload.
+        let dealt_with = self
+            .transfer
+            .as_ref()
+            .map_or_else(|| ratio(self.processed, self.files), Transfer::fraction);
         self.check_share * ratio(self.checked, self.to_check)
-            + (1.0 - self.check_share) * ratio(self.processed, self.files)
+            + (1.0 - self.check_share) * dealt_with
     }
 }
 
@@ -369,8 +385,14 @@ mod tests {
             reason: sync::SkipReason::NoLocation,
         });
         assert!(!progress.has_results());
-        progress.apply_sync(SyncEvent::Checked { to_upload: 2 });
-        progress.apply_sync(SyncEvent::Uploading { path: path() });
+        progress.apply_sync(SyncEvent::Checked {
+            to_upload: 2,
+            bytes: 200,
+        });
+        progress.apply_sync(SyncEvent::Uploading {
+            path: path(),
+            size: 100,
+        });
         assert_eq!(progress.status, "Uploading 1 of 2");
         assert_eq!(progress.file, "a.jpg");
         assert_fraction(&progress, 0.1);
@@ -395,7 +417,10 @@ mod tests {
                 path: path(),
                 reason: sync::SkipReason::AlreadyInImmich,
             },
-            SyncEvent::Checked { to_upload: 0 },
+            SyncEvent::Checked {
+                to_upload: 0,
+                bytes: 0,
+            },
         ]);
         assert_fraction(&progress, 1.0);
         assert_eq!(progress.outcome("uploaded"), "0 uploaded");
@@ -407,7 +432,10 @@ mod tests {
         let mut progress = after([
             SyncEvent::Found { files: 3 },
             failed(),
-            SyncEvent::Checked { to_upload: 1 },
+            SyncEvent::Checked {
+                to_upload: 1,
+                bytes: 100,
+            },
         ]);
         progress.apply_sync(SyncEvent::Uploaded { path: path() });
         assert_eq!(progress.done_of_total(), "1 of 2");
