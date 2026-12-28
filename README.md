@@ -7,7 +7,8 @@ photos and videos from a camera card to your server, and helps to put them in or
 - **Prepare** them before they are uploaded: shift wrong times, and add locations from GPX tracks, GoPro videos
   or a map. Every change is reviewed first and can be undone.
 - **Upload** several files at once, with pause and retry. What Immich already has is skipped.
-- **Watch** GoPro videos beside a map and charts of their telemetry, and save single frames as photos.
+- **Watch** GoPro videos beside a map and charts of their telemetry, save single frames as photos, and export copies
+  with the speed and route on top.
 
 Picha only adds files to Immich. It never changes or deletes any there, and never touches the files on a card.
 
