@@ -10,7 +10,7 @@ use std::{
 };
 
 use picha_core::scan::MediaFile;
-use relm4::binding::BoolBinding;
+use relm4::binding::{BoolBinding, StringBinding};
 
 /// Which files a page shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub struct Marks {
     pub is_done: BoolBinding,
     /// Whether it is a new photo without a location.
     pub is_unlocated: BoolBinding,
+    /// What stands out about a video, or nothing.
+    pub label: StringBinding,
 }
 
 /// A file to show.
@@ -153,6 +155,13 @@ impl FileSet {
         self.files
             .iter()
             .map(|file| (file, &self.marks[&file.path]))
+    }
+
+    /// Says what stands out about a video.
+    pub fn set_label(&self, path: &Path, label: String) {
+        if let Some(marks) = self.marks.get(path) {
+            marks.label.set_value(label);
+        }
     }
 
     /// Labels a file as done. It keeps its place until a filter is chosen.

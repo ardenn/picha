@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::{
     exiftool::{Exiftool, ExiftoolError},
     preview::{self, PreviewError},
+    special::{self, Special},
 };
 
 /// Why the metadata of a file can't be read.
@@ -47,6 +48,8 @@ pub struct Metadata {
     pub duration: Option<f64>,
     /// How many frames a video has for each second.
     pub frame_rate: Option<f64>,
+    /// What is special about a video.
+    pub specials: Vec<Special>,
 }
 
 /// A place on Earth, in degrees. South and west are negative.
@@ -72,7 +75,7 @@ pub struct Location {
 }
 
 /// What to ask for. A `#` gives the bare number, rather than text for people to read.
-const TAGS: [&str; 15] = [
+const TAGS: [&str; 18] = [
     "-Make",
     "-Model",
     "-LensModel",
@@ -88,6 +91,9 @@ const TAGS: [&str; 15] = [
     "-GPSLongitude#",
     "-Duration#",
     "-VideoFrameRate#",
+    "-MIMEType",
+    "-Rate",
+    "-MetaFormat",
 ];
 
 /// Reads the metadata of a file.
@@ -110,12 +116,33 @@ pub async fn read(exiftool: &Exiftool, file: &Path) -> Result<Metadata, Metadata
 
 /// Finds out which of these files say where they were taken, in one go. Any that can't be opened are left out.
 pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, MetadataError> {
+    let files = read_together(files, &["-GPSLatitude#", "-GPSLongitude#"])?;
+    Ok(files
+        .iter()
+        .filter_map(|tags| Some((tags.text("SourceFile")?, tags.position().is_some())))
+        .collect())
+}
+
+/// Finds out what is special about these videos, in one go. Any that can't be opened are left out.
+pub(crate) fn specials(videos: &[&Path]) -> Result<HashMap<String, Vec<Special>>, MetadataError> {
+    let tags = ["-MIMEType", "-VideoFrameRate#", "-Rate", "-MetaFormat"];
+    let files = read_together(videos, &tags)?;
+    Ok(files
+        .iter()
+        .filter_map(|tags| Some((tags.text("SourceFile")?, tags.specials())))
+        .collect())
+}
+
+/// Reads these tags of several files with an `exiftool` of its own. Any that can't be opened are left out.
+fn read_together(files: &[&Path], tags: &[&str]) -> Result<Vec<Tags>, MetadataError> {
     let Some(first) = files.first() else {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     };
     let program = "exiftool";
     let output = Command::new(program)
-        .args(["-json", "-GPSLatitude#", "-GPSLongitude#", "--"])
+        .arg("-json")
+        .args(tags)
+        .arg("--")
         .args(files)
         .stdin(Stdio::null())
         .output()
@@ -124,11 +151,7 @@ pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, Me
     if output.stdout.is_empty() {
         return Err(preview::program_error(program, first, &output).into());
     }
-    let files: Vec<Tags> = serde_json::from_slice(&output.stdout)?;
-    Ok(files
-        .iter()
-        .filter_map(|tags| Some((tags.text("SourceFile")?, tags.position().is_some())))
-        .collect())
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 /// One thing a file says about itself, in words for people to read.
@@ -218,7 +241,21 @@ impl Tags {
             position: self.position(),
             duration: self.positive("Duration"),
             frame_rate: self.positive("VideoFrameRate"),
+            specials: self.specials(),
         }
+    }
+
+    fn specials(&self) -> Vec<Special> {
+        // A photo by a GoPro has some of these tags too.
+        let is_video = |mime_type: String| mime_type.starts_with("video/");
+        if !self.text("MIMEType").is_some_and(is_video) {
+            return Vec::new();
+        }
+        special::identify(
+            self.positive("VideoFrameRate"),
+            self.text("Rate").as_deref(),
+            self.text("MetaFormat").as_deref(),
+        )
     }
 
     /// Photos have the first of these, iPhone videos the second, and other videos the last.
@@ -325,6 +362,7 @@ mod tests {
             }),
             duration: None,
             frame_rate: None,
+            specials: Vec::new(),
         };
         assert_eq!(read(&exiftool, &file).await.unwrap(), expected);
     }

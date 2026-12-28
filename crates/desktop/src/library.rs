@@ -11,7 +11,7 @@ use std::{
 use adw::{gdk, glib, prelude::*};
 use jiff::{ZonedDateTime, civil::Date};
 use picha_core::{
-    ServerId,
+    CancellationToken, ServerId,
     database::Database,
     edit::PlannedEdit,
     exiftool::Exiftool,
@@ -35,6 +35,7 @@ use crate::{
     progress::Activity,
     shift_time::{self, ShiftTime},
     source_page::After,
+    specials::{self, Labelled},
     thumbnails::Thumbnails,
     viewer,
 };
@@ -73,6 +74,8 @@ pub struct Library {
     /// Photos that were looked at, so that one that can't be read isn't tried over and over.
     located: HashSet<MediaFile>,
     is_locating: bool,
+    /// Stops the search for special videos that was started last.
+    labelling: CancellationToken,
     /// What to do as soon as it is known which photos have no location.
     after_locating: After,
     /// Whether a sync could be started now.
@@ -165,6 +168,8 @@ pub enum CommandOutput {
         folder: PathBuf,
         photos: Vec<PathBuf>,
     },
+    /// What to write on these videos.
+    Labelled(Labelled),
     /// There are no more photos to look at for now.
     Located(Result<(), LocationError>),
 }
@@ -461,6 +466,7 @@ impl Component for Library {
             to_locate: Vec::new(),
             located: HashSet::new(),
             is_locating: false,
+            labelling: CancellationToken::new(),
             after_locating: After::Nothing,
             can_sync: false,
             activity: Activity::Idle,
@@ -584,6 +590,7 @@ impl Component for Library {
                 self.update_locked();
                 self.to_locate = contents.to_locate;
                 self.locate(&sender);
+                self.label(&folder, &sender);
                 self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
@@ -593,6 +600,11 @@ impl Component for Library {
                     for photo in photos {
                         self.files.mark_unlocated(&photo);
                     }
+                }
+            }
+            CommandOutput::Labelled(labelled) => {
+                for (path, label) in labelled {
+                    self.files.set_label(&path, label);
                 }
             }
             CommandOutput::Located(result) => {
@@ -685,6 +697,20 @@ impl Library {
                     })
                 });
             output.emit(CommandOutput::Located(result));
+        });
+    }
+
+    /// Finds out in the background what to write on the videos.
+    fn label(&mut self, folder: &Path, sender: &ComponentSender<Self>) {
+        self.labelling.cancel();
+        self.labelling = CancellationToken::new();
+        let cancel = self.labelling.clone();
+        let folder = folder.to_owned();
+        let files: Vec<_> = self.files.iter().map(|(file, _)| file.clone()).collect();
+        sender.spawn_command(move |output| {
+            specials::find_labels(&folder, &files, &cancel, |labelled| {
+                output.send(CommandOutput::Labelled(labelled)).is_ok()
+            });
         });
     }
 
@@ -1092,6 +1118,8 @@ struct TileWidgets {
     done: gtk::Image,
     /// Says that the photo has no location. It never shows along with `done`.
     warning: gtk::Image,
+    /// Says what stands out about a video.
+    special: gtk::Label,
     /// Make the marks follow the tile.
     bindings: Vec<glib::Binding>,
     name: gtk::Label,
@@ -1160,6 +1188,15 @@ impl RelmGridItem for Tile {
                         add_css_class: "mark",
                         add_css_class: "warning",
                     },
+
+                    #[name = "special"]
+                    add_overlay = &gtk::Label {
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::End,
+                        set_margin_all: 6,
+                        // In `style.css`.
+                        add_css_class: "special",
+                    },
                 },
 
                 #[name = "name"]
@@ -1178,6 +1215,7 @@ impl RelmGridItem for Tile {
             picture,
             done,
             warning,
+            special,
             bindings: Vec::new(),
             name,
             waiting: None,
@@ -1204,6 +1242,13 @@ impl RelmGridItem for Tile {
             .map(|(mark, image)| mark.bind_property("value", image, "visible"))
             .map(|binding| binding.sync_create().build())
             .into();
+        let label = &self.marks.label;
+        let binding = label.bind_property("value", &widgets.special, "label");
+        widgets.bindings.push(binding.sync_create().build());
+        let binding = label
+            .bind_property("value", &widgets.special, "visible")
+            .transform_to(|_, label: &str| Some(!label.is_empty()));
+        widgets.bindings.push(binding.sync_create().build());
 
         let position = widgets.item.position();
         let receiver = self.thumbnails.request(&self.folder, &self.file, position);

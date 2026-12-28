@@ -186,7 +186,7 @@ fn read_frame(video: &Path, position: Duration) -> Result<DynamicImage, StillErr
     Ok(image)
 }
 
-/// Stops when it is dropped. `GStreamer` complains about a pipeline that is freed while it runs.
+/// Stops when it is dropped. GStreamer complains about a pipeline that is freed while it runs.
 struct Running(gst::Pipeline);
 
 impl Running {
@@ -245,7 +245,7 @@ fn to_image(sample: &gst::Sample) -> Option<DynamicImage> {
     match caps.get::<&str>("format").ok()? {
         "RGB" => {
             let row = columns * 3;
-            // `GStreamer` fills up each row of pixels to a multiple of four bytes.
+            // GStreamer fills up each row of pixels to a multiple of four bytes.
             let rows = data.chunks_exact(row.next_multiple_of(4));
             let pixels = rows.map(|line| &line[..row]).collect::<Vec<_>>().concat();
             RgbImage::from_raw(width, height, pixels).map(Into::into)

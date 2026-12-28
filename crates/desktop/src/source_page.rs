@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use adw::{gio, glib, prelude::*};
 use picha_core::{
+    CancellationToken,
     database::{Database, DatabaseError, Source},
     exiftool::Exiftool,
     source::{self, SourceFile},
@@ -19,6 +20,7 @@ use crate::{
     progress::Activity,
     source_files::SourceFiles,
     sources::SourceRow,
+    specials::{self, Labelled},
     toast, viewer,
 };
 
@@ -33,6 +35,8 @@ pub struct SourcePage {
     files: SourceFiles,
     /// The panel about the selected file.
     details: Controller<Details>,
+    /// Stops the search for special videos that was started last.
+    labelling: CancellationToken,
     /// Whether `files` has been filled since the page was opened.
     is_loaded: bool,
     /// How many files the import that ended while the page was open has brought in, until something else is done.
@@ -99,6 +103,8 @@ pub enum CommandOutput {
         folder: PathBuf,
         result: Result<Vec<SourceFile>, DatabaseError>,
     },
+    /// What to write on these videos.
+    Labelled(Labelled),
 }
 
 #[relm4::component(pub)]
@@ -331,6 +337,7 @@ impl Component for SourcePage {
             activity: Activity::Idle,
             files,
             details,
+            labelling: CancellationToken::new(),
             is_loaded: false,
             to_review: 0,
         };
@@ -347,6 +354,7 @@ impl Component for SourcePage {
                 self.is_loaded = false;
                 self.to_review = 0;
                 self.files.clear();
+                self.labelling.cancel();
             }
             Input::Show {
                 row,
@@ -392,10 +400,18 @@ impl Component for SourcePage {
     fn update_cmd(
         &mut self,
         output: CommandOutput,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
-        let CommandOutput::Loaded { folder, result } = output;
+        let (folder, result) = match output {
+            CommandOutput::Loaded { folder, result } => (folder, result),
+            CommandOutput::Labelled(labelled) => {
+                for (path, label) in labelled {
+                    self.files.set_label(&path, label);
+                }
+                return;
+            }
+        };
         // Another source may have been opened since.
         if self
             .row
@@ -405,7 +421,10 @@ impl Component for SourcePage {
             return;
         }
         match result {
-            Ok(files) => self.files.show(files),
+            Ok(files) => {
+                self.files.show(files);
+                self.label(folder, &sender);
+            }
             Err(error) => toast::show_error(error),
         }
         self.details.emit(details::Input::Refresh);
@@ -427,6 +446,19 @@ impl SourcePage {
             let result =
                 Database::open_default().and_then(|database| source::list(&database, &folder));
             CommandOutput::Loaded { folder, result }
+        });
+    }
+
+    /// Finds out in the background what to write on the videos.
+    fn label(&mut self, folder: PathBuf, sender: &ComponentSender<Self>) {
+        self.labelling.cancel();
+        self.labelling = CancellationToken::new();
+        let cancel = self.labelling.clone();
+        let files = self.files.files();
+        sender.spawn_command(move |output| {
+            specials::find_labels(&folder, &files, &cancel, |labelled| {
+                output.send(CommandOutput::Labelled(labelled)).is_ok()
+            });
         });
     }
 

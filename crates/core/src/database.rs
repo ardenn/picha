@@ -16,7 +16,7 @@ use rusqlite::{
 };
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
-use crate::{ServerId, edit::TagChange, hash::Checksum, scan::MediaFile};
+use crate::{ServerId, edit::TagChange, hash::Checksum, scan::MediaFile, special::Special};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
@@ -24,6 +24,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/1-initial.sql")),
     M::up(include_str!("migrations/2-locations.sql")),
     M::up(include_str!("migrations/3-edits.sql")),
+    M::up(include_str!("migrations/4-specials.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -320,6 +321,52 @@ impl Database {
              ON CONFLICT DO UPDATE SET has_location = excluded.has_location",
         )?;
         statement.execute((look.path, look.size, look.modified_ns, has_location))?;
+        Ok(())
+    }
+
+    /// Returns what was special about a video in `folder` when it was last read, if it still looks the same.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn saved_specials(
+        &self,
+        folder: &Path,
+        video: &MediaFile,
+    ) -> Result<Option<Vec<Special>>, DatabaseError> {
+        let Some(look) = Look::new(folder, video) else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT specials FROM video_specials WHERE path = ?1 AND size = ?2 AND modified_ns = ?3",
+        )?;
+        let specials: Option<String> = statement
+            .query_row((look.path, look.size, look.modified_ns), |row| row.get(0))
+            .optional()?;
+        // One that can't be understood is read again.
+        Ok(specials.and_then(|specials| serde_json::from_str(&specials).ok()))
+    }
+
+    /// Saves what is special about a video in `folder`, for [`saved_specials`](Self::saved_specials) to find.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn save_specials(
+        &self,
+        folder: &Path,
+        video: &MediaFile,
+        specials: &[Special],
+    ) -> Result<(), DatabaseError> {
+        let Some(look) = Look::new(folder, video) else {
+            return Ok(());
+        };
+        let mut statement = self.connection.prepare_cached(
+            "INSERT INTO video_specials (path, size, modified_ns, specials) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET specials = excluded.specials",
+        )?;
+        let specials = serde_json::json!(specials).to_string();
+        statement.execute((look.path, look.size, look.modified_ns, specials))?;
         Ok(())
     }
 

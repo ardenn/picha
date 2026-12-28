@@ -8,6 +8,7 @@ use std::{path::PathBuf, time::Duration};
 use adw::{gio, glib, prelude::*};
 use clapper_player::{MediaItem, Player, PlayerSeekMethod, PlayerState, VideoStream};
 use clapper_player_gtk::prelude::AvExt;
+use picha_core::special::is_slow_motion;
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 use tracing::warn;
 
@@ -44,7 +45,7 @@ impl Speed {
     }
 
     /// How many times slower than normal.
-    fn divisor(self, frame_rate: f64) -> f64 {
+    pub fn divisor(self, frame_rate: f64) -> f64 {
         match self {
             Self::Normal => 1.0,
             Self::Half => 2.0,
@@ -63,7 +64,12 @@ pub struct Video {
     /// In seconds, or 0 until it is known.
     duration: f64,
     frame_rate: Option<f64>,
-    speed: Speed,
+    /// The stream that the frame rate is from, or that of the video before while this one is being opened.
+    stream: Option<VideoStream>,
+    /// The speed that the user chose for this video, if any.
+    chosen_speed: Option<Speed>,
+    /// Whether the video still has to start, which waits until its frame rate and with that its speed is known.
+    is_starting: bool,
     is_playing: bool,
     is_seeking: bool,
     /// Where to go once the seek that is going on has ended.
@@ -230,7 +236,7 @@ impl Component for Video {
                     // Without this, showing the speed would count as choosing it.
                     #[watch]
                     #[block_signal(speed_chosen)]
-                    set_active_name: Some(model.speed.name()),
+                    set_active_name: Some(model.speed().name()),
                     connect_active_name_notify[sender] => move |group| {
                         let name = group.active_name();
                         if let Some(speed) = name.and_then(|name| Speed::from_name(&name)) {
@@ -260,7 +266,9 @@ impl Component for Video {
             position: 0.0,
             duration: 0.0,
             frame_rate: None,
-            speed: Speed::Normal,
+            stream: None,
+            chosen_speed: None,
+            is_starting: false,
             is_playing: false,
             is_seeking: false,
             next_seek: None,
@@ -295,7 +303,7 @@ impl Component for Video {
             Input::SaveFrame => self.save_frame(&sender),
             Input::Seek(position) => self.seek(position.clamp(0.0, self.duration)),
             Input::Speed(speed) => {
-                self.speed = speed;
+                self.chosen_speed = Some(speed);
                 self.set_speed();
             }
             Input::PositionChanged => {
@@ -306,6 +314,10 @@ impl Component for Video {
             Input::StateChanged => {
                 self.is_playing = self.player.state() == PlayerState::Playing;
                 self.find_format(&sender);
+                // It is ready, but doesn't say how many frames it has.
+                if self.is_paused() {
+                    self.start();
+                }
             }
             Input::DurationChanged => {
                 if let Some(item) = self.player.queue().and_then(|queue| queue.current_item()) {
@@ -371,6 +383,7 @@ impl Video {
     }
 
     fn open(&mut self, path: PathBuf, sender: &ComponentSender<Self>) {
+        self.stream = current_stream(&self.player);
         self.close();
         let Some(queue) = self.player.queue() else {
             return;
@@ -383,9 +396,17 @@ impl Video {
         self.path = Some(path);
         queue.add_item(&item);
         queue.select_item(Some(&item));
-        self.set_speed();
         self.label_slow_toggle();
-        self.player.play();
+        self.is_starting = true;
+        self.player.pause();
+    }
+
+    /// Starts to play a video that was just opened.
+    fn start(&mut self) {
+        if std::mem::take(&mut self.is_starting) {
+            self.set_speed();
+            self.player.play();
+        }
     }
 
     fn label_slow_toggle(&self) {
@@ -402,7 +423,8 @@ impl Video {
         self.position = 0.0;
         self.duration = 0.0;
         self.frame_rate = None;
-        self.speed = Speed::Normal;
+        self.chosen_speed = None;
+        self.is_starting = false;
         self.is_playing = false;
         self.is_seeking = false;
         self.next_seek = None;
@@ -451,33 +473,48 @@ impl Video {
         });
     }
 
-    fn set_speed(&self) {
-        self.player.set_speed(1.0 / self.divisor(self.speed));
-        // Slowed down, it is only noise.
-        self.player.set_mute(self.speed != Speed::Normal);
+    /// Slow motion is slow unless the user chose otherwise.
+    fn speed(&self) -> Speed {
+        self.chosen_speed.unwrap_or_else(|| {
+            if self.frame_rate.is_some_and(is_slow_motion) {
+                Speed::Slow
+            } else {
+                Speed::Normal
+            }
+        })
     }
 
-    /// Finds the size and frame rate, once the player knows them.
+    fn set_speed(&self) {
+        self.player.set_speed(1.0 / self.divisor(self.speed()));
+        // Slowed down, it is only noise.
+        self.player.set_mute(self.speed() != Speed::Normal);
+    }
+
+    /// Finds the size and frame rate, once the player knows them, and with that the speed to start at.
     fn find_format(&mut self, sender: &ComponentSender<Self>) {
-        if self.frame_rate.is_some() {
+        let stream = current_stream(&self.player);
+        // Until it has opened the next video, the player still has the stream of the one before.
+        if stream == self.stream {
             return;
         }
-        let streams = self.player.video_streams();
-        let stream = streams.and_then(|streams| streams.current_stream());
-        let Some(stream) = stream.and_downcast::<VideoStream>() else {
+        let (Some(stream), Some(path)) = (stream, self.path.clone()) else {
             return;
         };
         let frame_rate = stream.fps();
-        if let Some(path) = self.path.clone().filter(|_| frame_rate > 0.0) {
-            self.frame_rate = Some(frame_rate);
-            self.label_slow_toggle();
-            let _ = sender.output(Output::Format {
-                path,
-                width: stream.width(),
-                height: stream.height(),
-                frame_rate,
-            });
+        if frame_rate <= 0.0 {
+            return;
         }
+        self.frame_rate = Some(frame_rate);
+        self.label_slow_toggle();
+        self.set_speed();
+        self.start();
+        let _ = sender.output(Output::Format {
+            path,
+            width: stream.width(),
+            height: stream.height(),
+            frame_rate,
+        });
+        self.stream = Some(stream);
     }
 
     fn is_paused(&self) -> bool {
@@ -503,13 +540,17 @@ impl Video {
 
     /// Whether there is sound, and how long playing it takes.
     fn summary(&self) -> String {
-        let sound = match self.speed {
+        let sound = match self.speed() {
             Speed::Normal => "With sound",
             Speed::Half | Speed::Slow => "No sound when slowed",
         };
-        let length = length(self.duration * self.divisor(self.speed));
+        let length = length(self.duration * self.divisor(self.speed()));
         format!("{sound} · plays for {length}")
     }
+}
+
+fn current_stream(player: &Player) -> Option<VideoStream> {
+    player.video_streams()?.current_stream().and_downcast()
 }
 
 /// The number of the frame at a position in seconds, counting from 0.

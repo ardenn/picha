@@ -19,7 +19,7 @@ use relm4::{
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use crate::all_tags;
+use crate::{all_tags, specials};
 
 /// The longest side of the preview, in pixels. Fills the panel on a screen that doubles everything.
 const PREVIEW_SIDE: u32 = 800;
@@ -38,6 +38,8 @@ pub struct Details {
     preview: Option<gdk::Texture>,
     /// `None` until the file has been read.
     metadata: Option<Result<Metadata, Unreadable>>,
+    /// The rows about what is special about a video.
+    specials: gtk::ListBox,
     /// Reads the file that is selected.
     reading: Option<glib::JoinHandle<()>>,
     /// Waits for its thumbnail.
@@ -188,6 +190,15 @@ impl Component for Details {
                     },
                 },
 
+                // Its rows are added once the file has been read.
+                #[local_ref]
+                specials -> gtk::ListBox {
+                    set_selection_mode: gtk::SelectionMode::None,
+                    add_css_class: "boxed-list",
+                    #[watch]
+                    set_visible: model.has_specials(),
+                },
+
                 // A list with a rounded border. With the class `property`, its rows have a small title above the value.
                 gtk::ListBox {
                     set_selection_mode: gtk::SelectionMode::None,
@@ -295,9 +306,11 @@ impl Component for Details {
             locked: Locked::default(),
             preview: None,
             metadata: None,
+            specials: gtk::ListBox::new(),
             reading: None,
             waiting: None,
         };
+        let specials = &model.specials;
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -335,7 +348,10 @@ impl Component for Details {
             }
             Input::Locked(locked) => self.locked = locked,
             // Another file can have been selected while these were on their way.
-            Input::Metadata(path, metadata) if self.shows(&path) => self.metadata = Some(metadata),
+            Input::Metadata(path, metadata) if self.shows(&path) => {
+                self.metadata = Some(metadata);
+                self.list_specials(&sender);
+            }
             Input::Preview(path, preview) if self.shows(&path) => self.preview = Some(preview),
             Input::Thumbnail(path, thumbnail) if self.shows(&path) => {
                 // The preview is sharper, and can be the first to arrive if the thumbnail has yet to be made.
@@ -394,6 +410,25 @@ impl Details {
         self.preview = None;
         self.metadata = None;
         self.several = None;
+        self.specials.remove_all();
+    }
+
+    fn list_specials(&self, sender: &ComponentSender<Self>) {
+        for special in self
+            .metadata()
+            .into_iter()
+            .flat_map(|metadata| &metadata.specials)
+        {
+            let sender = sender.clone();
+            // The viewer plays slow motion slowly by itself.
+            let row = specials::row(special, move || _ = sender.output(Output::View));
+            self.specials.append(&row);
+        }
+    }
+
+    fn has_specials(&self) -> bool {
+        self.metadata()
+            .is_some_and(|metadata| !metadata.specials.is_empty())
     }
 
     /// How many files are selected.

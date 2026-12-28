@@ -13,6 +13,7 @@ use relm4::{
 };
 use tracing::warn;
 
+pub use self::video::Speed;
 use self::video::Video;
 use crate::details::load_preview;
 

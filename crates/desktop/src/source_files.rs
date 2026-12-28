@@ -158,6 +158,15 @@ impl SourceFiles {
         }
     }
 
+    pub fn files(&self) -> Vec<MediaFile> {
+        self.files.iter().map(|(file, _)| file.clone()).collect()
+    }
+
+    /// Says what stands out about a video.
+    pub fn set_label(&self, path: &Path, label: String) {
+        self.files.set_label(path, label);
+    }
+
     /// Labels a file as imported. It keeps its place until a filter is chosen.
     pub fn mark_imported(&mut self, path: &Path) {
         self.files.mark_done(path);
@@ -180,10 +189,12 @@ struct FileRow {
 struct FileRowWidgets {
     icon: gtk::Image,
     name: gtk::Label,
+    /// Says what stands out about a video.
+    special: gtk::Label,
     /// Says that the file is imported.
     mark: gtk::Image,
-    /// Makes `mark` follow the file.
-    mark_binding: Option<glib::Binding>,
+    /// Make `special` and `mark` follow the file.
+    bindings: Vec<glib::Binding>,
     modified: gtk::Label,
     size: gtk::Label,
 }
@@ -212,8 +223,19 @@ impl RelmListItem for FileRow {
                 #[name = "name"]
                 gtk::Label {
                     set_xalign: 0.0,
-                    set_hexpand: true,
                     set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                },
+
+                #[name = "special"]
+                gtk::Label {
+                    set_valign: gtk::Align::Center,
+                    // In `style.css`.
+                    add_css_class: "special",
+                },
+
+                // Takes up the room that is left.
+                gtk::Box {
+                    set_hexpand: true,
                 },
 
                 #[name = "mark"]
@@ -249,8 +271,9 @@ impl RelmListItem for FileRow {
         let widgets = FileRowWidgets {
             icon,
             name,
+            special,
             mark,
-            mark_binding: None,
+            bindings: Vec::new(),
             modified,
             size,
         };
@@ -274,12 +297,19 @@ impl RelmListItem for FileRow {
             .marks
             .is_done
             .bind_property("value", &widgets.mark, "visible");
-        widgets.mark_binding = Some(binding.sync_create().build());
+        widgets.bindings.push(binding.sync_create().build());
+        let label = &self.marks.label;
+        let binding = label.bind_property("value", &widgets.special, "label");
+        widgets.bindings.push(binding.sync_create().build());
+        let binding = label
+            .bind_property("value", &widgets.special, "visible")
+            .transform_to(|_, label: &str| Some(!label.is_empty()));
+        widgets.bindings.push(binding.sync_create().build());
     }
 
     /// Lets go of this file when it is scrolled away, before the widgets show another.
     fn unbind(&mut self, widgets: &mut FileRowWidgets, _root: &mut gtk::Box) {
-        if let Some(binding) = widgets.mark_binding.take() {
+        for binding in widgets.bindings.drain(..) {
             binding.unbind();
         }
     }

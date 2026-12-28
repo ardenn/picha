@@ -20,6 +20,7 @@ mod shift_time;
 mod source_files;
 mod source_page;
 mod sources;
+mod specials;
 mod thumbnails;
 mod time_zones;
 mod toast;
