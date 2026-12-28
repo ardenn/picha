@@ -8,6 +8,16 @@ const EARTH_RADIUS: f64 = 6_371_000.0;
 const MAX_GAP: f64 = 2.0;
 /// A stretch has to last this many seconds. When the GPS has just found its place again, it can be wrong for a moment.
 const MIN_LENGTH: f64 = 2.0;
+/// A stretch of this many seconds is right about how fast and how high the camera went. A shorter one has to fit in, as
+/// a GPS that hardly receives anything, such as under water, can be wrong for several seconds without contradicting
+/// itself.
+const TRUSTED_LENGTH: f64 = 10.0;
+/// A short stretch can be this many times as fast as the fastest that is trusted, and then `EXTRA_SPEED` more.
+const SPEED_FACTOR: f64 = 2.0;
+/// In m/s. Otherwise, setting off after standing still would be too fast.
+const EXTRA_SPEED: f64 = 3.0;
+/// How far a short stretch can be above or below all that is trusted, in metres.
+const EXTRA_HEIGHT: f64 = 100.0;
 /// How much the speed can differ from the distance between two points, in m/s.
 const MAX_DIFFERENCE: f64 = 5.5;
 /// The distance only counts once it is this many metres, as the position wanders while standing still.
@@ -39,11 +49,37 @@ pub(crate) fn stretches<'a>(points: impl Iterator<Item = &'a GpsPoint>) -> Vec<V
             _ => stretches.push(vec![*point]),
         }
     }
-    stretches.retain(|stretch| match stretch[..] {
-        [first, .., last] => seconds_between(&first, &last) >= MIN_LENGTH,
-        _ => false,
-    });
+    stretches.retain(|stretch| length(stretch) >= MIN_LENGTH);
+    leave_out_unlikely(&mut stretches);
     stretches
+}
+
+/// Leaves out short stretches that are much faster, higher or lower than the longer ones. Without any of those, there
+/// is nothing to compare with, and all of them stay.
+fn leave_out_unlikely(stretches: &mut Vec<Vec<GpsPoint>>) {
+    let is_trusted = |stretch: &[GpsPoint]| length(stretch) >= TRUSTED_LENGTH;
+    let trusted = stretches.iter().filter(|stretch| is_trusted(stretch));
+    let limits = trusted.flatten().fold(None, |limits, point| {
+        let (speed, low, high) = limits.unwrap_or((point.speed, point.altitude, point.altitude));
+        let speed = point.speed.max(speed);
+        Some((speed, point.altitude.min(low), point.altitude.max(high)))
+    });
+    let Some((speed, low, high)) = limits else {
+        return;
+    };
+    let speeds = ..=speed * SPEED_FACTOR + EXTRA_SPEED;
+    let heights = low - EXTRA_HEIGHT..=high + EXTRA_HEIGHT;
+    let is_likely =
+        |point: &GpsPoint| speeds.contains(&point.speed) && heights.contains(&point.altitude);
+    stretches.retain(|stretch| is_trusted(stretch) || stretch.iter().all(is_likely));
+}
+
+/// How long a stretch took, in seconds.
+fn length(stretch: &[GpsPoint]) -> f64 {
+    match stretch {
+        [first, .., last] => seconds_between(first, last),
+        _ => 0.0,
+    }
 }
 
 fn follows(last: &GpsPoint, next: &GpsPoint) -> bool {
@@ -160,6 +196,31 @@ pub(crate) mod tests {
         back.time -= SignedDuration::from_millis(10);
         points.insert(3, back);
         assert_eq!(lengths(&points), [7]);
+    }
+
+    /// Points for each second, at this speed and altitude.
+    fn ride(seconds: std::ops::Range<u32>, speed: f64, altitude: f64) -> Vec<GpsPoint> {
+        let ride = seconds.map(|second| GpsPoint {
+            latitude: f64::from(second) * speed / 111_195.0,
+            altitude,
+            speed,
+            ..point(second)
+        });
+        ride.collect()
+    }
+
+    #[test]
+    fn a_short_stretch_has_to_fit_in_with_the_long_ones() {
+        let with = |short: Vec<GpsPoint>| lengths(&[ride(0..20, 2.0, 5.0), short].concat());
+        assert_eq!(with(ride(60..66, 6.0, 5.0)), [20, 6]);
+        assert_eq!(with(ride(60..66, 50.0, 5.0)), [20]);
+        assert_eq!(with(ride(60..66, 2.0, 1500.0)), [20]);
+        assert_eq!(with(ride(60..66, 2.0, -400.0)), [20]);
+        // This is long enough to be right.
+        assert_eq!(with(ride(60..80, 50.0, 1500.0)), [20, 20]);
+        // There is nothing to compare these with.
+        let short = [ride(0..5, 2.0, 5.0), ride(60..66, 50.0, 1500.0)].concat();
+        assert_eq!(lengths(&short), [5, 6]);
     }
 
     #[test]
