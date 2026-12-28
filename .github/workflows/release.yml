@@ -1,0 +1,29 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the Flatpak, and adds it to a draft release on GitHub.
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  flatpak:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      # The builder makes a sandbox of its own.
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: python3 packaging/cargo-sources.py
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/dev.makalila.Picha.yml
+          bundle: picha.flatpak
+      - name: Add it to a draft release
+        run: gh release create "$GITHUB_REF_NAME" picha.flatpak --draft --title "Picha ${GITHUB_REF_NAME#v}" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
