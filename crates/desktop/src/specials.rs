@@ -7,7 +7,7 @@ use picha_core::{
     CancellationToken,
     database::Database,
     scan::MediaFile,
-    special::{self, Special, SpecialError},
+    special::{self, Pace, Special, SpecialError},
 };
 use relm4::{adw, gtk};
 use tracing::warn;
@@ -49,10 +49,11 @@ pub fn find_labels(
 /// The label for a video, about the first thing that has one.
 fn label(specials: &[Special]) -> Option<String> {
     specials.iter().find_map(|special| match special {
-        Special::SlowMotion { frame_rate } => Some(format!("{frame_rate:.0} fps")),
-        Special::TimeWarp { speed: Some(speed) } => Some(format!("{speed}×")),
+        Special::SlowMotion { frame_rate, .. } => Some(format!("Slo-Mo · {frame_rate:.0} fps")),
+        Special::TimeWarp { speed: Some(speed) } => Some(format!("TimeWarp {speed}×")),
         Special::TimeWarp { speed: None } => Some("TimeWarp".to_owned()),
-        Special::TimeLapse => Some("Time lapse".to_owned()),
+        Special::TimeLapse { pace: Some(pace) } => Some(format!("Time Lapse {:.0}×", pace.speed)),
+        Special::TimeLapse { pace: None } => Some("Time Lapse".to_owned()),
         // Nearly every video by a GoPro has it, so a label would say nothing.
         Special::Telemetry => None,
     })
@@ -79,38 +80,89 @@ pub fn row(special: &Special, on_play: impl Fn() + 'static) -> adw::ActionRow {
 
 fn describe(special: &Special) -> (&'static str, String) {
     match special {
-        Special::SlowMotion { frame_rate } => {
+        Special::SlowMotion {
+            frame_rate,
+            is_burst,
+        } => {
             let slower = Speed::Slow.divisor(*frame_rate);
             (
-                "Slow Motion",
+                if *is_burst {
+                    "Burst Slo-Mo"
+                } else {
+                    "Slow Motion"
+                },
                 format!("{frame_rate:.0} fps · {slower}× slower"),
             )
         }
         Special::TimeWarp { speed: Some(speed) } => ("TimeWarp", format!("{speed}× faster")),
         Special::TimeWarp { speed: None } => ("TimeWarp", "Sped up automatically".to_owned()),
-        Special::TimeLapse => ("Time Lapse", "Pictures taken at intervals".to_owned()),
+        Special::TimeLapse { pace: Some(pace) } => ("Time Lapse", describe_pace(*pace)),
+        Special::TimeLapse { pace: None } => ("Time Lapse", "Photos taken at intervals".to_owned()),
         Special::Telemetry => ("Telemetry", "Recorded by the camera’s sensors".to_owned()),
     }
+}
+
+fn describe_pace(pace: Pace) -> String {
+    let photos = pace.photos_per_second;
+    let interval = if photos < 1.0 {
+        format!("1 photo every {:.0} seconds", 1.0 / photos)
+    } else {
+        format!("{photos:.0} photos a second")
+    };
+    format!("{interval} · {:.0}× faster", pace.speed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SLOW_MOTION: Special = Special::SlowMotion { frame_rate: 119.88 };
+    fn slow_motion(frame_rate: f64, is_burst: bool) -> Special {
+        Special::SlowMotion {
+            frame_rate,
+            is_burst,
+        }
+    }
 
     #[test]
     fn labels_the_first_thing_that_stands_out() {
         let label = |specials: &[Special]| label(specials).unwrap_or_default();
         assert_eq!(label(&[Special::Telemetry]), "");
-        assert_eq!(label(&[SLOW_MOTION, Special::Telemetry]), "120 fps");
-        assert_eq!(label(&[Special::TimeWarp { speed: Some(15) }]), "15×");
+        assert_eq!(
+            label(&[slow_motion(119.88, true), Special::Telemetry]),
+            "Slo-Mo · 120 fps"
+        );
+        assert_eq!(
+            label(&[Special::TimeWarp { speed: Some(15) }]),
+            "TimeWarp 15×"
+        );
     }
 
     #[test]
     fn describes_how_slow_it_plays() {
-        assert_eq!(describe(&SLOW_MOTION).1, "120 fps · 4× slower");
-        let faster = Special::SlowMotion { frame_rate: 359.64 };
-        assert_eq!(describe(&faster).1, "360 fps · 12× slower");
+        let (title, subtitle) = describe(&slow_motion(119.88, false));
+        assert_eq!(
+            (title, subtitle.as_str()),
+            ("Slow Motion", "120 fps · 4× slower")
+        );
+        let (title, subtitle) = describe(&slow_motion(359.64, true));
+        assert_eq!(
+            (title, subtitle.as_str()),
+            ("Burst Slo-Mo", "360 fps · 12× slower")
+        );
+    }
+
+    #[test]
+    fn describes_a_time_lapse() {
+        let describe = |photos_per_second, speed| {
+            describe_pace(Pace {
+                photos_per_second,
+                speed,
+            })
+        };
+        assert_eq!(describe(2.0, 14.985), "2 photos a second · 15× faster");
+        assert_eq!(
+            describe(0.1, 299.7),
+            "1 photo every 10 seconds · 300× faster"
+        );
     }
 }

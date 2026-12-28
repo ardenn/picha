@@ -14,20 +14,52 @@ const BATCH: usize = 50;
 /// From this many frames a second, a video is meant to be slowed down. Up to 60 is also used for normal ones.
 const SLOW_MOTION: f64 = 99.0;
 
+/// The number GoPro gives a video made in its Burst Slo-Mo mode. It isn't documented, but every such video of a HERO13 has
+/// it, and none of the others.
+const BURST_SLO_MO: f64 = 36.0;
+
 /// Something that makes a video more than an ordinary one. A video can have several.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Special {
     /// Filmed with enough frames to be played slowly.
-    SlowMotion { frame_rate: f64 },
+    SlowMotion {
+        frame_rate: f64,
+        /// Whether it is from the mode that GoPro calls Burst Slo-Mo.
+        is_burst: bool,
+    },
     /// Sped up by a GoPro, which also steadies it.
     TimeWarp {
         /// How many times faster than it was, or `None` if the camera decided that as it went.
         speed: Option<u32>,
     },
-    /// Made of pictures taken at intervals.
-    TimeLapse,
+    /// Made of photos taken at intervals.
+    TimeLapse {
+        /// `None` if the camera's way of writing it isn't known.
+        pace: Option<Pace>,
+    },
     /// Has a track with what the sensors of a GoPro measured.
     Telemetry,
+}
+
+/// How fast a time lapse is.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Pace {
+    /// How many photos were taken each second. Below 1 if there was more time between them.
+    pub photos_per_second: f64,
+    /// How many times faster than it was the video plays.
+    pub speed: f64,
+}
+
+/// What a video says about how it was made.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Traits<'a> {
+    pub frame_rate: Option<f64>,
+    /// GoPro's `Rate` tag, such as `15X`.
+    pub rate: Option<&'a str>,
+    /// The number of the mode of a GoPro.
+    pub media_type: Option<f64>,
+    /// The format of its data track.
+    pub data_format: Option<&'a str>,
 }
 
 /// Why it can't be found out what is special about videos.
@@ -45,24 +77,27 @@ pub fn is_slow_motion(frame_rate: f64) -> bool {
     frame_rate >= SLOW_MOTION
 }
 
-/// Works out what is special about a video from its frame rate, GoPro's `Rate` tag, and the format of its data track.
-pub(crate) fn identify(
-    frame_rate: Option<f64>,
-    rate: Option<&str>,
-    data_format: Option<&str>,
-) -> Vec<Special> {
-    let slow_motion = frame_rate
+/// Works out what is special about a video.
+pub(crate) fn identify(traits: Traits) -> Vec<Special> {
+    let slow_motion = traits
+        .frame_rate
         .filter(|frame_rate| is_slow_motion(*frame_rate))
-        .map(|frame_rate| Special::SlowMotion { frame_rate });
-    let telemetry = (data_format == Some("gpmd")).then_some(Special::Telemetry);
-    [slow_motion, rate.and_then(parse_rate), telemetry]
+        .map(|frame_rate| Special::SlowMotion {
+            frame_rate,
+            is_burst: traits.media_type == Some(BURST_SLO_MO),
+        });
+    let rate = traits
+        .rate
+        .and_then(|rate| parse_rate(rate, traits.frame_rate));
+    let telemetry = (traits.data_format == Some("gpmd")).then_some(Special::Telemetry);
+    [slow_motion, rate, telemetry]
         .into_iter()
         .flatten()
         .collect()
 }
 
-/// Reads a value such as `15X`, `AUTO` or `2_1SEC`. It is `OFF` in an ordinary video.
-fn parse_rate(rate: &str) -> Option<Special> {
+/// Reads a value such as `15X`, `AUTO` or `2_1SEC`, which is 2 photos in 1 second. It is `OFF` in an ordinary video.
+fn parse_rate(rate: &str, frame_rate: Option<f64>) -> Option<Special> {
     if rate == "AUTO" {
         return Some(Special::TimeWarp { speed: None });
     }
@@ -70,10 +105,26 @@ fn parse_rate(rate: &str) -> Option<Special> {
         let speed = Some(speed.parse().ok()?);
         return Some(Special::TimeWarp { speed });
     }
-    let is_interval = ["SEC", "MIN", "HOUR"]
-        .iter()
-        .any(|unit| rate.ends_with(unit));
-    is_interval.then_some(Special::TimeLapse)
+    if let Some(interval) = rate.strip_suffix("SEC") {
+        let pace = parse_pace(interval, frame_rate);
+        return Some(Special::TimeLapse { pace });
+    }
+    let is_interval = ["MIN", "HOUR"].iter().any(|unit| rate.ends_with(unit));
+    is_interval.then_some(Special::TimeLapse { pace: None })
+}
+
+/// Reads a number of photos and the seconds they take, as in `2_1`.
+fn parse_pace(interval: &str, frame_rate: Option<f64>) -> Option<Pace> {
+    let (photos, seconds) = interval.split_once('_')?;
+    let (photos, seconds): (u32, u32) = (photos.parse().ok()?, seconds.parse().ok()?);
+    if photos == 0 || seconds == 0 {
+        return None;
+    }
+    let photos_per_second = f64::from(photos) / f64::from(seconds);
+    Some(Pace {
+        photos_per_second,
+        speed: frame_rate? / photos_per_second,
+    })
 }
 
 /// Finds out what is special about each of the videos among `files`, which are in `folder`, and saves it. Calls
@@ -128,26 +179,49 @@ mod tests {
 
     #[test]
     fn reads_the_rates_of_a_gopro() {
+        let parse = |rate| parse_rate(rate, Some(30.0));
         let warp = |speed| Some(Special::TimeWarp { speed });
-        assert_eq!(parse_rate("AUTO"), warp(None));
-        assert_eq!(parse_rate("15X"), warp(Some(15)));
-        for interval in ["0_5SEC", "2_1SEC"] {
-            assert_eq!(parse_rate(interval), Some(Special::TimeLapse));
+        assert_eq!(parse("AUTO"), warp(None));
+        assert_eq!(parse("15X"), warp(Some(15)));
+        let pace = Pace {
+            photos_per_second: 2.0,
+            speed: 15.0,
+        };
+        let lapse = |pace| Some(Special::TimeLapse { pace });
+        assert_eq!(parse("2_1SEC"), lapse(Some(pace)));
+        for unclear in ["0_5SEC", "5SEC", "1MIN"] {
+            assert_eq!(parse(unclear), lapse(None), "{unclear}");
         }
         for other in ["OFF", "", "X", "something new"] {
-            assert_eq!(parse_rate(other), None, "{other}");
+            assert_eq!(parse(other), None, "{other}");
         }
     }
 
     #[test]
     fn a_video_can_be_special_in_several_ways() {
         let frame_rate = 119.88;
-        assert_eq!(
-            identify(Some(frame_rate), Some("OFF"), Some("gpmd")),
-            [Special::SlowMotion { frame_rate }, Special::Telemetry]
-        );
-        assert_eq!(identify(Some(59.94), None, Some("mebx")), []);
-        assert_eq!(identify(None, None, None), []);
+        let traits = Traits {
+            frame_rate: Some(frame_rate),
+            rate: Some("OFF"),
+            media_type: Some(36.0),
+            data_format: Some("gpmd"),
+        };
+        let slow = |is_burst| Special::SlowMotion {
+            frame_rate,
+            is_burst,
+        };
+        assert_eq!(identify(traits), [slow(true), Special::Telemetry]);
+        let other_camera = Traits {
+            frame_rate: Some(frame_rate),
+            ..Traits::default()
+        };
+        assert_eq!(identify(other_camera), [slow(false)]);
+        let ordinary = Traits {
+            frame_rate: Some(59.94),
+            data_format: Some("mebx"),
+            ..Traits::default()
+        };
+        assert_eq!(identify(ordinary), []);
     }
 
     #[test]
@@ -183,7 +257,10 @@ mod tests {
             (path("damaged.mp4"), vec![]),
             (
                 path("fast.mp4"),
-                vec![Special::SlowMotion { frame_rate: 120.0 }],
+                vec![Special::SlowMotion {
+                    frame_rate: 120.0,
+                    is_burst: false,
+                }],
             ),
             (path("plain.mp4"), vec![]),
         ];

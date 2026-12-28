@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     exiftool::{Exiftool, ExiftoolError},
     preview::{self, PreviewError},
-    special::{self, Special},
+    special::{self, Special, Traits},
 };
 
 /// Why the metadata of a file can't be read.
@@ -75,7 +75,7 @@ pub struct Location {
 }
 
 /// What to ask for. A `#` gives the bare number, rather than text for people to read.
-const TAGS: [&str; 18] = [
+const TAGS: [&str; 20] = [
     "-Make",
     "-Model",
     "-LensModel",
@@ -94,6 +94,9 @@ const TAGS: [&str; 18] = [
     "-MIMEType",
     "-Rate",
     "-MetaFormat",
+    // Without this, `exiftool` keeps quiet about tags that it has no name for, such as the next one.
+    "-u",
+    "-GoPro_MTYP",
 ];
 
 /// Reads the metadata of a file.
@@ -125,7 +128,14 @@ pub(crate) fn have_position(files: &[&Path]) -> Result<HashMap<String, bool>, Me
 
 /// Finds out what is special about these videos, in one go. Any that can't be opened are left out.
 pub(crate) fn specials(videos: &[&Path]) -> Result<HashMap<String, Vec<Special>>, MetadataError> {
-    let tags = ["-MIMEType", "-VideoFrameRate#", "-Rate", "-MetaFormat"];
+    let tags = [
+        "-u",
+        "-MIMEType",
+        "-VideoFrameRate#",
+        "-Rate",
+        "-GoPro_MTYP",
+        "-MetaFormat",
+    ];
     let files = read_together(videos, &tags)?;
     Ok(files
         .iter()
@@ -251,11 +261,12 @@ impl Tags {
         if !self.text("MIMEType").is_some_and(is_video) {
             return Vec::new();
         }
-        special::identify(
-            self.positive("VideoFrameRate"),
-            self.text("Rate").as_deref(),
-            self.text("MetaFormat").as_deref(),
-        )
+        special::identify(Traits {
+            frame_rate: self.positive("VideoFrameRate"),
+            rate: self.text("Rate").as_deref(),
+            media_type: self.number("GoPro_MTYP"),
+            data_format: self.text("MetaFormat").as_deref(),
+        })
     }
 
     /// Photos have the first of these, iPhone videos the second, and other videos the last.
