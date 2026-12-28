@@ -5,6 +5,7 @@ mod import;
 mod output;
 mod server;
 mod sync;
+mod telemetry;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -56,6 +57,22 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Show what a GoPro's sensors recorded during a video, and save where it was.
+    ///
+    /// All chapters of a long recording are read together, whichever of them is given. Existing files are not replaced.
+    Telemetry {
+        /// The video, straight from the camera.
+        video: PathBuf,
+        /// Save the track as GPX, for maps and for adding locations to photos.
+        #[arg(long, value_name = "FILE")]
+        gpx: Option<PathBuf>,
+        /// Save all GPS points as CSV, for spreadsheets, including those where the camera wasn't sure where it was.
+        #[arg(long, value_name = "FILE")]
+        csv: Option<PathBuf>,
+        /// Save the track as GeoJSON, for maps.
+        #[arg(long, value_name = "FILE")]
+        geojson: Option<PathBuf>,
+    },
     /// Set up the Immich servers to use.
     #[command(subcommand)]
     Server(ServerCommand),
@@ -102,6 +119,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         }) => {
             let summary = sync::run(folder, server.as_ref(), verbose).await?;
             Ok(exit_code(summary.failed))
+        }
+        Some(Command::Telemetry {
+            video,
+            gpx,
+            csv,
+            geojson,
+        }) => {
+            telemetry::run(&video, gpx.as_deref(), csv.as_deref(), geojson.as_deref())?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Command::Server(command)) => {
             match command {
