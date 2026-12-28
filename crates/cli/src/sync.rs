@@ -76,6 +76,7 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 checked += 1;
                 output.progress_at("Checking", checked);
             }
+            SyncEvent::Checked { to_upload } => output.left(to_upload),
             SyncEvent::Uploading { .. } => output.progress("Uploading"),
             SyncEvent::Retrying { path, wait, reason } => {
                 output.detail(format_args!(

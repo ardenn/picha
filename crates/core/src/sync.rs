@@ -1,7 +1,7 @@
 //! Uploading everything new in a folder.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io, panic,
     path::{Path, PathBuf},
     time::Duration,
@@ -38,6 +38,10 @@ pub enum SyncEvent {
     /// A file is about to be read to work out its checksum.
     Hashing {
         path: PathBuf,
+    },
+    /// Every file has been checked. Those that need no upload have been skipped, and this many are left.
+    Checked {
+        to_upload: usize,
     },
     /// Sent again for each new attempt.
     Uploading {
@@ -233,22 +237,32 @@ async fn sync_with_retry_delays(
         Unlocated::Upload => HashSet::new(),
     };
 
+    let mut to_upload = Vec::new();
     for (file, checksum) in hashed {
+        let reason = if existing.contains_key(&checksum) {
+            SkipReason::AlreadyInImmich
+        } else if held_back.contains(&file.path) {
+            SkipReason::NoLocation
+        } else {
+            to_upload.push((file, checksum));
+            continue;
+        };
+        let path = file.path;
+        progress.report(SyncEvent::Skipped { path, reason }).await;
+    }
+    let event = SyncEvent::Checked {
+        to_upload: to_upload.len(),
+    };
+    progress.report(event).await;
+
+    for (file, checksum) in to_upload {
         if progress.should_stop() {
             break;
-        }
-        if held_back.contains(&file.path) {
-            let event = SyncEvent::Skipped {
-                path: file.path,
-                reason: SkipReason::NoLocation,
-            };
-            progress.report(event).await;
-            continue;
         }
         let outcome = tokio::select! {
             // Checked first, as an upload that has just finished should still be counted.
             biased;
-            outcome = sync_file(client, &file, checksum, &existing, retry_delays, &mut progress) => {
+            outcome = sync_file(client, &file, checksum, retry_delays, &mut progress) => {
                 outcome?
             }
             () = cancel.cancelled() => {
@@ -280,6 +294,7 @@ impl Progress<'_> {
             SyncEvent::Failed { .. } => self.summary.failed += 1,
             SyncEvent::Found { .. }
             | SyncEvent::Hashing { .. }
+            | SyncEvent::Checked { .. }
             | SyncEvent::Uploading { .. }
             | SyncEvent::Retrying { .. } => {}
         }
@@ -388,7 +403,7 @@ async fn find_unlocated(
     Ok(unlocated)
 }
 
-/// Uploads a file if Immich doesn't have it yet, and returns the event that says how it went.
+/// Uploads a file, and returns the event that says how it went.
 ///
 /// # Errors
 ///
@@ -397,19 +412,10 @@ async fn sync_file(
     client: &Client,
     file: &MediaFile,
     checksum: Checksum,
-    existing: &HashMap<Checksum, String>,
     retry_delays: &[Duration],
     progress: &mut Progress<'_>,
 ) -> Result<SyncEvent, SyncError> {
     let path = file.path.clone();
-    let already_in_immich = SyncEvent::Skipped {
-        path: path.clone(),
-        reason: SkipReason::AlreadyInImmich,
-    };
-    if existing.contains_key(&checksum) {
-        return Ok(already_in_immich);
-    }
-
     match upload_with_retries(client, file, checksum, retry_delays, progress).await {
         Ok(upload) => {
             let Records { database, server } = &progress.records;
@@ -417,7 +423,10 @@ async fn sync_file(
             Ok(match upload.status {
                 UploadStatus::Created => SyncEvent::Uploaded { path },
                 // Happens when the folder holds two copies of the same new file.
-                UploadStatus::Duplicate => already_in_immich,
+                UploadStatus::Duplicate => SyncEvent::Skipped {
+                    path,
+                    reason: SkipReason::AlreadyInImmich,
+                },
             })
         }
         Err(error) => {
@@ -595,6 +604,7 @@ mod tests {
         let name = |path: &Path| path.file_name().unwrap().display().to_string();
         match event {
             SyncEvent::Found { files } => format!("found {files}"),
+            SyncEvent::Checked { to_upload } => format!("{to_upload} to upload"),
             SyncEvent::Hashing { path } => format!("hashing {}", name(path)),
             SyncEvent::Uploading { path } => format!("uploading {}", name(path)),
             SyncEvent::Retrying { path, reason, .. } => {
@@ -624,9 +634,10 @@ mod tests {
                 "found 2",
                 "hashing new.jpg",
                 "hashing old.jpg",
+                "skipped old.jpg: AlreadyInImmich",
+                "1 to upload",
                 "uploading new.jpg",
                 "uploaded new.jpg",
-                "skipped old.jpg: AlreadyInImmich",
             ]
         );
         let expected = Summary {
@@ -680,7 +691,7 @@ mod tests {
         let (summary, events) = run(&server, &folder).await;
 
         assert_eq!(
-            events[3..],
+            events[4..],
             [
                 "uploading a.jpg",
                 "failed a.jpg",
@@ -706,7 +717,7 @@ mod tests {
 
         let retrying = "retrying a.jpg: the server refused the request (503 Service Unavailable): no reason given";
         assert_eq!(
-            events[2..],
+            events[3..],
             [
                 "uploading a.jpg",
                 retrying,

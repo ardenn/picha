@@ -76,6 +76,12 @@ impl<O: Write, E: Write> Output<O, E> {
         self.finished = 0;
     }
 
+    /// Counts from the start again, with only the files that are left.
+    pub fn left(&mut self, files: usize) {
+        self.files = files;
+        self.finished = 0;
+    }
+
     pub fn file_finished(&mut self) {
         self.finished += 1;
     }

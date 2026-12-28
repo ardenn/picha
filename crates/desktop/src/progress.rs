@@ -11,11 +11,21 @@ use picha_core::{
 /// The status of a job that has only just started.
 pub const FIRST_STATUS: &str = "Looking for files…";
 
+/// Files are read once to check them, and again to copy them.
+const IMPORT_CHECK_SHARE: f64 = 0.5;
+/// Most files were checked by an earlier sync, and an upload takes far longer than a check.
+const SYNC_CHECK_SHARE: f64 = 0.1;
+
 /// How far a job has got, built up from its events.
 #[derive(Debug, Default)]
 pub struct Progress {
-    files: usize,
+    /// How many files are looked at first.
+    to_check: usize,
     checked: usize,
+    /// How much of the bar is for that, from 0 to 1.
+    check_share: f64,
+    /// How many files there are to import or upload, and so the total. Until they have been checked, this is all of them.
+    files: usize,
     /// Files of the total that have been dealt with, however they ended.
     processed: usize,
     /// Imported or uploaded.
@@ -23,6 +33,8 @@ pub struct Progress {
     skipped: usize,
     /// Files of the total that failed. `failures` also has those from the scan.
     failed: usize,
+    /// Whether a sync has got past checking files.
+    is_uploading: bool,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
@@ -103,11 +115,17 @@ impl Progress {
 
     pub fn apply_sync(&mut self, event: SyncEvent) {
         match event {
-            SyncEvent::Found { files } => self.found(files),
+            SyncEvent::Found { files } => self.found(files, SYNC_CHECK_SHARE),
             SyncEvent::Hashing { path } => {
                 self.checked += 1;
                 self.status = format!("Checking {} of {}", self.checked, self.files);
                 self.file = name(&path);
+            }
+            SyncEvent::Checked { to_upload } => {
+                // Those that couldn't be read stay part of the total.
+                self.files = to_upload + self.failed;
+                self.processed = self.failed;
+                self.is_uploading = true;
             }
             SyncEvent::Uploading { path } => {
                 self.status = format!("Uploading {} of {}", self.processed + 1, self.files);
@@ -125,7 +143,8 @@ impl Progress {
                 ..
             } => {
                 self.skipped += 1;
-                self.processed += 1;
+                // Before that, they aren't part of the total.
+                self.processed += usize::from(self.is_uploading);
             }
             SyncEvent::Failed { error } => self.failed(Failure::new(error.path().map(name), error)),
             // Not part of the total.
@@ -138,7 +157,7 @@ impl Progress {
 
     pub fn apply_import(&mut self, event: ImportEvent) {
         match event {
-            ImportEvent::Found { files } => self.found(files),
+            ImportEvent::Found { files } => self.found(files, IMPORT_CHECK_SHARE),
             ImportEvent::Hashing { path } => {
                 self.checked += 1;
                 self.importing(&path);
@@ -167,8 +186,10 @@ impl Progress {
         }
     }
 
-    fn found(&mut self, files: usize) {
+    fn found(&mut self, files: usize, check_share: f64) {
+        self.to_check = files;
         self.files = files;
+        self.check_share = check_share;
         self.status = format!("Found {files} files");
     }
 
@@ -210,19 +231,33 @@ impl Progress {
 
     /// The fraction as a whole percentage, rounded down.
     pub fn percent(&self) -> u8 {
-        let percent = ((self.checked + self.processed) * 100).checked_div(self.files * 2);
-        percent.map_or(0, |percent| u8::try_from(percent).unwrap_or(100))
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "between 0 and 100"
+        )]
+        let percent = (self.fraction() * 100.0) as u8;
+        percent
     }
 
-    /// From 0 to 1. Checking a file and dealing with it afterwards each count as half.
+    /// From 0 to 1. Checking the files is the first part, and dealing with them the rest.
     pub fn fraction(&self) -> f64 {
-        if self.files == 0 {
+        if self.to_check == 0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "a rough value is enough")]
-        let fraction = (self.checked + self.processed) as f64 / (self.files * 2) as f64;
-        fraction
+        self.check_share * ratio(self.checked, self.to_check)
+            + (1.0 - self.check_share) * ratio(self.processed, self.files)
     }
+}
+
+/// How much of `total` is done, from 0 to 1.
+fn ratio(done: usize, total: usize) -> f64 {
+    if total == 0 {
+        return 1.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "a rough value is enough")]
+    let ratio = done as f64 / total as f64;
+    ratio.min(1.0)
 }
 
 fn name(path: &Path) -> String {
@@ -271,41 +306,69 @@ mod tests {
     }
 
     #[test]
-    fn advances_when_a_file_is_checked_and_when_it_is_uploaded() {
+    fn counts_only_the_files_to_upload() {
+        let skipped = SyncEvent::Skipped {
+            path: path(),
+            reason: sync::SkipReason::AlreadyInImmich,
+        };
         let mut progress = after([
-            SyncEvent::Found { files: 2 },
+            SyncEvent::Found { files: 4 },
+            SyncEvent::Hashing { path: path() },
             SyncEvent::Hashing { path: path() },
         ]);
-        assert_eq!(progress.status, "Checking 1 of 2");
-        assert_fraction(&progress, 0.25);
+        assert_eq!(progress.status, "Checking 2 of 4");
+        assert_fraction(&progress, 0.05);
 
         progress.apply_sync(SyncEvent::Hashing { path: path() });
+        progress.apply_sync(SyncEvent::Hashing { path: path() });
+        progress.apply_sync(skipped);
+        progress.apply_sync(SyncEvent::Skipped {
+            path: path(),
+            reason: sync::SkipReason::NoLocation,
+        });
+        assert!(!progress.has_results());
+        progress.apply_sync(SyncEvent::Checked { to_upload: 2 });
         progress.apply_sync(SyncEvent::Uploading { path: path() });
         assert_eq!(progress.status, "Uploading 1 of 2");
         assert_eq!(progress.file, "a.jpg");
-        assert_fraction(&progress, 0.5);
+        assert_fraction(&progress, 0.1);
 
         progress.apply_sync(SyncEvent::Uploaded { path: path() });
-        assert_fraction(&progress, 0.75);
+        assert_fraction(&progress, 0.55);
+        assert_eq!(progress.percent(), 55);
+        assert_eq!(progress.done_of_total(), "1 of 2");
+        assert_eq!(progress.skipped(), 2);
     }
 
     #[test]
-    fn sidecars_count_as_skipped_without_moving_the_bar_in_a_sync() {
-        let skipped = |reason| SyncEvent::Skipped {
-            path: path(),
-            reason,
-        };
-        let mut progress = after([
+    fn having_nothing_to_upload_completes_the_bar() {
+        let progress = after([
             SyncEvent::Found { files: 1 },
-            skipped(sync::SkipReason::Sidecar),
+            SyncEvent::Skipped {
+                path: path(),
+                reason: sync::SkipReason::Sidecar,
+            },
+            SyncEvent::Hashing { path: path() },
+            SyncEvent::Skipped {
+                path: path(),
+                reason: sync::SkipReason::AlreadyInImmich,
+            },
+            SyncEvent::Checked { to_upload: 0 },
         ]);
-        assert_fraction(&progress, 0.0);
-        progress.apply_sync(SyncEvent::Hashing { path: path() });
-        progress.apply_sync(skipped(sync::SkipReason::AlreadyInImmich));
         assert_fraction(&progress, 1.0);
         assert_eq!(progress.outcome("uploaded"), "0 uploaded");
-        assert_eq!(progress.done_of_total(), "1 of 1");
         assert_eq!(progress.skipped(), 2);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_stays_in_the_total() {
+        let mut progress = after([
+            SyncEvent::Found { files: 3 },
+            failed(),
+            SyncEvent::Checked { to_upload: 1 },
+        ]);
+        progress.apply_sync(SyncEvent::Uploaded { path: path() });
+        assert_eq!(progress.done_of_total(), "1 of 2");
     }
 
     #[test]
