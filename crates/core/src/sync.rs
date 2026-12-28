@@ -107,6 +107,8 @@ pub enum SkipReason {
     /// It is a photo without a location, and those are held back.
     NoLocation,
     Withheld(Withheld),
+    /// Immich has another version of it.
+    Matched,
 }
 
 /// What to do with new photos that have no location. Immich can't show those on its map.
@@ -305,6 +307,12 @@ async fn sync_with_retry_delays(
     let Records { database, server } = &progress.records;
     database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
+    let mut matched = HashSet::new();
+    for (_, checksum) in &hashed {
+        if !existing.contains_key(checksum) && database.is_matched(server, checksum)? {
+            matched.insert(*checksum);
+        }
+    }
     let mut withheld = HashMap::new();
     if options.only.is_none() {
         for (file, checksum) in &hashed {
@@ -320,6 +328,7 @@ async fn sync_with_retry_delays(
         Unlocated::HoldBack => {
             let new = hashed
                 .iter()
+                .filter(|(_, checksum)| !matched.contains(checksum))
                 .filter(|(file, checksum)| {
                     !existing.contains_key(checksum) && !withheld.contains_key(&file.path)
                 })
@@ -335,6 +344,8 @@ async fn sync_with_retry_delays(
     for (file, checksum) in hashed {
         let reason = if existing.contains_key(&checksum) {
             SkipReason::AlreadyInImmich
+        } else if matched.contains(&checksum) {
+            SkipReason::Matched
         } else if let Some(reason) = withheld.get(&file.path) {
             SkipReason::Withheld(*reason)
         } else if held_back.contains(&file.path) {
@@ -475,6 +486,7 @@ impl Progress<'_> {
                     SkipReason::Withheld(Withheld::Changed) => self.summary.changed += 1,
                     SkipReason::Withheld(Withheld::PassedOver)
                     | SkipReason::AlreadyInImmich
+                    | SkipReason::Matched
                     | SkipReason::Sidecar => {}
                 }
             }
@@ -1160,6 +1172,38 @@ mod tests {
 
         let picked = vec![changed, folder.path().join("deleted.jpg")];
         assert_eq!(run(Some(picked)).await.uploaded, 2);
+    }
+
+    #[tokio::test]
+    async fn leaves_out_what_a_comparison_found() {
+        let folder = folder_with(&[("matched.jpg", "1"), ("new.jpg", "2"), ("passed.jpg", "3")]);
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().join("state.db");
+        let checksum = |name| hash_file(&folder.path().join(name)).unwrap();
+        let (matched, passed) = (checksum("matched.jpg"), checksum("passed.jpg"));
+        let run = async || {
+            let Records { database, server } = records_at(&state);
+            let mock = server_with(&[]).await;
+            answer_upload(&mock, "", uploaded_as("created")).await;
+            let (sender, _receiver) = mpsc::channel(100);
+            let options = one_at_a_time(Unlocated::Upload);
+            let records = Records { database, server };
+            let controls = Controls::none();
+            let client = client(&mock.uri());
+            sync(&client, records, folder.path(), &options, controls, sender)
+                .await
+                .unwrap()
+                .uploaded
+        };
+        let Records { database, server } = records_at(&state);
+        database.record_match(&server, &matched, "1").unwrap();
+        database.record_passed_over(&passed).unwrap();
+        assert_eq!(run().await, 1);
+
+        database.reject_match(&matched).unwrap();
+        database.forget_passed_over(&passed).unwrap();
+        // This server has nothing, so the new photo counts as deleted there.
+        assert_eq!(run().await, 2);
     }
 
     #[tokio::test]

@@ -93,6 +93,7 @@ impl SourceFiles {
         Some(Selected {
             file: row.file.clone(),
             is_done: row.marks.is_done.clone(),
+            is_matched: row.marks.is_matched.clone(),
             withheld: row.marks.withheld.clone(),
         })
     }
@@ -114,6 +115,11 @@ impl SourceFiles {
     /// How many files haven't been imported.
     pub fn new_files(&self) -> usize {
         self.files.new_files()
+    }
+
+    /// How many files weren't copied, as Immich has another version of them.
+    pub fn uncopied_files(&self) -> usize {
+        self.files.matched_files()
     }
 
     pub fn filter(&self) -> Filter {
@@ -145,6 +151,7 @@ impl SourceFiles {
         let listed = listed.into_iter().map(|listed| Listed {
             file: listed.file,
             is_done: listed.is_imported,
+            is_matched: listed.is_uncopied,
             // Only matters once it is in the library.
             is_unlocated: false,
             withheld: None,

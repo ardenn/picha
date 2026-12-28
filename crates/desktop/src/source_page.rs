@@ -19,7 +19,7 @@ use crate::{
     file_set::Filter,
     progress::Activity,
     source_files::SourceFiles,
-    sources::SourceRow,
+    sources::{self, SourceRow},
     specials::{self, Labelled},
     toast, viewer,
 };
@@ -80,6 +80,8 @@ pub enum Input {
     Import(After),
     /// Look for files that are in Immich already.
     Compare,
+    /// What the selected file was matched with in Immich is another photo.
+    RejectMatch,
 }
 
 /// What to do once an import has ended.
@@ -96,6 +98,8 @@ pub enum Output {
     Import(Source, After),
     /// Show which of the new files in this source are in Immich already.
     Compare(Source),
+    /// Files in the sources may be new again.
+    Changed,
     /// Stop the import that is running.
     Cancel,
     /// Show the new files in the library.
@@ -113,6 +117,8 @@ pub enum CommandOutput {
     },
     /// What to write on these videos.
     Labelled(Labelled),
+    /// The records about a file were changed, or not.
+    Overridden(Result<(), DatabaseError>),
 }
 
 #[relm4::component(pub)]
@@ -298,7 +304,8 @@ impl Component for SourcePage {
 
     /// Runs at the end of each update of the widgets.
     fn post_view() {
-        model.compare.set_enabled(model.can_import());
+        let can_compare = model.can_import() || model.can_copy_matches();
+        model.compare.set_enabled(can_compare);
     }
 
     fn init(
@@ -318,12 +325,14 @@ impl Component for SourcePage {
         let labels = Labels {
             title: "Library",
             done: "Imported",
+            matched: "Not imported, as Immich has another version",
             not_done: "Not imported yet",
             can_edit: false,
         };
         let details = Details::builder().launch((labels, exiftool)).forward(
             sender.input_sender(),
             |output| match output {
+                details::Output::RejectMatch => Input::RejectMatch,
                 details::Output::View => Input::ViewSelected,
                 details::Output::ViewMap => Input::ViewMap,
                 // It has no buttons for the others.
@@ -331,6 +340,7 @@ impl Component for SourcePage {
                 | details::Output::ShiftTime
                 | details::Output::Geotag
                 | details::Output::Upload
+                | details::Output::IncludeInUploads
                 | details::Output::Trash => Input::Unselect,
             },
         );
@@ -422,6 +432,7 @@ impl Component for SourcePage {
                     let _ = sender.output(Output::Import(row.source.clone(), after));
                 }
             }
+            Input::RejectMatch => self.reject_match(&sender),
             Input::Compare => {
                 if let Some(row) = &self.row {
                     // Only fails if the window has been closed.
@@ -443,6 +454,16 @@ impl Component for SourcePage {
                 for (path, label) in labelled {
                     self.files.set_label(&path, label);
                 }
+                return;
+            }
+            CommandOutput::Overridden(Ok(())) => {
+                self.load(&sender);
+                // Only fails if the window has been closed.
+                let _ = sender.output(Output::Changed);
+                return;
+            }
+            CommandOutput::Overridden(Err(error)) => {
+                toast::show_error(error);
                 return;
             }
         };
@@ -470,6 +491,18 @@ impl Component for SourcePage {
 }
 
 impl SourcePage {
+    fn reject_match(&self, sender: &ComponentSender<Self>) {
+        let (Some(row), Some(selected)) = (&self.row, self.files.selected()) else {
+            return;
+        };
+        let folder = row.source.folder.clone();
+        sender.spawn_oneshot_command(move || {
+            let files = [selected.file];
+            let result = sources::override_records(&folder, &files, Database::reject_match);
+            CommandOutput::Overridden(result)
+        });
+    }
+
     /// Lists the files in the background, if the source is there.
     fn load(&self, sender: &ComponentSender<Self>) {
         let Some(row) = self.row.as_ref().filter(|row| row.is_available) else {
@@ -526,10 +559,16 @@ impl SourcePage {
     }
 
     fn can_import(&self) -> bool {
-        self.import_folder.is_some()
-            && self.is_available()
-            && self.activity == Activity::Idle
-            && self.files.new_files() > 0
+        self.is_ready() && self.files.new_files() > 0
+    }
+
+    /// Whether there are files that were left in the source, as Immich has another version of them.
+    fn can_copy_matches(&self) -> bool {
+        self.is_ready() && self.files.uncopied_files() > 0
+    }
+
+    fn is_ready(&self) -> bool {
+        self.import_folder.is_some() && self.is_available() && self.activity == Activity::Idle
     }
 
     fn import_label(&self) -> String {
@@ -574,7 +613,7 @@ impl SourcePage {
                 title: "Nothing Imported Yet",
                 text: "Files get here once you import them.",
             },
-            Filter::New | Filter::NoLocation | Filter::LeftOut | Filter::All => Message {
+            _ => Message {
                 icon: "object-select-symbolic",
                 title: "Nothing New to Import",
                 text: "Everything here has been imported.",

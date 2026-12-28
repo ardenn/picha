@@ -3,7 +3,7 @@
 pub(crate) mod plan;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{self, Path, PathBuf},
 };
@@ -12,6 +12,7 @@ use jiff::{Timestamp, ZonedDateTime};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    ServerId,
     copy::{CopyError, import_file},
     database::{Database, DatabaseError},
     hash::{Checksum, hash_file},
@@ -108,10 +109,20 @@ pub enum ImportError {
 /// What a comparison with Immich found out about the files of a source, by their paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compared {
-    /// Not to be copied, but remembered as imported.
-    pub in_immich: HashSet<PathBuf>,
+    /// What the server with this ID calls its versions of files. They count as imported, but aren't copied.
+    pub matches: Option<(ServerId, HashMap<PathBuf, String>)>,
+    /// Files to copy although they are in `matches`, or were in an earlier comparison.
+    pub copies: HashSet<PathBuf>,
     /// To be imported, but not uploaded by themselves.
     pub passed_over: HashSet<PathBuf>,
+}
+
+impl Compared {
+    /// Whether a file isn't copied, as Immich has it.
+    fn leaves(&self, path: &Path) -> bool {
+        let is_match = |(_, asset_ids): &(_, HashMap<PathBuf, _>)| asset_ids.contains_key(path);
+        self.matches.as_ref().is_some_and(is_match) && !self.copies.contains(path)
+    }
 }
 
 /// How many files ended each way.
@@ -246,16 +257,17 @@ fn run(
     };
 
     let files = find_files(&source, &mut progress);
-    let mut sets = skip_known(database, &source, group_into_sets(files), &mut progress)?;
-    let nothing = HashSet::new();
-    let in_immich = match mode {
-        Mode::Import(compared) => &compared.in_immich,
+    let nothing = Compared::default();
+    let compared = match mode {
+        Mode::Import(compared) => compared,
         Mode::Preview => &nothing,
     };
+    let sets = group_into_sets(files);
+    let mut sets = skip_known(database, &source, sets, compared, &mut progress)?;
     // `false` comes first.
     sets.sort_by_key(|(_, set)| {
         set.iter()
-            .all(|file| file.kind == MediaKind::Sidecar || in_immich.contains(&file.path))
+            .all(|file| file.kind == MediaKind::Sidecar || compared.leaves(&file.path))
     });
     let mut checksums = HashSet::new();
     let mut names = HashSet::new();
@@ -267,7 +279,7 @@ fn run(
             database,
             &source,
             set,
-            in_immich,
+            compared,
             &mut checksums,
             &mut progress,
         )?;
@@ -383,6 +395,7 @@ fn skip_known(
     database: &Database,
     source: &Path,
     sets: BTreeMap<PathBuf, Vec<MediaFile>>,
+    compared: &Compared,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Result<Vec<(PathBuf, Vec<MediaFile>)>, DatabaseError> {
     let mut remaining = Vec::new();
@@ -391,7 +404,7 @@ fn skip_known(
         for file in set {
             let is_known = file.kind != MediaKind::Sidecar
                 && match database.saved_checksum(source, &file)? {
-                    Some(checksum) => database.is_imported(&checksum)?,
+                    Some(checksum) => is_done(database, compared, &file.path, &checksum)?,
                     None => false,
                 };
             if is_known {
@@ -419,8 +432,19 @@ fn skip_known(
     Ok(remaining)
 }
 
+/// Whether nothing is left to do for a file, as it was imported before.
+fn is_done(
+    database: &Database,
+    compared: &Compared,
+    path: &Path,
+    checksum: &Checksum,
+) -> Result<bool, DatabaseError> {
+    let is_to_be_copied = compared.copies.contains(path) && database.is_uncopied(checksum)?;
+    Ok(!is_to_be_copied && database.is_imported(checksum)?)
+}
+
 /// Leaves out the files of a set that were imported before, or that are the same as one checked earlier in this import.
-/// `checksums` holds those of every file checked so far. Those of the files `in_immich` are saved as imported.
+/// `checksums` holds those of every file checked so far.
 ///
 /// Sidecars are kept if any other file in the set is. Their own contents don't matter, because the sidecars of two
 /// photos can be identical.
@@ -428,7 +452,7 @@ fn keep_new(
     database: &Database,
     source: &Path,
     set: Vec<MediaFile>,
-    in_immich: &HashSet<PathBuf>,
+    compared: &Compared,
     checksums: &mut HashSet<Checksum>,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> Result<Vec<PathBuf>, DatabaseError> {
@@ -456,15 +480,22 @@ fn keep_new(
         if !checksums.insert(checksum) {
             let reason = SkipReason::Duplicate;
             progress.report(ImportEvent::Skipped { path, reason });
-        } else if database.is_imported(&checksum)? {
+        } else if is_done(database, compared, &path, &checksum)? {
             let reason = SkipReason::AlreadyImported;
             progress.report(ImportEvent::Skipped { path, reason });
-        } else if in_immich.contains(&path) {
-            database.record_in_immich(&checksum, &path, Timestamp::now())?;
-            let reason = SkipReason::InImmich;
-            progress.report(ImportEvent::Skipped { path, reason });
         } else {
-            new.push(path);
+            if let Some((server, asset_ids)) = &compared.matches
+                && let Some(asset_id) = asset_ids.get(&path)
+            {
+                database.record_match(server, &checksum, asset_id)?;
+            }
+            if compared.leaves(&path) {
+                database.record_uncopied(&checksum, &path, Timestamp::now())?;
+                let reason = SkipReason::InImmich;
+                progress.report(ImportEvent::Skipped { path, reason });
+            } else {
+                new.push(path);
+            }
         }
     }
 
@@ -718,30 +749,36 @@ mod tests {
             ("b.jpg", "b"),
             ("c.jpg", "c"),
         ]);
-        let paths = |name| HashSet::from([setup.card().join(name)]);
-        let compared = Compared {
-            in_immich: paths("a.jpg"),
-            passed_over: paths("b.jpg"),
-        };
+        let path = |name| setup.card().join(name);
+        let server: ServerId = "home".parse().unwrap();
         let mut skipped = Vec::new();
-        let summary = import_compared(
-            &compared,
-            &setup.database,
-            &setup.card(),
-            &setup.photos(),
-            &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
-            &CancellationToken::new(),
-            |event| {
-                if let ImportEvent::Skipped { reason, .. } = event {
-                    skipped.push(reason);
-                }
-            },
-        )
-        .unwrap();
-        assert_eq!((summary.imported, summary.skipped), (2, 2));
+        let mut import = |compared: &Compared| {
+            skipped.clear();
+            let summary = import_compared(
+                compared,
+                &setup.database,
+                &setup.card(),
+                &setup.photos(),
+                &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
+                &CancellationToken::new(),
+                |event| {
+                    if let ImportEvent::Skipped { reason, .. } = event {
+                        skipped.push(reason);
+                    }
+                },
+            )
+            .unwrap();
+            (summary.imported, skipped.clone())
+        };
+        let asset_ids = HashMap::from([(path("a.jpg"), "1".to_owned())]);
+        let (imported, skipped) = import(&Compared {
+            matches: Some((server.clone(), asset_ids)),
+            passed_over: HashSet::from([path("b.jpg")]),
+            copies: HashSet::new(),
+        });
+        assert_eq!(imported, 2);
         assert_eq!(skipped, [SkipReason::InImmich, SkipReason::SidecarAlone]);
 
-        let server = "home".parse().unwrap();
         let withheld: Vec<_> = scan(&setup.photos())
             .map(|file| {
                 let file = file.unwrap();
@@ -758,9 +795,43 @@ mod tests {
             withheld.iter().flatten().collect::<Vec<_>>(),
             [&Withheld::PassedOver]
         );
-        // Without a comparison this time.
+
+        let a = hash_file(&path("a.jpg")).unwrap();
+        assert!(setup.database.is_matched(&server, &a).unwrap());
+        assert!(setup.database.is_uncopied(&a).unwrap());
+        assert_eq!(import(&Compared::default()).0, 0);
+        // The user wants the photo in the library after all, with its sidecar.
+        let copies = Compared {
+            copies: HashSet::from([path("a.jpg"), path("b.jpg")]),
+            ..Compared::default()
+        };
+        assert_eq!(import(&copies).0, 2);
+        assert!(!setup.database.is_uncopied(&a).unwrap());
+        assert!(setup.database.is_matched(&server, &a).unwrap());
+        assert_eq!(import(&copies).0, 0);
+    }
+
+    #[test]
+    fn a_rejected_match_is_new_again() {
+        let setup = Setup::new(&[("a.jpg", "a")]);
+        let path = setup.card().join("a.jpg");
+        let checksum = hash_file(&path).unwrap();
+        let (database, server) = (&setup.database, "home".parse().unwrap());
+        database.record_match(&server, &checksum, "1").unwrap();
+        database
+            .record_uncopied(&checksum, &path, Timestamp::now())
+            .unwrap();
+        assert!(database.is_on_any_server(&checksum).unwrap());
+
+        database.reject_match(&checksum).unwrap();
+        assert!(database.is_match_rejected(&checksum).unwrap());
+        assert!(!database.is_matched(&server, &checksum).unwrap());
+        assert!(!database.is_on_any_server(&checksum).unwrap());
         let (summary, _) = setup.import("2026-10-12");
-        assert_eq!(summary.imported, 0);
+        assert_eq!(summary.imported, 1);
+        // It has been copied by now, so that is remembered.
+        database.reject_match(&checksum).unwrap();
+        assert!(database.is_imported(&checksum).unwrap());
     }
 
     #[test]

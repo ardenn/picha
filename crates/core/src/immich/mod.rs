@@ -75,6 +75,7 @@ pub enum UploadStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
+    pub id: String,
     #[serde(rename = "originalFileName")]
     pub name: String,
     /// The time in the place it was taken, which the server writes as if it were UTC.

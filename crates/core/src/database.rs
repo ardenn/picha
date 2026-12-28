@@ -32,7 +32,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/4-specials.sql")),
     M::up(include_str!("migrations/5-times.sql")),
     M::up(include_str!("migrations/6-deleted-uploads.sql")),
-    M::up(include_str!("migrations/7-passed-over.sql")),
+    M::up(include_str!("migrations/7-comparisons.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -214,7 +214,7 @@ impl Database {
     }
 
     /// Remembers that a file was imported from `source_path`, and is now at `import_path` within the import folder. If
-    /// a file with the same contents was already imported, the first one is kept.
+    /// a file with the same contents was already copied, the first one is kept.
     ///
     /// # Errors
     ///
@@ -228,7 +228,9 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.connection.execute(
             "INSERT INTO imports (sha1, source_path, import_path, imported_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO UPDATE SET source_path = excluded.source_path, import_path = excluded.import_path,
+                 imported_at = excluded.imported_at
+             WHERE imports.import_path = ''",
             (
                 checksum,
                 // Approximate if a path isn't valid UTF-8. The checksum is what identifies the file.
@@ -240,19 +242,100 @@ impl Database {
         Ok(())
     }
 
-    /// Remembers a file that needs no import, as Immich has it already. It counts as imported from now on.
+    /// Remembers a file that wasn't copied, as Immich has it already. It counts as imported from now on.
     ///
     /// # Errors
     ///
     /// Returns an error if the database can't be changed.
-    pub fn record_in_immich(
+    pub fn record_uncopied(
         &self,
         checksum: &Checksum,
         source_path: &Path,
         recorded_at: Timestamp,
     ) -> Result<(), DatabaseError> {
-        // There is no copy in the import folder.
         self.record_import(checksum, source_path, Path::new(""), recorded_at)
+    }
+
+    /// Whether a file with these contents counts as imported without ever having been copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_uncopied(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT 1 FROM imports WHERE sha1 = ?1 AND import_path = ''")?;
+        Ok(statement.exists([checksum])?)
+    }
+
+    /// Remembers that `server` has another version of a file, which it calls `asset_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_match(
+        &self,
+        server: &ServerId,
+        checksum: &Checksum,
+        asset_id: &str,
+    ) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO matches (server, sha1, asset_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO UPDATE SET asset_id = excluded.asset_id, is_rejected = 0",
+            (server.to_string(), checksum, asset_id),
+        )?;
+        Ok(())
+    }
+
+    /// Whether `server` has another version of a file with these contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_matched(
+        &self,
+        server: &ServerId,
+        checksum: &Checksum,
+    ) -> Result<bool, DatabaseError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT 1 FROM matches WHERE server = ?1 AND sha1 = ?2 AND NOT is_rejected",
+        )?;
+        Ok(statement.exists((server.to_string(), checksum))?)
+    }
+
+    /// Remembers that what a file was matched with is another photo. It is new again, also in its source if it wasn't
+    /// copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed. Nothing is changed then.
+    pub fn reject_match(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+        // Undone if it is dropped before the commit.
+        let transaction = self.connection.unchecked_transaction()?;
+        let rejected = self.connection.execute(
+            "UPDATE matches SET is_rejected = 1 WHERE sha1 = ?1",
+            [checksum],
+        )?;
+        if rejected > 0 {
+            self.connection.execute(
+                "DELETE FROM imports WHERE sha1 = ?1 AND import_path = ''",
+                [checksum],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Whether the user said that a file isn't what it was matched with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_match_rejected(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT 1 FROM matches WHERE sha1 = ?1 AND is_rejected")?;
+        Ok(statement.exists([checksum])?)
     }
 
     /// Remembers that the user had left a file out of Immich before importing it, so that it isn't uploaded by itself.
@@ -265,6 +348,17 @@ impl Database {
             "INSERT INTO passed_over (sha1) VALUES (?1) ON CONFLICT DO NOTHING",
             [checksum],
         )?;
+        Ok(())
+    }
+
+    /// Lets a file be uploaded with the rest after all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn forget_passed_over(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+        self.connection
+            .execute("DELETE FROM passed_over WHERE sha1 = ?1", [checksum])?;
         Ok(())
     }
 
@@ -541,10 +635,12 @@ impl Database {
 
     /// Forgets everything about what `server` has, for a new server that gets the ID of an old one.
     pub(crate) fn forget_uploads(&self, server: &ServerId) -> Result<(), DatabaseError> {
-        self.connection.execute(
-            "DELETE FROM uploads WHERE server = ?1",
-            [server.to_string()],
-        )?;
+        for table in ["uploads", "matches"] {
+            self.connection.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1"),
+                [server.to_string()],
+            )?;
+        }
         Ok(())
     }
 
@@ -613,7 +709,7 @@ impl Database {
         Ok(statement.exists((server.to_string(), checksum))?)
     }
 
-    /// Whether any server had this file in `folder` at the last sync with it. `false` in the same cases as
+    /// Whether any server had this file in `folder` at the last sync with it, or has another version of it. `false` in the same cases as
     /// [`Self::is_uploaded`].
     ///
     /// # Errors
@@ -630,11 +726,12 @@ impl Database {
         }
     }
 
-    /// Whether any server had a file with these contents at the last sync with it.
+    /// Whether any server had a file with these contents at the last sync with it, or has another version of it.
     pub(crate) fn is_on_any_server(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT 1 FROM uploads WHERE sha1 = ?1 AND NOT is_deleted")?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT 1 FROM uploads WHERE sha1 = ?1 AND NOT is_deleted
+                 UNION ALL SELECT 1 FROM matches WHERE sha1 = ?1 AND NOT is_rejected",
+        )?;
         Ok(statement.exists([checksum])?)
     }
 

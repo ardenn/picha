@@ -7,7 +7,9 @@ use std::{
 };
 
 use adw::prelude::*;
+use anyhow::Context;
 use picha_core::{
+    ServerId,
     compare::{self, Comparison},
     database::{Database, Source},
     immich::Client,
@@ -33,9 +35,10 @@ pub struct Compare {
     /// Whether the user asked for the comparison itself, and not for an import.
     is_asked_for: bool,
     window: adw::ApplicationWindow,
+    server: Option<ServerId>,
     state: State,
-    /// Imports what is in Immich as well.
-    with_in_immich: bool,
+    /// Copies what is in Immich as well.
+    copies_matches: bool,
     /// Keeps what was passed over out of uploads.
     leaves_out: bool,
 }
@@ -44,7 +47,27 @@ enum State {
     /// This many files have been read, of so many.
     Looking(usize, usize),
     Failed(String),
-    Found(Comparison),
+    Found(Found),
+}
+
+/// What there is to ask about.
+#[derive(Debug, Default)]
+pub struct Found {
+    comparison: Comparison,
+    /// Files that an earlier comparison found in Immich, and that weren't copied.
+    known: Vec<MediaFile>,
+}
+
+impl Found {
+    /// The files that Immich has another version of.
+    fn matches(&self) -> impl Iterator<Item = &MediaFile> {
+        let matches = self.comparison.in_immich.iter().map(|one| &one.file);
+        matches.chain(&self.known)
+    }
+
+    fn match_count(&self) -> usize {
+        self.comparison.in_immich.len() + self.known.len()
+    }
 }
 
 pub struct Init {
@@ -52,20 +75,20 @@ pub struct Init {
     pub after: After,
     pub is_asked_for: bool,
     /// `None` if there is no connection to a server.
-    pub client: Option<Client>,
+    pub server: Option<(ServerId, Client)>,
     pub window: adw::ApplicationWindow,
 }
 
 #[derive(Debug)]
 pub enum Input {
-    WithInImmich(bool),
+    CopyMatches(bool),
     LeaveOut(bool),
     Import,
 }
 
 #[derive(Debug)]
 pub enum Output {
-    Import(Source, After, Compared),
+    Import(Source, After, Box<Compared>),
     /// The dialog was closed, with or without an import.
     Closed,
 }
@@ -75,7 +98,7 @@ pub enum CommandOutput {
     /// It is taking a while.
     Waited,
     Read(usize, usize),
-    Compared(anyhow::Result<Comparison>),
+    Compared(anyhow::Result<Found>),
 }
 
 #[relm4::component(pub)]
@@ -118,7 +141,7 @@ impl Component for Compare {
                         #[watch]
                         set_class_active: ("suggested-action", !matches!(model.state, State::Failed(_))),
                         #[watch]
-                        set_visible: !matches!(model.state, State::Looking(..)),
+                        set_visible: model.has_import(),
                         #[watch]
                         set_label: &model.import_label(),
                         connect_clicked => Input::Import,
@@ -157,16 +180,21 @@ impl Component for Compare {
                         // A titled list of rows, drawn as one rounded box.
                         add = &adw::PreferencesGroup {
                             #[watch]
-                            set_title: &format!("{} Already in Immich", model.found().in_immich.len()),
+                            set_title: &format!("{} Already in Immich", model.found().match_count()),
                             #[watch]
-                            set_description: Some(&in_immich_text(model.found().in_bin)),
+                            set_description: Some(&in_immich_text(model.found().comparison.in_bin)),
 
                             // A row with a switch.
                             adw::SwitchRow {
-                                set_title: "Import Them Again",
-                                set_active: model.with_in_immich,
+                                set_title: "Import Them Too",
+                                #[watch]
+                                set_subtitle: &format!(
+                                    "{} · they are shown as uploaded, and aren’t uploaded again",
+                                    size(model.found().matches()),
+                                ),
+                                set_active: model.copies_matches,
                                 connect_active_notify[sender] => move |row| {
-                                    sender.input(Input::WithInImmich(row.is_active()));
+                                    sender.input(Input::CopyMatches(row.is_active()));
                                 },
                             },
                             // A row that opens to show more below it.
@@ -178,9 +206,9 @@ impl Component for Compare {
 
                         add = &adw::PreferencesGroup {
                             #[watch]
-                            set_visible: !model.found().passed_over.is_empty(),
+                            set_visible: !model.found().comparison.passed_over.is_empty(),
                             #[watch]
-                            set_title: &format!("{} Not Uploaded Before", model.found().passed_over.len()),
+                            set_title: &format!("{} Passed Over", model.found().comparison.passed_over.len()),
                             set_description: Some(
                                 "These aren’t in Immich, but something from this source that was taken later is. You \
                                  probably chose not to upload them.",
@@ -202,7 +230,9 @@ impl Component for Compare {
 
                         add = &adw::PreferencesGroup {
                             #[watch]
-                            set_title: &format!("{} New", model.found().new.len()),
+                            set_visible: !model.found().comparison.new.is_empty(),
+                            #[watch]
+                            set_title: &format!("{} New", model.found().comparison.new.len()),
                             set_description: Some(
                                 "Files that were renamed, or whose time was corrected before their upload, count as \
                                  new. Picha can’t recognise those.",
@@ -224,8 +254,9 @@ impl Component for Compare {
             after: init.after,
             is_asked_for: init.is_asked_for,
             window: init.window,
+            server: init.server.as_ref().map(|(id, _)| id.clone()),
             state: State::Looking(0, 0),
-            with_in_immich: false,
+            copies_matches: false,
             leaves_out: true,
         };
         let widgets = view_output!();
@@ -238,10 +269,12 @@ impl Component for Compare {
             });
         }
         let folder = model.source.folder.clone();
+        let client = init.server.map(|(_, client)| client);
+        let with_known = model.is_asked_for;
         sender.command(move |output, shutdown| {
             shutdown
                 .register(async move {
-                    let result = look(client_or_error(init.client), folder, &output).await;
+                    let result = look(client, folder, with_known, &output).await;
                     // Only fails if the dialog is gone.
                     let _ = output.send(CommandOutput::Compared(result));
                 })
@@ -252,7 +285,7 @@ impl Component for Compare {
 
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
-            Input::WithInImmich(with_in_immich) => self.with_in_immich = with_in_immich,
+            Input::CopyMatches(copies_matches) => self.copies_matches = copies_matches,
             Input::LeaveOut(leaves_out) => self.leaves_out = leaves_out,
             Input::Import => self.import(&sender, root),
         }
@@ -277,9 +310,10 @@ impl Component for Compare {
                 root.present(Some(&self.window));
             }
             CommandOutput::Compared(Ok(found)) => {
-                let is_empty = found.in_immich.is_empty();
-                widgets.in_immich.add_row(&file_list(&found.in_immich));
-                widgets.passed_over.add_row(&file_list(&found.passed_over));
+                let is_empty = found.match_count() == 0;
+                widgets.in_immich.add_row(&file_list(found.matches()));
+                let passed_over = found.comparison.passed_over.iter();
+                widgets.passed_over.add_row(&file_list(passed_over));
                 self.state = State::Found(found);
                 if is_empty && !self.is_asked_for {
                     self.import(&sender, root);
@@ -294,12 +328,15 @@ impl Component for Compare {
 
 impl Compare {
     /// What was found, or nothing until then.
-    fn found(&self) -> &Comparison {
-        static NOTHING: Comparison = Comparison {
-            in_immich: Vec::new(),
-            in_bin: 0,
-            passed_over: Vec::new(),
-            new: Vec::new(),
+    fn found(&self) -> &Found {
+        static NOTHING: Found = Found {
+            comparison: Comparison {
+                in_immich: Vec::new(),
+                in_bin: 0,
+                passed_over: Vec::new(),
+                new: Vec::new(),
+            },
+            known: Vec::new(),
         };
         match &self.state {
             State::Found(found) => found,
@@ -308,7 +345,7 @@ impl Compare {
     }
 
     fn import(&self, sender: &ComponentSender<Self>, root: &adw::Dialog) {
-        let output = Output::Import(self.source.clone(), self.after, self.choices());
+        let output = Output::Import(self.source.clone(), self.after, Box::new(self.choices()));
         // Only fails if the window has been closed.
         let _ = sender.output(output);
         // It isn't open if there was nothing to ask.
@@ -318,30 +355,47 @@ impl Compare {
     }
 
     fn choices(&self) -> Compared {
-        let paths = |files: &[MediaFile], is_wanted: bool| {
-            let files = files.iter().filter(|_| is_wanted);
-            files.map(|file| file.path.clone()).collect()
-        };
         let found = self.found();
+        let path = |file: &MediaFile| file.path.clone();
+        let matches = found.comparison.in_immich.iter();
+        let asset_ids = matches.map(|one| (path(&one.file), one.asset_id.clone()));
+        let copies = found.matches().filter(|_| self.copies_matches);
+        let passed_over = found.comparison.passed_over.iter();
         Compared {
-            in_immich: paths(&found.in_immich, !self.with_in_immich),
-            passed_over: paths(&found.passed_over, self.leaves_out),
+            matches: self.server.clone().map(|id| (id, asset_ids.collect())),
+            copies: copies.map(path).collect(),
+            passed_over: passed_over.filter(|_| self.leaves_out).map(path).collect(),
         }
+    }
+
+    /// Whether an import has anything to do.
+    fn has_import(&self) -> bool {
+        match &self.state {
+            State::Looking(..) => false,
+            State::Failed(_) => true,
+            State::Found(found) => self.copy_count() > 0 || !found.comparison.in_immich.is_empty(),
+        }
+    }
+
+    /// How many files an import would copy.
+    fn copy_count(&self) -> usize {
+        let found = self.found();
+        let matches = if self.copies_matches {
+            found.match_count()
+        } else {
+            0
+        };
+        found.comparison.passed_over.len() + found.comparison.new.len() + matches
     }
 
     fn import_label(&self) -> String {
         if matches!(self.state, State::Failed(_)) {
             return "Import Anyway".to_owned();
         }
-        let found = self.found();
-        let mut count = found.passed_over.len() + found.new.len();
-        if self.with_in_immich {
-            count += found.in_immich.len();
-        }
-        match count {
+        match self.copy_count() {
             // They are still remembered, so that they no longer count as new.
             0 => "Skip All".to_owned(),
-            _ => format!("Import {count}"),
+            count => format!("Import {count}"),
         }
     }
 
@@ -358,7 +412,7 @@ impl Compare {
     fn view(&self) -> &'static str {
         match &self.state {
             State::Looking(..) => "looking",
-            State::Found(found) if !found.in_immich.is_empty() => "found",
+            State::Found(found) if found.match_count() > 0 => "found",
             State::Found(_) | State::Failed(_) => "message",
         }
     }
@@ -391,58 +445,76 @@ struct Message {
     text: String,
 }
 
-fn client_or_error(client: Option<Client>) -> anyhow::Result<Client> {
-    client.ok_or_else(|| anyhow::anyhow!("There is no connection to Immich."))
-}
-
-/// Reads when the new files in `folder` were taken, and looks them up.
+/// Reads when the new files in `folder` were taken, and looks them up. `with_known` also lists what an earlier comparison
+/// found.
 async fn look(
-    client: anyhow::Result<Client>,
+    client: Option<Client>,
     folder: PathBuf,
+    with_known: bool,
     output: &Sender<CommandOutput>,
-) -> anyhow::Result<Comparison> {
-    let client = client?;
+) -> anyhow::Result<Found> {
+    let client = client.context("There is no connection to Immich.")?;
     let output = output.clone();
-    let files = relm4::spawn_blocking(move || read_new(&folder, &output)).await??;
-    match compare::compare(&client, files).await {
+    let files = relm4::spawn_blocking(move || read_files(&folder, &output)).await??;
+    let mut comparison = match compare::compare(&client, files.new).await {
         Err(error) if error.is_forbidden() => {
             anyhow::bail!("The API key needs the permission asset.read.")
         }
-        result => Ok(result?),
-    }
+        result => result?,
+    };
+    comparison.new.extend(files.rejected);
+    let known = if with_known { files.known } else { Vec::new() };
+    Ok(Found { comparison, known })
+}
+
+/// The files in a source that an import could copy.
+struct Files {
+    new: Vec<(MediaFile, Recorded)>,
+    /// New files that aren't what they were matched with in Immich, so there is no use in looking them up again.
+    rejected: Vec<MediaFile>,
+    /// Files that weren't copied before, as Immich has another version of them.
+    known: Vec<MediaFile>,
 }
 
 /// Reads when each new file in `folder` was taken. Stops early once nobody listens to `output`.
-fn read_new(
-    folder: &Path,
-    output: &Sender<CommandOutput>,
-) -> anyhow::Result<Vec<(MediaFile, Recorded)>> {
+fn read_files(folder: &Path, output: &Sender<CommandOutput>) -> anyhow::Result<Files> {
     let database = Database::open_default()?;
-    let new: Vec<MediaFile> = source::list(&database, folder)?
-        .into_iter()
-        .filter(|file| !file.is_imported)
-        .map(|file| file.file)
-        .collect();
+    let (mut new, mut rejected, mut known) = (Vec::new(), Vec::new(), Vec::new());
+    for listed in source::list(&database, folder)? {
+        let checksum = database.saved_checksum(folder, &listed.file)?;
+        if listed.is_imported {
+            known.extend(listed.is_uncopied.then_some(listed.file));
+        } else if let Some(checksum) = checksum
+            && database.is_match_rejected(&checksum)?
+        {
+            rejected.push(listed.file);
+        } else {
+            new.push(listed.file);
+        }
+    }
     let mut times = HashMap::new();
     local_time::read(&database, folder, &new, |batch| {
-        times.extend(
-            batch
-                .into_iter()
-                .map(|(file, recorded)| (&file.path, recorded)),
-        );
-        output
-            .send(CommandOutput::Read(times.len(), new.len()))
-            .is_ok()
+        let batch = batch.into_iter();
+        times.extend(batch.map(|(file, recorded)| (&file.path, recorded)));
+        let event = CommandOutput::Read(times.len(), new.len());
+        output.send(event).is_ok()
     })?;
-    Ok(new
-        .iter()
-        .map(|file| (file.clone(), times.remove(&file.path).unwrap_or_default()))
-        .collect())
+    let mut with_time =
+        |file: &MediaFile| (file.clone(), times.remove(&file.path).unwrap_or_default());
+    Ok(Files {
+        new: new.iter().map(&mut with_time).collect(),
+        rejected,
+        known,
+    })
+}
+
+fn size<'a>(files: impl Iterator<Item = &'a MediaFile>) -> String {
+    adw::glib::format_size(files.map(|file| file.size).sum()).to_string()
 }
 
 fn in_immich_text(in_bin: usize) -> String {
-    let text = "They have the same name and time as something in Immich, so Picha doesn’t copy them. It reads each one \
-                once to remember it, after importing the rest.";
+    let text = "They have the same name and time as something in Immich, often with changes such as an added \
+                location. Picha remembers that, for which it reads each one once, after importing the rest.";
     match in_bin {
         0 => text.to_owned(),
         1 => format!("{text} One of them is in Immich’s trash."),
@@ -451,9 +523,8 @@ fn in_immich_text(in_bin: usize) -> String {
 }
 
 /// A list of names and dates that scrolls. It only has widgets for the rows on screen, as there can be thousands.
-fn file_list(files: &[MediaFile]) -> gtk::ScrolledWindow {
+fn file_list<'a>(files: impl Iterator<Item = &'a MediaFile>) -> gtk::ScrolledWindow {
     let lines: Vec<String> = files
-        .iter()
         .map(|file| {
             let name = file.path.file_name().unwrap_or_default();
             format!("{}  ·  {}", name.to_string_lossy(), date(file.modified))

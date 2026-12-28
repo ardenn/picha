@@ -22,41 +22,62 @@ pub enum Filter {
     /// New photos without a location. Only the library has this one.
     NoLocation,
     Done,
-    /// Files that aren't uploaded with the rest. Only the library has this one.
+    /// Done, as Immich has another version of it. Only the library has this one and the ones below.
+    Matched,
+    /// Files that aren't uploaded with the rest.
     LeftOut,
+    /// Those that aren't for this reason.
+    Withheld(Withheld),
 }
 
 impl Filter {
+    const NAMES: [(Self, &str); 9] = [
+        (Self::All, "all"),
+        (Self::New, "new"),
+        (Self::NoLocation, "no-location"),
+        (Self::Done, "done"),
+        (Self::Matched, "matched"),
+        (Self::LeftOut, "left-out"),
+        (Self::Withheld(Withheld::PassedOver), "passed-over"),
+        (Self::Withheld(Withheld::Deleted), "deleted"),
+        (Self::Withheld(Withheld::Changed), "changed"),
+    ];
+
     /// The name of its button.
     pub fn name(self) -> &'static str {
+        let named = Self::NAMES.into_iter().find(|(filter, _)| *filter == self);
+        named.map_or("", |(_, name)| name)
+    }
+
+    /// The filter that this one narrows down further, or itself.
+    pub fn group(self) -> Self {
         match self {
-            Self::All => "all",
-            Self::New => "new",
-            Self::NoLocation => "no-location",
-            Self::Done => "done",
-            Self::LeftOut => "left-out",
+            Self::Matched => Self::Done,
+            Self::Withheld(_) => Self::LeftOut,
+            _ => self,
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Self> {
-        [
-            Self::All,
-            Self::New,
-            Self::NoLocation,
-            Self::Done,
-            Self::LeftOut,
-        ]
-        .into_iter()
-        .find(|filter| filter.name() == name)
+    /// This filter if it narrows down `group`, or else `group` itself.
+    pub fn within(self, group: Self) -> Self {
+        if self.group() == group { self } else { group }
     }
 
-    fn shows(self, is_done: bool, is_unlocated: bool, is_withheld: bool) -> bool {
+    pub fn from_name(name: &str) -> Option<Self> {
+        let mut names = Self::NAMES.into_iter();
+        Some(names.find(|(_, other)| *other == name)?.0)
+    }
+
+    fn shows(self, marks: &Marks) -> bool {
+        let reason = marks.reason.get();
         match self {
             Self::All => true,
-            Self::New => !is_done && !is_withheld,
-            Self::NoLocation => is_unlocated,
-            Self::Done => is_done,
-            Self::LeftOut => is_withheld,
+            Self::New => !marks.is_done.value() && reason.is_none(),
+            Self::NoLocation => marks.is_unlocated.value(),
+            Self::Done => marks.is_done.value(),
+            Self::Matched => marks.is_matched.value(),
+            Self::LeftOut => reason.is_some(),
+            Self::Withheld(wanted) => reason == Some(wanted),
         }
     }
 }
@@ -65,10 +86,14 @@ impl Filter {
 #[derive(Debug, Default, Clone)]
 pub struct Marks {
     pub is_done: BoolBinding,
+    /// Whether it is done because Immich has another version of it.
+    pub is_matched: BoolBinding,
     /// Whether it is a new photo without a location.
     pub is_unlocated: BoolBinding,
     /// Why it isn't uploaded with the rest, in words, or nothing.
     pub withheld: StringBinding,
+    /// The same as a value.
+    pub reason: Rc<Cell<Option<Withheld>>>,
     /// What stands out about a video, or nothing.
     pub label: StringBinding,
     /// When it was taken, in local time. `None` if it isn't known, or not yet.
@@ -77,7 +102,7 @@ pub struct Marks {
 
 impl Marks {
     pub fn is_withheld(&self) -> bool {
-        !self.withheld.value().is_empty()
+        self.reason.get().is_some()
     }
 }
 
@@ -86,6 +111,8 @@ impl Marks {
 pub struct Listed {
     pub file: MediaFile,
     pub is_done: bool,
+    /// Whether that is because Immich has another version of it.
+    pub is_matched: bool,
     /// Whether it is a photo without a location. That no longer matters once it is done.
     pub is_unlocated: bool,
     /// Why it isn't uploaded with the rest, if there is a reason. Such a file is neither new nor done.
@@ -103,6 +130,8 @@ pub struct FileSet {
     unlocated: usize,
     /// How many files are withheld.
     withheld: usize,
+    /// How many files are matched with another version in Immich.
+    matched: usize,
     /// Shared with the function that GTK calls for each file, to ask whether to show it.
     filter: Rc<Cell<Filter>>,
 }
@@ -115,6 +144,7 @@ impl FileSet {
             new: 0,
             unlocated: 0,
             withheld: 0,
+            matched: 0,
             filter: Rc::new(Cell::new(Filter::All)),
         }
     }
@@ -142,6 +172,11 @@ impl FileSet {
         self.withheld
     }
 
+    /// How many files are done because Immich has another version of them.
+    pub fn matched_files(&self) -> usize {
+        self.matched
+    }
+
     pub fn filter(&self) -> Filter {
         self.filter.get()
     }
@@ -154,13 +189,7 @@ impl FileSet {
     /// A function that says whether the filter lets a file through, given what is known about it.
     pub fn predicate(&self) -> impl Fn(&Marks) -> bool + 'static {
         let filter = Rc::clone(&self.filter);
-        move |marks| {
-            filter.get().shows(
-                marks.is_done.value(),
-                marks.is_unlocated.value(),
-                marks.is_withheld(),
-            )
-        }
+        move |marks| filter.get().shows(marks)
     }
 
     /// Takes in new files. Returns `false` if they are the same files as before, as the rows or tiles can then stay.
@@ -170,6 +199,7 @@ impl FileSet {
         self.new = 0;
         self.unlocated = 0;
         self.withheld = 0;
+        self.matched = 0;
         for listed in listed {
             let is_new = !listed.is_done && listed.withheld.is_none();
             let is_unlocated = listed.is_unlocated && is_new;
@@ -177,12 +207,15 @@ impl FileSet {
             let kept: Marks = self.marks.remove(&listed.file.path).unwrap_or_default();
             kept.is_done.set_value(listed.is_done);
             kept.is_unlocated.set_value(is_unlocated);
+            kept.is_matched.set_value(listed.is_matched);
+            kept.reason.set(listed.withheld);
             kept.withheld
                 .set_value(listed.withheld.map_or("", withheld_label));
             kept.taken.set(listed.taken);
             marks.insert(listed.file.path.clone(), kept);
             self.new += usize::from(is_new);
             self.withheld += usize::from(listed.withheld.is_some());
+            self.matched += usize::from(listed.is_matched);
             self.unlocated += usize::from(is_unlocated);
             files.push(listed.file);
         }
@@ -235,6 +268,7 @@ impl FileSet {
             marks.is_done.set_value(true);
             if marks.is_withheld() {
                 marks.withheld.set_value("");
+                marks.reason.set(None);
                 self.withheld -= 1;
             } else {
                 self.new -= 1;
@@ -263,7 +297,7 @@ fn withheld_label(withheld: Withheld) -> &'static str {
     match withheld {
         Withheld::Deleted => "Deleted from Immich",
         Withheld::Changed => "Changed after its upload",
-        Withheld::PassedOver => "Not uploaded before",
+        Withheld::PassedOver => "Left out before it was imported",
     }
 }
 
@@ -304,6 +338,7 @@ mod tests {
         Listed {
             file: file(name),
             is_done,
+            is_matched: false,
             is_unlocated: false,
             withheld: None,
             taken: None,
@@ -325,17 +360,34 @@ mod tests {
 
     #[test]
     fn shows_the_files_that_match() {
-        let shows = |filter: Filter| {
-            (
-                filter.shows(false, false, false),
-                filter.shows(true, false, false),
-            )
+        let marks = |is_done, is_matched, is_unlocated, reason| {
+            let marks = Marks::default();
+            marks.is_done.set_value(is_done);
+            marks.is_matched.set_value(is_matched);
+            marks.is_unlocated.set_value(is_unlocated);
+            marks.reason.set(reason);
+            marks
         };
-        assert_eq!(shows(Filter::All), (true, true));
-        assert_eq!(shows(Filter::New), (true, false));
-        assert_eq!(shows(Filter::Done), (false, true));
-        assert_eq!(shows(Filter::NoLocation), (false, false));
-        assert!(Filter::NoLocation.shows(false, true, false));
+        let all = [
+            marks(false, false, false, None),
+            marks(false, false, true, None),
+            marks(true, false, false, None),
+            marks(true, true, false, None),
+            marks(false, false, false, Some(Withheld::PassedOver)),
+        ];
+        let shows = |filter: Filter| all.each_ref().map(|marks| filter.shows(marks));
+        assert_eq!(shows(Filter::All), [true; 5]);
+        assert_eq!(shows(Filter::New), [true, true, false, false, false]);
+        assert_eq!(
+            shows(Filter::NoLocation),
+            [false, true, false, false, false]
+        );
+        assert_eq!(shows(Filter::Done), [false, false, true, true, false]);
+        assert_eq!(shows(Filter::Matched), [false, false, false, true, false]);
+        let left_out = [false, false, false, false, true];
+        assert_eq!(shows(Filter::LeftOut), left_out);
+        assert_eq!(shows(Filter::Withheld(Withheld::PassedOver)), left_out);
+        assert_eq!(shows(Filter::Withheld(Withheld::Deleted)), [false; 5]);
     }
 
     #[test]
@@ -365,16 +417,13 @@ mod tests {
 
     #[test]
     fn finds_a_filter_by_its_name() {
-        for filter in [
-            Filter::All,
-            Filter::New,
-            Filter::NoLocation,
-            Filter::Done,
-            Filter::LeftOut,
-        ] {
-            assert_eq!(Filter::from_name(filter.name()), Some(filter));
+        for (filter, name) in Filter::NAMES {
+            assert_eq!(filter.name(), name);
+            assert_eq!(Filter::from_name(name), Some(filter));
+            assert_eq!(filter.within(filter.group()), filter);
         }
         assert_eq!(Filter::from_name("other"), None);
+        assert_eq!(Filter::Matched.within(Filter::LeftOut), Filter::LeftOut);
     }
 
     #[test]

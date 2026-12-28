@@ -185,6 +185,7 @@ impl Progress {
                 reason:
                     sync::SkipReason::AlreadyInImmich
                     | sync::SkipReason::NoLocation
+                    | sync::SkipReason::Matched
                     | sync::SkipReason::Withheld(_),
                 ..
             } => {

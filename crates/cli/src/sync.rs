@@ -117,6 +117,7 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
             SyncEvent::Skipped { path, reason } => {
                 let reason = match reason {
                     SkipReason::AlreadyInImmich => "already in Immich",
+                    SkipReason::Matched => "another version is in Immich",
                     SkipReason::Sidecar => "Immich doesn't accept sidecars",
                     SkipReason::NoLocation => "it has no location",
                     SkipReason::Withheld(Withheld::Deleted) => "it was deleted from Immich",

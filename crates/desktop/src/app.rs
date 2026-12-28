@@ -332,6 +332,8 @@ pub enum Input {
     Import(Source, After),
     /// Show which of the new files in this source are in Immich already.
     Compare(Source),
+    /// Files in the sources may be new again.
+    SourcesChanged,
     /// The comparison is over, and an import may follow.
     Compared(compare::Output),
     /// Sent by the row of the job with this ID.
@@ -760,6 +762,7 @@ impl Component for App {
                 |output| match output {
                     source_page::Output::Import(source, after) => Input::Import(source, after),
                     source_page::Output::Compare(source) => Input::Compare(source),
+                    source_page::Output::Changed => Input::SourcesChanged,
                     source_page::Output::Cancel => Input::Cancel,
                     source_page::Output::Review => Input::Review,
                     source_page::Output::View(files) => Input::View(files),
@@ -891,6 +894,7 @@ impl Component for App {
             }
             Input::Import(source, after) => self.compare(source, after, false, &sender, root),
             Input::Compare(source) => self.compare(source, After::Nothing, true, &sender, root),
+            Input::SourcesChanged => self.count_new_files(&sender),
             Input::Compared(output) => self.compared(output, &sender),
             Input::Sync { unlocated, only } => self.start_sync(unlocated, only, &sender),
             Input::Edit { description, edits } => {
@@ -1731,8 +1735,8 @@ impl App {
         if self.job.is_some() || self.compare.is_some() {
             return;
         }
-        let client = match &self.server {
-            ServerState::Ready(server) => Some(server.client.clone()),
+        let server = match (&self.server, &self.server_id) {
+            (ServerState::Ready(server), Some(id)) => Some((id.clone(), server.client.clone())),
             _ => None,
         };
         let dialog = Compare::builder()
@@ -1740,7 +1744,7 @@ impl App {
                 source,
                 after,
                 is_asked_for,
-                client,
+                server,
                 window: window.clone(),
             })
             .forward(sender.input_sender(), Input::Compared);
@@ -1750,7 +1754,7 @@ impl App {
     fn compared(&mut self, output: compare::Output, sender: &ComponentSender<Self>) {
         self.compare = None;
         if let compare::Output::Import(source, after, compared) = output {
-            self.start_import(source, after, compared, sender);
+            self.start_import(source, after, *compared, sender);
         }
     }
 

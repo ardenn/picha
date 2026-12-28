@@ -17,10 +17,18 @@ use crate::{
     scan::MediaFile,
 };
 
+/// A file that is in Immich, probably with other contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub file: MediaFile,
+    /// What Immich calls it.
+    pub asset_id: String,
+}
+
 /// Which files of a source are in Immich.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Comparison {
-    pub in_immich: Vec<MediaFile>,
+    pub in_immich: Vec<Match>,
     /// How many of those are in its bin.
     pub in_bin: usize,
     /// Not in Immich, although something taken at the same time or later is. The user probably chose not to keep them.
@@ -69,13 +77,15 @@ fn sort(files: Vec<(MediaFile, Recorded)>, assets: &[Asset]) -> Comparison {
             .flatten()
             .filter(|asset| is_same_time(&recorded, asset))
             .collect();
-        if matches.is_empty() {
+        // One that isn't in the bin is better.
+        let Some(asset) = matches.iter().min_by_key(|asset| asset.is_trashed) else {
             others.push((file, recorded.taken));
             continue;
-        }
+        };
         last_match = last_match.max(recorded.taken);
-        comparison.in_bin += usize::from(matches.iter().all(|asset| asset.is_trashed));
-        comparison.in_immich.push(file);
+        comparison.in_bin += usize::from(asset.is_trashed);
+        let asset_id = asset.id.clone();
+        comparison.in_immich.push(Match { file, asset_id });
     }
     for (file, taken) in others {
         if taken.is_some() && taken <= last_match {
@@ -135,6 +145,7 @@ mod tests {
 
     fn asset(name: &str, local: &str, created: &str) -> Asset {
         Asset {
+            id: format!("asset {name}"),
             name: name.to_owned(),
             local: local.parse().unwrap(),
             created: created.parse().unwrap(),
@@ -172,7 +183,12 @@ mod tests {
             asset("d.jpg", "2026-10-10T12:00:00Z", "2026-10-10T09:00:00Z"),
         ];
         let comparison = sort(files, &assets);
-        assert_eq!(names(&comparison.in_immich), ["a.jpg", "c.jpg"]);
+        let ids: Vec<_> = comparison
+            .in_immich
+            .iter()
+            .map(|one| &one.asset_id)
+            .collect();
+        assert_eq!(ids, ["asset a.jpg", "asset C.JPG"]);
         assert_eq!(comparison.in_bin, 1);
         assert_eq!(names(&comparison.passed_over), ["b.jpg", "c.raf"]);
         assert_eq!(names(&comparison.new), ["d.jpg", "e.jpg"]);

@@ -15,9 +15,10 @@ use jiff::{
 };
 use picha_core::{
     CancellationToken, ServerId,
-    database::Database,
+    database::{Database, DatabaseError, Withheld},
     edit::PlannedEdit,
     exiftool::Exiftool,
+    hash::Checksum,
     library,
     local_time::{self, LocalTimeError},
     location::{self, LocationError},
@@ -40,6 +41,7 @@ use crate::{
     progress::Activity,
     shift_time::{self, ShiftTime},
     source_page::After,
+    sources,
     specials::{self, Labelled},
     thumbnails::Thumbnails,
     toast, viewer,
@@ -135,6 +137,10 @@ pub enum Input {
     Sync,
     /// Upload only the selected files.
     UploadSelected,
+    /// What the selected files were matched with in Immich are other photos.
+    RejectMatches,
+    /// Upload the selected files with the rest from now on.
+    IncludeInUploads,
     /// Upload what is new once the folder has been read, or ask for a review if that includes photos without a location.
     /// Comes after `Load`.
     UploadWhenLocated,
@@ -205,6 +211,8 @@ pub enum CommandOutput {
     Timed(Vec<(PathBuf, DateTime)>),
     /// All files that say when they were taken have been read.
     AllTimed,
+    /// The records about some files were changed, or not.
+    Overridden(Result<(), DatabaseError>),
     /// There are no more photos to look at for now.
     Located(Result<(), LocationError>),
 }
@@ -262,12 +270,9 @@ impl Component for Library {
                     // Without this, showing the filter would count as choosing it.
                     #[watch]
                     #[block_signal(filter_chosen)]
-                    set_active_name: Some(model.files.filter().name()),
+                    set_active_name: Some(model.files.filter().group().name()),
                     connect_active_name_notify[sender] => move |group| {
-                        let name = group.active_name();
-                        if let Some(filter) = name.and_then(|name| Filter::from_name(&name)) {
-                            sender.input(Input::Filter(filter));
-                        }
+                        choose_filter(group, &sender);
                     } @filter_chosen,
                 },
 
@@ -356,6 +361,67 @@ impl Component for Library {
                         #[wrap(Some)]
                         set_content = &gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+
+                            // Narrows down the filter above.
+                            adw::ToggleGroup {
+                                add_css_class: "filters",
+                                add_css_class: "flat",
+                                set_halign: gtk::Align::Start,
+                                set_margin_top: 12,
+                                set_margin_start: 12,
+                                #[watch]
+                                set_visible: model.files.filter().group() == Filter::Done
+                                    && model.files.matched_files() > 0,
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::Done.name()),
+                                    set_label: Some("All Uploaded"),
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::Matched.name()),
+                                    set_label: Some("Matched"),
+                                    set_tooltip: "Immich has another version of these",
+                                },
+                                #[watch]
+                                #[block_signal(uploaded_chosen)]
+                                set_active_name: Some(model.files.filter().within(Filter::Done).name()),
+                                connect_active_name_notify[sender] => move |group| {
+                                    choose_filter(group, &sender);
+                                } @uploaded_chosen,
+                            },
+                            adw::ToggleGroup {
+                                add_css_class: "filters",
+                                add_css_class: "flat",
+                                set_halign: gtk::Align::Start,
+                                set_margin_top: 12,
+                                set_margin_start: 12,
+                                #[watch]
+                                set_visible: model.files.filter().group() == Filter::LeftOut,
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::LeftOut.name()),
+                                    set_label: Some("All Left Out"),
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::Withheld(Withheld::PassedOver).name()),
+                                    set_label: Some("Passed Over"),
+                                    set_tooltip: "Left out of Immich before they were imported",
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::Withheld(Withheld::Deleted).name()),
+                                    set_label: Some("Deleted"),
+                                    set_tooltip: "Deleted from Immich",
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Filter::Withheld(Withheld::Changed).name()),
+                                    set_label: Some("Changed"),
+                                    set_tooltip: "Changed after their upload",
+                                },
+                                #[watch]
+                                #[block_signal(left_out_chosen)]
+                                set_active_name: Some(model.files.filter().within(Filter::LeftOut).name()),
+                                connect_active_name_notify[sender] => move |group| {
+                                    choose_filter(group, &sender);
+                                } @left_out_chosen,
+                            },
 
                             // Has a widget at either end.
                             gtk::CenterBox {
@@ -451,7 +517,8 @@ impl Component for Library {
     /// room beside the title.
     fn post_view() {
         let name = Filter::LeftOut.name();
-        let is_needed = model.files.withheld_files() > 0 || model.files.filter() == Filter::LeftOut;
+        let is_chosen = model.files.filter().group() == Filter::LeftOut;
+        let is_needed = is_chosen || model.files.withheld_files() > 0;
         match widgets.filters.toggle_by_name(name) {
             Some(toggle) if !is_needed => widgets.filters.remove(&toggle),
             None if is_needed => {
@@ -489,6 +556,7 @@ impl Component for Library {
         let labels = Labels {
             title: "Immich",
             done: "Uploaded",
+            matched: "Matched with another version",
             not_done: "Not uploaded yet",
             can_edit: true,
         };
@@ -501,6 +569,8 @@ impl Component for Library {
                 details::Output::View => Input::ViewSelected,
                 details::Output::ViewMap => Input::ViewMap,
                 details::Output::Upload => Input::UploadSelected,
+                details::Output::RejectMatch => Input::RejectMatches,
+                details::Output::IncludeInUploads => Input::IncludeInUploads,
                 details::Output::Trash => Input::Trash,
             });
         let model = Library {
@@ -598,6 +668,10 @@ impl Component for Library {
                 ask_about_unlocated(unlocated, others, None, &sender, root);
             }
             Input::UploadSelected => self.upload_selected(&sender, root),
+            Input::RejectMatches => self.override_selected(Database::reject_match, &sender),
+            Input::IncludeInUploads => {
+                self.override_selected(Database::forget_passed_over, &sender);
+            }
             Input::UploadWhenLocated => self.after_locating = After::Upload,
             // Some may not have been looked at yet, and the sync then holds back those without a location.
             Input::Sync => _ = sender.output(Output::hold_back(None)),
@@ -686,6 +760,15 @@ impl Component for Library {
                     && let Some(folder) = self.folder.clone()
                 {
                     self.fill_grid(&folder);
+                }
+            }
+            CommandOutput::Overridden(result) => {
+                if let Err(error) = result {
+                    toast::show_error(error);
+                }
+                if let Some(folder) = self.folder.clone() {
+                    let server = self.server.clone();
+                    sender.input(Input::Load { folder, server });
                 }
             }
             CommandOutput::Located(result) => {
@@ -862,6 +945,22 @@ impl Library {
         if new.is_empty() { withheld } else { new }
     }
 
+    /// Changes what is remembered about the selected files.
+    fn override_selected(
+        &self,
+        change: fn(&Database, &Checksum) -> Result<(), DatabaseError>,
+        sender: &ComponentSender<Self>,
+    ) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let files = self.shown.clone();
+        sender.spawn_oneshot_command(move || {
+            let result = sources::override_records(&folder, &files, change);
+            CommandOutput::Overridden(result)
+        });
+    }
+
     /// Uploads the selected files, after a question if some are photos without a location.
     fn upload_selected(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
         let (mut unlocated, mut files) = (0, Vec::new());
@@ -917,6 +1016,7 @@ impl Library {
                 Some(Selected {
                     file: tile.file.clone(),
                     is_done: tile.marks.is_done.clone(),
+                    is_matched: tile.marks.is_matched.clone(),
                     withheld: tile.marks.withheld.clone(),
                 })
             })
@@ -948,13 +1048,23 @@ impl Library {
     /// Tells the panel whether the selected files can be changed.
     fn update_locked(&self) {
         let is_uploaded = |file: &&MediaFile| self.uploaded.contains(&file.path);
+        let selected: HashSet<&PathBuf> = self.shown.iter().map(|file| &file.path).collect();
+        let marks = || {
+            let files = self.files.iter();
+            files.filter_map(|(file, marks)| selected.contains(&file.path).then_some(marks))
+        };
+        let is_passed_over = |marks: &&Marks| marks.reason.get() == Some(Withheld::PassedOver);
+        let to_upload = self.selected_to_upload();
+        let first_reason = to_upload.first().and_then(|(_, marks)| marks.reason.get());
+        let is_same = to_upload
+            .iter()
+            .all(|(_, marks)| marks.reason.get() == first_reason);
         self.details.emit(details::Input::Locked(Locked {
             uploaded: self.shown.iter().filter(is_uploaded).count(),
-            can_upload: if self.can_sync {
-                self.selected_to_upload().len()
-            } else {
-                0
-            },
+            can_upload: if self.can_sync { to_upload.len() } else { 0 },
+            withheld: first_reason.filter(|_| is_same),
+            matched: marks().filter(|marks| marks.is_matched.value()).count(),
+            passed_over: marks().filter(is_passed_over).count(),
             is_busy: self.activity != Activity::Idle,
             are_frames: self.are_frames_selected(),
         }));
@@ -1057,6 +1167,11 @@ impl Library {
                 title: "Nothing Without a Location",
                 text: "Every photo that isn't uploaded yet has one.",
             },
+            Filter::Matched => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing Matched",
+                text: "Files get here if you import photos that Immich has another version of.",
+            },
             Filter::Done => Message {
                 icon: "document-send-symbolic",
                 title: "Nothing Uploaded Yet",
@@ -1067,10 +1182,10 @@ impl Library {
                 title: "Nothing New to Upload",
                 text: "Some files are left out of uploads. They are under Left Out.",
             },
-            Filter::LeftOut => Message {
+            Filter::LeftOut | Filter::Withheld(_) => Message {
                 icon: "object-select-symbolic",
                 title: "Nothing Left Out",
-                text: "Every file here is uploaded with the rest.",
+                text: "No file is left out of uploads for this reason.",
             },
             Filter::New | Filter::All => Message {
                 icon: "object-select-symbolic",
@@ -1103,6 +1218,14 @@ impl Library {
             _ if self.files.unlocated_files() > 0 => "Upload…".to_owned(),
             new => format!("Upload {new}"),
         }
+    }
+}
+
+/// Goes by the button that was chosen in a row of filters.
+fn choose_filter(group: &adw::ToggleGroup, sender: &ComponentSender<Library>) {
+    let name = group.active_name();
+    if let Some(filter) = name.and_then(|name| Filter::from_name(&name)) {
+        sender.input(Input::Filter(filter));
     }
 }
 
@@ -1276,6 +1399,15 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
         };
         database.is_uploaded(server, folder, file).unwrap_or(false)
     };
+    let is_matched = |file: &MediaFile| {
+        let (Some(database), Some(server)) = (&database, server) else {
+            return false;
+        };
+        let checksum = database.saved_checksum(folder, file).ok().flatten();
+        !is_in_immich(file)
+            && checksum
+                .is_some_and(|checksum| database.is_matched(server, &checksum).unwrap_or(false))
+    };
     let withheld = |file: &MediaFile| {
         let (database, server) = (database.as_ref()?, server?);
         let checksum = database.saved_checksum(folder, file).ok()??;
@@ -1299,7 +1431,8 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
     let mut files: Vec<_> = library::list(folder)
         .into_iter()
         .map(|file| {
-            let is_done = is_in_immich(&file);
+            let is_matched = is_matched(&file);
+            let is_done = is_matched || is_in_immich(&file);
             if is_uploaded(&file) {
                 uploaded.insert(file.path.clone());
             }
@@ -1315,6 +1448,7 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
                 taken: taken(&file),
                 file,
                 is_done,
+                is_matched,
                 is_unlocated,
                 withheld,
             }

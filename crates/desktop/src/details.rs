@@ -9,6 +9,7 @@ use adw::{gdk, gio, glib, prelude::*};
 use image::RgbImage;
 use jiff::tz::TimeZone;
 use picha_core::{
+    database::Withheld,
     exiftool::Exiftool,
     local_time::{self, Clock, LocalTime, Recorded},
     media::MediaKind,
@@ -68,6 +69,8 @@ pub struct Unreadable;
 pub struct Labels {
     pub title: &'static str,
     pub done: &'static str,
+    /// When Immich has another version of it.
+    pub matched: &'static str,
     pub not_done: &'static str,
     /// Whether there are buttons to change metadata.
     pub can_edit: bool,
@@ -80,6 +83,12 @@ pub struct Locked {
     pub uploaded: usize,
     /// How many of them could be uploaded to this server now.
     pub can_upload: usize,
+    /// Why those aren't uploaded with the rest, if it is the same reason for all.
+    pub withheld: Option<Withheld>,
+    /// How many of them are matched with another version in Immich.
+    pub matched: usize,
+    /// How many of them were passed over before they were imported.
+    pub passed_over: usize,
     /// Whether a job is running.
     pub is_busy: bool,
     /// Whether all of them were saved from videos, and so can be moved to the trash.
@@ -91,6 +100,8 @@ pub struct Locked {
 pub struct Selected {
     pub file: MediaFile,
     pub is_done: BoolBinding,
+    /// Whether that is because Immich has another version of it.
+    pub is_matched: BoolBinding,
     /// Why it isn't uploaded with the rest, in words, or nothing.
     pub withheld: StringBinding,
 }
@@ -126,6 +137,10 @@ pub enum Output {
     ViewMap,
     /// Upload only the selected files.
     Upload,
+    /// What the selected files were matched with in Immich are other photos.
+    RejectMatch,
+    /// Upload the selected files with the rest from now on.
+    IncludeInUploads,
     /// Move the selected files to the trash.
     Trash,
 }
@@ -299,6 +314,35 @@ impl Component for Details {
                         #[watch]
                         set_visible: model.several.is_none(),
                         connect_clicked => Input::ShowAllTags,
+                    },
+                },
+
+                gtk::Button {
+                    set_label: "Not the Same Photo",
+                    set_tooltip_text: Some(
+                        "Picha found something in Immich with the same name and time. If that is another photo, this one \
+                         counts as new.",
+                    ),
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.is_matched(),
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::RejectMatch);
+                    },
+                },
+
+                gtk::Button {
+                    set_label: "Include in Uploads",
+                    set_tooltip_text: Some("Upload with the rest from now on"),
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.locked.passed_over > 0,
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::IncludeInUploads);
                     },
                 },
 
@@ -514,11 +558,21 @@ impl Details {
     }
 
     fn upload_label(&self) -> String {
-        if self.count() > 1 {
-            format!("Upload {}", items(self.locked.can_upload))
+        let files = if self.count() > 1 {
+            items(self.locked.can_upload)
         } else {
-            "Upload This File".to_owned()
+            "This File".to_owned()
+        };
+        match self.locked.withheld {
+            Some(Withheld::Deleted) => format!("Upload {files} Again"),
+            Some(Withheld::Changed) => format!("Upload {files} as a Second Copy"),
+            Some(Withheld::PassedOver) | None => format!("Upload {files}"),
         }
+    }
+
+    fn is_matched(&self) -> bool {
+        let is_matched = |selected: &Selected| selected.is_matched.value();
+        self.locked.matched > 0 || self.selected.as_ref().is_some_and(is_matched)
     }
 
     fn can_view(&self) -> bool {
@@ -666,6 +720,7 @@ impl Details {
 
     fn status(&self) -> String {
         match &self.selected {
+            Some(selected) if selected.is_matched.value() => self.labels.matched.to_owned(),
             Some(selected) if selected.is_done.value() => self.labels.done.to_owned(),
             Some(selected) if !selected.withheld.value().is_empty() => selected.withheld.value(),
             _ => self.labels.not_done.to_owned(),

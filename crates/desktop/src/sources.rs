@@ -1,10 +1,12 @@
 //! The list of folders to import from.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
 use picha_core::{
     database::{Database, DatabaseError, Source},
+    hash::Checksum,
+    scan::MediaFile,
     source,
 };
 use relm4::{
@@ -93,6 +95,22 @@ pub fn load() -> Result<Vec<SourceRow>, DatabaseError> {
 pub fn needs_first() -> Result<bool, DatabaseError> {
     let database = Database::open_default()?;
     Ok(database.sources()?.is_empty() && !database.has_imports()?)
+}
+
+/// Changes what is remembered about these files, which are in `folder`. `change` is called with the checksum of each.
+pub fn override_records(
+    folder: &Path,
+    files: &[MediaFile],
+    change: fn(&Database, &Checksum) -> Result<(), DatabaseError>,
+) -> Result<(), DatabaseError> {
+    let database = Database::open_default()?;
+    for file in files {
+        // One that was never read has no records.
+        if let Some(checksum) = database.saved_checksum(folder, file)? {
+            change(&database, &checksum)?;
+        }
+    }
+    Ok(())
 }
 
 /// Saves a source, and returns the new list.
