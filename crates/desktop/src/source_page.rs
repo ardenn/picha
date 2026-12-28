@@ -7,10 +7,18 @@ use picha_core::{
     database::{Database, DatabaseError, Source},
     source::{self, SourceFile},
 };
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    adw, gtk,
+};
 
 use crate::{
-    file_set::Filter, progress::Activity, source_files::SourceFiles, sources::SourceRow, toast,
+    details::{self, Details, Labels},
+    file_set::Filter,
+    progress::Activity,
+    source_files::SourceFiles,
+    sources::SourceRow,
+    toast,
 };
 
 pub struct SourcePage {
@@ -20,6 +28,8 @@ pub struct SourcePage {
     import_folder: Option<PathBuf>,
     activity: Activity,
     files: SourceFiles,
+    /// The panel about the selected file.
+    details: Controller<Details>,
     /// Whether `files` has been filled since the page was opened.
     is_loaded: bool,
     /// How many files the import that ended while the page was open has brought in, until something else is done.
@@ -41,6 +51,10 @@ pub enum Input {
     Imported(PathBuf),
     /// An import from this source has ended, and brought in this many files.
     Ended(usize),
+    /// Another file was selected, or none.
+    Selected,
+    /// Close the details.
+    Unselect,
     /// A filter was chosen.
     Filter(Filter),
     /// The button was clicked.
@@ -162,50 +176,77 @@ impl Component for SourcePage {
             },
 
             // Shows one of its children at a time.
-            gtk::Stack {
-                add_named[Some("loading")] = &adw::Spinner {},
+            // Tells its breakpoints how wide it is.
+            #[name = "bin"]
+            adw::BreakpointBin {
+                // Has to be given, as the breakpoints decide what fits in it.
+                set_size_request: (320, 240),
 
-                // A centred icon, title and description that fill the page.
-                add_named[Some("message")] = &adw::StatusPage {
+                // Content with a panel at one side, which can be hidden.
+                #[wrap(Some)]
+                #[name = "split"]
+                set_child = &adw::OverlaySplitView {
+                    set_sidebar_position: gtk::PackType::End,
+                    set_min_sidebar_width: 280.0,
+                    set_max_sidebar_width: 340.0,
+                    set_sidebar: Some(model.details.widget()),
+                    // The panel is there for as long as a file is selected.
                     #[watch]
-                    set_icon_name: Some(model.message().icon),
-                    #[watch]
-                    set_title: model.message().title,
-                    #[watch]
-                    set_description: Some(model.message().text),
-                },
-
-                add_named[Some("files")] = &gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 12,
-                    set_margin_all: 18,
-
-                    gtk::Label {
-                        set_xalign: 1.0,
-                        set_ellipsize: gtk::pango::EllipsizeMode::Middle,
-                        add_css_class: "dim-label",
-                        #[watch]
-                        set_label: &model.destination(),
+                    set_show_sidebar: model.files.has_selection(),
+                    // On top of the files, it can also be hidden by clicking beside it.
+                    connect_show_sidebar_notify[sender] => move |split| {
+                        if !split.shows_sidebar() {
+                            sender.input(Input::Unselect);
+                        }
                     },
 
-                    // Adds scroll bars when its content is too big.
-                    gtk::ScrolledWindow {
-                        set_vexpand: true,
-                        // Rounds the corners of what is inside too.
-                        set_overflow: gtk::Overflow::Hidden,
-                        add_css_class: "card",
+                    #[wrap(Some)]
+                    set_content = &gtk::Stack {
+                        add_named[Some("loading")] = &adw::Spinner {},
 
-                        // Only has widgets for the files on screen and just outside it, and reuses them when scrolling.
-                        #[local_ref]
-                        list -> gtk::ListView {
-                            set_show_separators: true,
+                        // A centred icon, title and description that fill the page.
+                        add_named[Some("message")] = &adw::StatusPage {
+                            #[watch]
+                            set_icon_name: Some(model.message().icon),
+                            #[watch]
+                            set_title: model.message().title,
+                            #[watch]
+                            set_description: Some(model.message().text),
                         },
+
+                        add_named[Some("files")] = &gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
+                            set_margin_all: 18,
+
+                            gtk::Label {
+                                set_xalign: 1.0,
+                                set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                                add_css_class: "dim-label",
+                                #[watch]
+                                set_label: &model.destination(),
+                            },
+
+                            // Adds scroll bars when its content is too big.
+                            gtk::ScrolledWindow {
+                                set_vexpand: true,
+                                // Rounds the corners of what is inside too.
+                                set_overflow: gtk::Overflow::Hidden,
+                                add_css_class: "card",
+
+                                // Only has widgets for the files on screen and just outside it, and reuses them when scrolling.
+                                #[local_ref]
+                                list -> gtk::ListView {
+                                    set_show_separators: true,
+                                },
+                            },
+                        },
+
+                        // Last, as the children have to be there first.
+                        #[watch]
+                        set_visible_child_name: model.view(),
                     },
                 },
-
-                // Last, as the children have to be there first.
-                #[watch]
-                set_visible_child_name: model.view(),
             },
         }
     }
@@ -215,16 +256,33 @@ impl Component for SourcePage {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let files = SourceFiles::new();
+        files.connect_selected({
+            let sender = sender.clone();
+            move || sender.input(Input::Selected)
+        });
+        let labels = Labels {
+            title: "Library",
+            done: "Imported",
+            not_done: "Not imported yet",
+        };
+        let details = Details::builder()
+            .launch(labels)
+            .forward(sender.input_sender(), |details::Output::Close| {
+                Input::Unselect
+            });
         let model = SourcePage {
             row: None,
             import_folder: None,
             activity: Activity::Idle,
-            files: SourceFiles::new(),
+            files,
+            details,
             is_loaded: false,
             to_review: 0,
         };
         let list = model.files.view();
         let widgets = view_output!();
+        details::overlay_when_narrow(&widgets.bin, &widgets.split);
         ComponentParts { model, widgets }
     }
 
@@ -253,7 +311,14 @@ impl Component for SourcePage {
                 }
             }
             Input::Reload => self.load(&sender),
-            Input::Imported(path) => self.files.mark_imported(&path),
+            Input::Imported(path) => {
+                self.files.mark_imported(&path);
+                self.details.emit(details::Input::Refresh);
+            }
+            Input::Selected => self
+                .details
+                .emit(details::Input::Show(self.files.selected())),
+            Input::Unselect => self.files.unselect(),
             Input::Ended(imported) => self.to_review = imported,
             Input::Filter(filter) => self.files.set_filter(filter),
             Input::Import => {
@@ -284,6 +349,7 @@ impl Component for SourcePage {
             Ok(files) => self.files.show(files),
             Err(error) => toast::show_error(error),
         }
+        self.details.emit(details::Input::Refresh);
         if !self.is_loaded {
             self.is_loaded = true;
             self.files.reset_filter();

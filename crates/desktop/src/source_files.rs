@@ -12,10 +12,13 @@ use relm4::{
     typed_view::list::{RelmListItem, TypedListView},
 };
 
-use crate::file_set::{FileSet, Filter};
+use crate::{
+    details::Selected,
+    file_set::{FileSet, Filter},
+};
 
 pub struct SourceFiles {
-    list: TypedListView<FileRow, gtk::NoSelection>,
+    list: TypedListView<FileRow, gtk::SingleSelection>,
     /// The files, where done means imported.
     files: FileSet,
 }
@@ -23,14 +26,45 @@ pub struct SourceFiles {
 impl SourceFiles {
     pub fn new() -> Self {
         let files = FileSet::new();
-        let mut list = TypedListView::<FileRow, gtk::NoSelection>::new();
+        let mut list = TypedListView::<FileRow, gtk::SingleSelection>::new();
         let shows = files.predicate();
         list.add_filter(move |row| shows(&row.is_imported));
+        // Otherwise the first file would be selected from the start.
+        list.selection_model.set_autoselect(false);
+        list.selection_model.set_can_unselect(true);
         Self { list, files }
     }
 
     pub fn view(&self) -> &gtk::ListView {
         &self.list.view
+    }
+
+    /// Calls `on_change` whenever another file is selected, or none.
+    pub fn connect_selected(&self, on_change: impl Fn() + 'static) {
+        self.list
+            .selection_model
+            .connect_selected_item_notify(move |_| on_change());
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.list.selection_model.selected_item().is_some()
+    }
+
+    pub fn selected(&self) -> Option<Selected> {
+        let row = self
+            .list
+            .get_visible(self.list.selection_model.selected())?;
+        let row = row.borrow();
+        Some(Selected {
+            file: row.file.clone(),
+            is_done: row.is_imported.clone(),
+        })
+    }
+
+    pub fn unselect(&self) {
+        self.list
+            .selection_model
+            .set_selected(gtk::INVALID_LIST_POSITION);
     }
 
     pub fn len(&self) -> usize {

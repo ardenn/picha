@@ -60,7 +60,7 @@ pub fn thumbnail(
     if saved.is_file() {
         return Ok(saved);
     }
-    let small = shrink(file)?;
+    let small = shrink(file, MAX_SIDE)?;
     save(&small, folder, &saved).map_err(|source| ThumbnailError::Save {
         folder: folder.to_owned(),
         source,
@@ -94,14 +94,21 @@ pub fn for_file(
     thumbnail(&file.path, &checksum, folder)
 }
 
-fn shrink(file: &Path) -> Result<DynamicImage, PreviewError> {
+/// Opens a photo or video as an image whose longest side is at most `max_side` pixels, the right way up.
+///
+/// Nothing is saved. As with [`thumbnail`], this must not run on a thread that has to stay responsive.
+///
+/// # Errors
+///
+/// Returns an error if the file can't be read.
+pub fn shrink(file: &Path, max_side: u32) -> Result<DynamicImage, PreviewError> {
     let Preview {
         mut image,
         orientation,
-    } = preview::open(file, MAX_SIDE)?;
+    } = preview::open(file, max_side)?;
     // Would also enlarge a smaller one.
-    if image.width().max(image.height()) > MAX_SIDE {
-        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    if image.width().max(image.height()) > max_side {
+        image = image.thumbnail(max_side, max_side);
     }
     image.apply_orientation(orientation);
     Ok(image)

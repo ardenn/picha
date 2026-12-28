@@ -1,0 +1,278 @@
+//! What a photo or video says about itself: the camera, the exposure, and when and where it was taken.
+
+use std::{collections::HashMap, path::Path};
+
+use jiff::{civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset};
+use serde_json::Value;
+
+use crate::preview::{PreviewError, exiftool};
+
+/// Why the metadata of a file can't be read.
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataError {
+    #[error(transparent)]
+    Exiftool(#[from] PreviewError),
+    #[error("could not understand the output of `exiftool`")]
+    Parse(#[from] serde_json::Error),
+}
+
+/// What is known about a photo or video. Anything can be missing.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Metadata {
+    /// The make and model.
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    /// In seconds.
+    pub exposure_time: Option<f64>,
+    /// The aperture, such as 2.8.
+    pub f_number: Option<f64>,
+    pub iso: Option<f64>,
+    /// What the camera's clock said.
+    pub taken: Option<DateTime>,
+    /// How far the camera's clock was from UTC, if it recorded that.
+    pub offset: Option<Offset>,
+    pub position: Option<Position>,
+    /// How long a video is, in seconds.
+    pub duration: Option<f64>,
+    /// How many frames a video has for each second.
+    pub frame_rate: Option<f64>,
+}
+
+/// A place on Earth, in degrees. South and west are negative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Position {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// What to ask for. A `#` gives the bare number, rather than text for people to read.
+const TAGS: [&str; 15] = [
+    "-Make",
+    "-Model",
+    "-LensModel",
+    "-LensID",
+    "-ExposureTime#",
+    "-FNumber#",
+    "-ISO#",
+    "-DateTimeOriginal",
+    "-OffsetTimeOriginal",
+    "-CreationDate",
+    "-CreateDate",
+    "-GPSLatitude#",
+    "-GPSLongitude#",
+    "-Duration#",
+    "-VideoFrameRate#",
+];
+
+/// Reads the metadata of a file. This starts a program, so it must not run on a thread that has to stay responsive.
+///
+/// # Errors
+///
+/// Returns an error if `exiftool` isn't installed or can't read the file.
+pub fn read(file: &Path) -> Result<Metadata, MetadataError> {
+    let mut options = vec!["-json"];
+    options.extend(TAGS);
+    let json = exiftool(&options, file)?;
+    parse(&json)
+}
+
+fn parse(json: &[u8]) -> Result<Metadata, MetadataError> {
+    // A list with an object for each file.
+    let files: Vec<Tags> = serde_json::from_slice(json)?;
+    Ok(files.first().map(Tags::metadata).unwrap_or_default())
+}
+
+/// The tags of one file. A value that looks like a number is given as one, even in a tag that holds text, so the types
+/// are only settled here.
+#[derive(serde::Deserialize)]
+struct Tags(HashMap<String, Value>);
+
+impl Tags {
+    fn text(&self, tag: &str) -> Option<String> {
+        let text = match self.0.get(tag)? {
+            Value::String(text) => text.trim().to_owned(),
+            Value::Number(number) => number.to_string(),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn number(&self, tag: &str) -> Option<f64> {
+        let number: f64 = match self.0.get(tag)? {
+            Value::Number(number) => number.as_f64()?,
+            Value::String(text) => text.trim().parse().ok()?,
+            _ => return None,
+        };
+        number.is_finite().then_some(number)
+    }
+
+    /// A number that means nothing when it is zero, as some cameras write for a lens they don't know.
+    fn positive(&self, tag: &str) -> Option<f64> {
+        self.number(tag).filter(|number| *number > 0.0)
+    }
+
+    fn metadata(&self) -> Metadata {
+        let (taken, offset) = self.taken().unzip();
+        Metadata {
+            camera: camera(self.text("Make"), self.text("Model")),
+            lens: self.text("LensModel").or_else(|| {
+                self.text("LensID")
+                    .filter(|lens| !lens.starts_with("Unknown"))
+            }),
+            exposure_time: self.positive("ExposureTime"),
+            f_number: self.positive("FNumber"),
+            iso: self.positive("ISO"),
+            taken,
+            offset: offset.flatten(),
+            position: self.position(),
+            duration: self.positive("Duration"),
+            frame_rate: self.positive("VideoFrameRate"),
+        }
+    }
+
+    /// Photos have the first of these, iPhone videos the second, and other videos the last.
+    fn taken(&self) -> Option<(DateTime, Option<Offset>)> {
+        if let Some((taken, offset)) = self.time("DateTimeOriginal") {
+            let recorded = || parse_offset(&self.text("OffsetTimeOriginal")?);
+            return Some((taken, offset.or_else(recorded)));
+        }
+        // The last should be in UTC, but many cameras write their local time, so its offset counts as unknown.
+        self.time("CreationDate")
+            .or_else(|| self.time("CreateDate"))
+    }
+
+    /// Reads a time such as "2026:10:11 09:42:17", which can have an offset after it.
+    fn time(&self, tag: &str) -> Option<(DateTime, Option<Offset>)> {
+        let text = self.text(tag)?;
+        let (time, offset) = text.split_at_checked("2026:10:11 09:42:17".len())?;
+        // A camera whose clock was never set writes zeros, which isn't a date.
+        let time = DateTime::strptime("%Y:%m:%d %H:%M:%S", time).ok()?;
+        Some((time, parse_offset(offset)))
+    }
+
+    fn position(&self) -> Option<Position> {
+        let position = Position {
+            latitude: self.number("GPSLatitude")?,
+            longitude: self.number("GPSLongitude")?,
+        };
+        // Written by some cameras that have GPS but didn't know where they were.
+        let is_unknown = position.latitude == 0.0 && position.longitude == 0.0;
+        (!is_unknown).then_some(position)
+    }
+}
+
+/// Reads an offset such as "+03:00".
+fn parse_offset(text: &str) -> Option<Offset> {
+    match text.trim() {
+        "Z" => Some(Offset::UTC),
+        text => BrokenDownTime::parse("%:z", text).ok()?.offset(),
+    }
+}
+
+/// Joins the make and model, unless the model already starts with the make, as in "Canon" and "Canon EOS R6".
+fn camera(make: Option<String>, model: Option<String>) -> Option<String> {
+    let (Some(make), Some(model)) = (&make, &model) else {
+        return model.or(make);
+    };
+    let first_word = |text: &str| text.split(' ').next().map(str::to_lowercase);
+    if first_word(make) == first_word(model) {
+        Some(model.clone())
+    } else {
+        Some(format!("{make} {model}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use image::RgbImage;
+    use jiff::civil::date;
+
+    use super::*;
+
+    fn parse_one(tags: &str) -> Metadata {
+        parse(format!("[{{{tags}}}]").as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn reads_a_photo() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.jpg");
+        RgbImage::new(6, 4).save(&file).unwrap();
+        assert_eq!(read(&file).unwrap(), Metadata::default());
+
+        let written = Command::new("exiftool")
+            .args(["-q", "-overwrite_original"])
+            .args(["-Make=Canon", "-Model=Canon EOS R6"])
+            .args(["-LensModel=RF24-105mm F4 L IS USM", "-ExposureTime=0.002"])
+            .args(["-FNumber=8", "-ISO=200"])
+            .args(["-DateTimeOriginal=2026:10:11 09:42:17"])
+            .args(["-OffsetTimeOriginal=+03:00"])
+            .args(["-GPSLatitude=1.25", "-GPSLatitudeRef=S"])
+            .args(["-GPSLongitude=36.75", "-GPSLongitudeRef=E"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let expected = Metadata {
+            camera: Some("Canon EOS R6".to_owned()),
+            lens: Some("RF24-105mm F4 L IS USM".to_owned()),
+            exposure_time: Some(0.002),
+            f_number: Some(8.0),
+            iso: Some(200.0),
+            taken: Some(date(2026, 10, 11).at(9, 42, 17, 0)),
+            offset: Some(Offset::from_seconds(3 * 3600).unwrap()),
+            position: Some(Position {
+                latitude: -1.25,
+                longitude: 36.75,
+            }),
+            duration: None,
+            frame_rate: None,
+        };
+        assert_eq!(read(&file).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error() {
+        assert!(read(Path::new("/nowhere/a.jpg")).is_err());
+    }
+
+    #[test]
+    fn takes_text_that_looks_like_a_number() {
+        let metadata = parse_one(r#""Model": 5000, "ISO": "200""#);
+        assert_eq!(metadata.camera.as_deref(), Some("5000"));
+        assert_eq!(metadata.iso, Some(200.0));
+    }
+
+    #[test]
+    fn reads_the_time_of_a_video() {
+        let phone = parse_one(
+            r#""CreationDate": "2026:10:11 09:42:17-08:00", "CreateDate": "2026:10:11 17:42:17""#,
+        );
+        assert_eq!(phone.taken, Some(date(2026, 10, 11).at(9, 42, 17, 0)));
+        assert_eq!(phone.offset, Offset::from_seconds(-8 * 3600).ok());
+
+        let camera = parse_one(r#""CreateDate": "2026:10:11 09:42:17""#);
+        assert_eq!(camera.taken, phone.taken);
+        assert_eq!(camera.offset, None);
+    }
+
+    #[test]
+    fn leaves_out_what_the_camera_did_not_know() {
+        let metadata = parse_one(
+            r#""DateTimeOriginal": "0000:00:00 00:00:00", "GPSLatitude": 0, "GPSLongitude": 0, "FNumber": 0,
+               "ExposureTime": "undef", "LensID": "Unknown (61182)", "Make": " ""#,
+        );
+        assert_eq!(metadata, Metadata::default());
+    }
+
+    #[test]
+    fn names_the_make_once() {
+        let name = |make: &str, model: &str| camera(Some(make.to_owned()), Some(model.to_owned()));
+        assert_eq!(name("Canon", "Canon EOS R6").unwrap(), "Canon EOS R6");
+        assert_eq!(name("NIKON CORPORATION", "NIKON Z 6").unwrap(), "NIKON Z 6");
+        assert_eq!(name("GoPro", "HERO13 Black").unwrap(), "GoPro HERO13 Black");
+        assert_eq!(camera(None, None), None);
+    }
+}

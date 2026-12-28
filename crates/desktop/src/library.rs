@@ -10,7 +10,8 @@ use adw::{glib, prelude::*};
 use jiff::{ZonedDateTime, civil::Date};
 use picha_core::{ServerId, database::Database, library, media::MediaKind, scan::MediaFile};
 use relm4::{
-    Component, ComponentParts, ComponentSender, RelmWidgetExt, adw,
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    adw,
     binding::BoolBinding,
     gtk,
     typed_view::grid::{RelmGridItem, TypedGridView},
@@ -18,6 +19,7 @@ use relm4::{
 use tracing::debug;
 
 use crate::{
+    details::{self, Details, Labels, Selected},
     file_set::{FileSet, Filter},
     progress::Activity,
     thumbnails::Thumbnails,
@@ -35,8 +37,10 @@ pub struct Library {
     files: FileSet,
     /// Whether a folder has been read.
     is_loaded: bool,
-    grid: TypedGridView<Tile, gtk::NoSelection>,
+    grid: TypedGridView<Tile, gtk::SingleSelection>,
     thumbnails: Thumbnails,
+    /// The panel about the selected file.
+    details: Controller<Details>,
     /// Whether a sync could be started now.
     can_sync: bool,
     activity: Activity,
@@ -55,6 +59,10 @@ pub enum Input {
     InImmich(PathBuf),
     /// The page is about to be opened.
     Opening,
+    /// Another file was selected, or none.
+    Selected,
+    /// Close the details.
+    Unselect,
     /// A filter was chosen.
     Filter(Filter),
 }
@@ -170,46 +178,73 @@ impl Component for Library {
                 set_fraction: model.activity.fraction(),
             },
 
-            gtk::Box {
-                adw::StatusPage {
-                    set_hexpand: true,
-                    #[watch]
-                    set_visible: model.shows_nothing(),
-                    #[watch]
-                    set_icon_name: Some(model.message().icon),
-                    #[watch]
-                    set_title: model.message().title,
-                    #[watch]
-                    set_description: Some(model.message().text),
-                },
+            // Tells its breakpoints how wide it is.
+            #[name = "bin"]
+            adw::BreakpointBin {
+                // Has to be given, as the breakpoints decide what fits in it.
+                set_size_request: (320, 240),
 
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+                // Content with a panel at one side, which can be hidden.
+                #[wrap(Some)]
+                #[name = "split"]
+                set_child = &adw::OverlaySplitView {
+                    set_sidebar_position: gtk::PackType::End,
+                    set_min_sidebar_width: 280.0,
+                    set_max_sidebar_width: 340.0,
+                    set_sidebar: Some(model.details.widget()),
+                    // The panel is there for as long as a file is selected.
                     #[watch]
-                    set_visible: !model.shows_nothing(),
-
-                    // The day of the photos at the top of the grid. Changed as it scrolls.
-                    #[name = "day_label"]
-                    gtk::Label {
-                        set_xalign: 0.0,
-                        set_margin_top: 12,
-                        set_margin_start: 18,
-                        set_margin_end: 18,
-                        add_css_class: "heading",
+                    set_show_sidebar: model.has_selection(),
+                    // On top of the files, it can also be hidden by clicking beside it.
+                    connect_show_sidebar_notify[sender] => move |split| {
+                        if !split.shows_sidebar() {
+                            sender.input(Input::Unselect);
+                        }
                     },
 
-                    #[name = "scroller"]
-                    gtk::ScrolledWindow {
-                        set_hexpand: true,
-                        set_vexpand: true,
+                    #[wrap(Some)]
+                    set_content = &gtk::Box {
+                        adw::StatusPage {
+                            set_hexpand: true,
+                            #[watch]
+                            set_visible: model.shows_nothing(),
+                            #[watch]
+                            set_icon_name: Some(model.message().icon),
+                            #[watch]
+                            set_title: model.message().title,
+                            #[watch]
+                            set_description: Some(model.message().text),
+                        },
 
-                        // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
-                        #[local_ref]
-                        grid -> gtk::GridView {
-                            set_margin_all: 6,
-                            // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
-                            // fit, so a higher limit uses more memory.
-                            set_max_columns: 14,
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            #[watch]
+                            set_visible: !model.shows_nothing(),
+
+                            // The day of the photos at the top of the grid. Changed as it scrolls.
+                            #[name = "day_label"]
+                            gtk::Label {
+                                set_xalign: 0.0,
+                                set_margin_top: 12,
+                                set_margin_start: 18,
+                                set_margin_end: 18,
+                                add_css_class: "heading",
+                            },
+
+                            #[name = "scroller"]
+                            gtk::ScrolledWindow {
+                                set_hexpand: true,
+                                set_vexpand: true,
+
+                                // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
+                                #[local_ref]
+                                grid -> gtk::GridView {
+                                    set_margin_all: 6,
+                                    // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
+                                    // fit, so a higher limit uses more memory.
+                                    set_max_columns: 14,
+                                },
+                            },
                         },
                     },
                 },
@@ -223,9 +258,26 @@ impl Component for Library {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let files = FileSet::new();
-        let mut grid = TypedGridView::<Tile, gtk::NoSelection>::new();
+        let mut grid = TypedGridView::<Tile, gtk::SingleSelection>::new();
         let shows = files.predicate();
         grid.add_filter(move |tile| shows(&tile.is_in_immich));
+        // Otherwise the first file would be selected from the start.
+        grid.selection_model.set_autoselect(false);
+        grid.selection_model.set_can_unselect(true);
+        grid.selection_model.connect_selected_item_notify({
+            let sender = sender.clone();
+            move |_| sender.input(Input::Selected)
+        });
+        let labels = Labels {
+            title: "Immich",
+            done: "In Immich",
+            not_done: "Not uploaded yet",
+        };
+        let details = Details::builder()
+            .launch(labels)
+            .forward(sender.input_sender(), |details::Output::Close| {
+                Input::Unselect
+            });
         let model = Library {
             folder: None,
             server: None,
@@ -233,11 +285,13 @@ impl Component for Library {
             is_loaded: false,
             grid,
             thumbnails: Thumbnails::new(),
+            details,
             can_sync: false,
             activity: Activity::Idle,
         };
         let grid = &model.grid.view;
         let widgets = view_output!();
+        details::overlay_when_narrow(&widgets.bin, &widgets.split);
         // How far the grid is scrolled.
         let adjustment = widgets.scroller.vadjustment();
         let thumbnails = model.thumbnails.clone();
@@ -252,7 +306,7 @@ impl Component for Library {
         let show_day = {
             let adjustment = adjustment.clone();
             let label = widgets.day_label.clone();
-            move |items: &gtk::NoSelection| {
+            move |items: &gtk::SingleSelection| {
                 let top = adjustment.value() / adjustment.upper();
                 if let Some(time) = time_at(items, position_at(top, items.n_items())) {
                     label.set_label(&day(time, ZonedDateTime::now().date()));
@@ -288,11 +342,17 @@ impl Component for Library {
             }
             Input::InImmich(path) => {
                 self.files.mark_done(&path);
+                self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
             // Moves out the files that have been labelled since the filter was chosen.
             Input::Opening => self.set_filter(self.files.filter()),
             Input::Filter(filter) => self.set_filter(filter),
+            Input::Selected => self.details.emit(details::Input::Show(self.selected())),
+            Input::Unselect => {
+                let selection = &self.grid.selection_model;
+                selection.set_selected(gtk::INVALID_LIST_POSITION);
+            }
         }
     }
 
@@ -310,6 +370,7 @@ impl Component for Library {
                 files,
             } if self.folder.as_ref() == Some(&folder) && self.server == server => {
                 self.show(&folder, files);
+                self.details.emit(details::Input::Refresh);
                 self.report_not_uploaded(&sender);
             }
             CommandOutput::Loaded { .. } => {}
@@ -342,6 +403,21 @@ impl Library {
     fn set_filter(&mut self, filter: Filter) {
         self.files.set_filter(filter);
         self.grid.notify_filter_changed(0);
+    }
+
+    fn has_selection(&self) -> bool {
+        self.grid.selection_model.selected_item().is_some()
+    }
+
+    fn selected(&self) -> Option<Selected> {
+        let tile = self
+            .grid
+            .get_visible(self.grid.selection_model.selected())?;
+        let tile = tile.borrow();
+        Some(Selected {
+            file: tile.file.clone(),
+            is_done: tile.is_in_immich.clone(),
+        })
     }
 
     fn report_not_uploaded(&self, sender: &ComponentSender<Self>) {
@@ -415,7 +491,7 @@ fn counts(files: usize, new: usize) -> String {
 }
 
 /// When the photo at this position in the grid was taken.
-fn time_at(items: &gtk::NoSelection, position: u32) -> Option<SystemTime> {
+fn time_at(items: &gtk::SingleSelection, position: u32) -> Option<SystemTime> {
     // Relm4 wraps each tile in an object, as GTK's lists only take those.
     let item = items
         .item(position)?

@@ -2,6 +2,7 @@
 
 mod add_source;
 mod app;
+mod details;
 mod file_set;
 mod folder_chooser;
 mod job_row;
