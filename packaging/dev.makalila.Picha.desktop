@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Picha
+GenericName=Photo Importer
+Comment=Import, prepare and upload photos to Immich
+Exec=picha-desktop %F
+Icon=dev.makalila.Picha
+Terminal=false
+StartupNotify=true
+Categories=GNOME;GTK;Graphics;Photography;
+Keywords=Immich;Photo;Video;Import;Upload;Geotag;GPX;GoPro;Camera;
+MimeType=application/gpx+xml;
+X-GNOME-UsesNotifications=true

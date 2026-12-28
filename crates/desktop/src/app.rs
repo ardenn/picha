@@ -279,6 +279,14 @@ impl Server {
 }
 
 /// What happens in the window, on the welcome screen or in a dialog.
+/// What the window starts with.
+pub struct Start {
+    /// The server to use, instead of the default one.
+    pub server: Option<ServerId>,
+    /// GPX files to open.
+    pub tracks: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum Input {
     ServerAdded(Connection),
@@ -322,6 +330,8 @@ pub enum Input {
     },
     /// Add locations to photos in the library.
     Geotag(library::Geotag),
+    /// Picha was asked to open these GPX files.
+    OpenTracks(Vec<PathBuf>),
     CloseGeotag,
     /// Open the viewer.
     View(viewer::Init),
@@ -374,7 +384,7 @@ pub enum CommandOutput {
 #[relm4::component(pub)]
 impl Component for App {
     /// The server to use, instead of the default one.
-    type Init = Option<ServerId>;
+    type Init = Start;
     type Input = Input;
     type Output = ();
     type CommandOutput = CommandOutput;
@@ -647,7 +657,7 @@ impl Component for App {
     }
 
     fn init(
-        id: Self::Init,
+        Start { server: id, tracks }: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -736,6 +746,7 @@ impl Component for App {
         model.look_up_server(&sender);
         load_sources(&sender);
         model.load_library();
+        model.open_tracks(tracks);
         let menu = gio::Menu::new();
         menu.append(Some("Preferences"), Some("win.preferences"));
         let welcome_form = model.welcome_form.widget();
@@ -836,6 +847,7 @@ impl Component for App {
                 self.start_edit(work, description, &sender);
             }
             Input::Geotag(photos) => self.open_geotag(photos, &sender),
+            Input::OpenTracks(tracks) => self.open_tracks(tracks),
             Input::CloseGeotag => self.close_geotag(),
             Input::View(files) => self.open_viewer(files, &sender),
             Input::SaveStill(still) => self.save_still(still, &sender),
@@ -1207,9 +1219,26 @@ impl App {
                 geotag::Output::Close => Input::CloseGeotag,
                 geotag::Output::Write { description, edits } => Input::Edit { description, edits },
             });
+        if !photos.tracks.is_empty() {
+            page.emit(geotag::Input::TracksChosen(photos.tracks));
+        }
         self.pages.add_named(page.widget(), Some("geotag"));
         self.geotag = Some(page);
         self.show_page(Page::Library);
+    }
+
+    /// Adds the tracks to the page for adding locations, which is opened first if it isn't yet.
+    fn open_tracks(&mut self, tracks: Vec<PathBuf>) {
+        if tracks.is_empty() {
+            return;
+        }
+        match &self.geotag {
+            Some(page) => {
+                page.emit(geotag::Input::TracksChosen(tracks));
+                self.show_page(Page::Library);
+            }
+            None => self.library.emit(library::Input::OpenTracks(tracks)),
+        }
     }
 
     fn close_geotag(&mut self) {

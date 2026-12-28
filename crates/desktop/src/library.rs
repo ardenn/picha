@@ -83,6 +83,8 @@ pub struct Library {
     labelling: CancellationToken,
     /// What to do as soon as it is known which photos have no location.
     after_locating: After,
+    /// GPX files that Picha was asked to open, until it is known which photos have no location.
+    opened_tracks: Vec<PathBuf>,
     /// Whether a sync could be started now.
     can_sync: bool,
     activity: Activity,
@@ -109,6 +111,8 @@ pub enum Input {
     LocateSelected,
     /// Add locations to the photos without one.
     AddLocations,
+    /// Add locations to the photos without one, from these GPX files.
+    OpenTracks(Vec<PathBuf>),
     /// Open the file at this position in the grid in the viewer.
     View(u32),
     /// Open the selected file in the viewer.
@@ -178,6 +182,8 @@ pub struct Geotag {
     /// The other halves of pairs of a raw photo and a JPEG.
     pub paired: Vec<MediaFile>,
     pub thumbnails: Thumbnails,
+    /// GPX files to use, besides those from the folders in the settings.
+    pub tracks: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -459,29 +465,7 @@ impl Component for Library {
             let sender = sender.clone();
             move |_, position| sender.input(Input::View(position))
         });
-        let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed({
-            let sender = sender.clone();
-            move |_, key, _, _| {
-                if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
-                    sender.input(Input::Trash);
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            }
-        });
-        grid.view.add_controller(keys);
-        // Drag from a gap between the photos to select those in a rectangle.
-        grid.view.set_enable_rubberband(true);
-        grid.selection_model.connect_selection_changed({
-            let sender = sender.clone();
-            move |_, _, _| sender.input(Input::Selected)
-        });
-        // A selected photo can also go away, which doesn't count as a change of the selection.
-        grid.selection_model.connect_items_changed({
-            let sender = sender.clone();
-            move |_, _, _, _| sender.input(Input::Selected)
-        });
+        follow_grid(&grid, &sender);
         let labels = Labels {
             title: "Immich",
             done: "Uploaded",
@@ -517,6 +501,7 @@ impl Component for Library {
             is_locating: false,
             labelling: CancellationToken::new(),
             after_locating: After::Nothing,
+            opened_tracks: Vec::new(),
             can_sync: false,
             activity: Activity::Idle,
         };
@@ -598,12 +583,13 @@ impl Component for Library {
             Input::Sync => _ = sender.output(Output::hold_back(None)),
             Input::Selected => self.show_selected(),
             Input::ShiftTime => self.open_shift_time(&sender, root),
-            Input::LocateSelected => self.geotag(&self.shown, &sender),
-            Input::AddLocations => {
-                let is_unlocated = |marks: &Marks| marks.is_unlocated.value();
-                let files = self.files.iter().filter(|(_, marks)| is_unlocated(marks));
-                let files: Vec<_> = files.map(|(file, _)| file.clone()).collect();
-                self.geotag(&files, &sender);
+            Input::LocateSelected => self.geotag(&self.shown, Vec::new(), &sender),
+            Input::AddLocations => self.geotag(&self.unlocated(), Vec::new(), &sender),
+            Input::OpenTracks(tracks) => {
+                self.opened_tracks.extend(tracks);
+                if self.is_loaded && !self.is_locating {
+                    self.use_opened_tracks(&sender);
+                }
             }
             Input::View(position) => {
                 if let Some(tile) = self.grid.get_visible(position) {
@@ -760,6 +746,7 @@ impl Library {
         photos.retain(|photo| self.located.insert(photo.clone()));
         if photos.is_empty() {
             self.upload_if_asked(sender);
+            self.use_opened_tracks(sender);
             return;
         }
         debug!("looking for the locations of {} photos", photos.len());
@@ -821,6 +808,26 @@ impl Library {
         };
         // Only fails if the window has been closed.
         let _ = sender.output(output);
+    }
+
+    /// Deals with [`Input::OpenTracks`], now that every photo has been looked at.
+    fn use_opened_tracks(&mut self, sender: &ComponentSender<Self>) {
+        let tracks = std::mem::take(&mut self.opened_tracks);
+        if tracks.is_empty() {
+            return;
+        }
+        let photos = self.unlocated();
+        if photos.is_empty() {
+            toast::show("Every photo in the library has a location already");
+        } else {
+            self.geotag(&photos, tracks, sender);
+        }
+    }
+
+    fn unlocated(&self) -> Vec<MediaFile> {
+        let files = self.files.iter();
+        let unlocated = files.filter(|(_, marks)| marks.is_unlocated.value());
+        unlocated.map(|(file, _)| file.clone()).collect()
     }
 
     /// The selected files that aren't on this server yet.
@@ -955,7 +962,7 @@ impl Library {
     }
 
     /// Opens the page to add locations to those of these files that can have one.
-    fn geotag(&self, files: &[MediaFile], sender: &ComponentSender<Self>) {
+    fn geotag(&self, files: &[MediaFile], tracks: Vec<PathBuf>, sender: &ComponentSender<Self>) {
         let can_change = |file: &&MediaFile| {
             location::is_expected(file.kind) && !self.uploaded.contains(&file.path)
         };
@@ -966,6 +973,7 @@ impl Library {
             files: files.iter().filter(can_change).cloned().collect(),
             paired: paired.into_iter().filter(can_change).cloned().collect(),
             thumbnails: self.thumbnails.clone(),
+            tracks,
         }));
     }
 
@@ -1086,6 +1094,33 @@ struct Message {
     icon: &'static str,
     title: &'static str,
     text: &'static str,
+}
+
+/// Has the grid report changes of the selection and the Delete key.
+fn follow_grid(grid: &TypedGridView<Tile, gtk::MultiSelection>, sender: &ComponentSender<Library>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed({
+        let sender = sender.clone();
+        move |_, key, _, _| {
+            if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) {
+                sender.input(Input::Trash);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    grid.view.add_controller(keys);
+    // Drag from a gap between the photos to select those in a rectangle.
+    grid.view.set_enable_rubberband(true);
+    grid.selection_model.connect_selection_changed({
+        let sender = sender.clone();
+        move |_, _, _| sender.input(Input::Selected)
+    });
+    // A selected photo can also go away, which doesn't count as a change of the selection.
+    grid.selection_model.connect_items_changed({
+        let sender = sender.clone();
+        move |_, _, _, _| sender.input(Input::Selected)
+    });
 }
 
 /// The heading and text of the question about photos without a location.

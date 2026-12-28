@@ -593,7 +593,11 @@ impl Component for Geotag {
                         self.offset_rows.push(row);
                     }
                     self.fill(session);
-                    self.tracks.extend(tracks);
+                    // One that was opened with Picha may be in those folders too.
+                    let known: Vec<_> = self.tracks.iter().map(|row| row.path.clone()).collect();
+                    let tracks = tracks.into_iter();
+                    self.tracks
+                        .extend(tracks.filter(|(path, _)| !known.contains(path)));
                     self.tracks_changed();
                 }
                 Err(error) => {

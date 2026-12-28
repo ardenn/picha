@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.makalila.Picha</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Picha</name>
+  <summary>Import, prepare and upload photos to Immich</summary>
+  <developer id="dev.makalila">
+    <name>Makalila</name>
+  </developer>
+  <description>
+    <p>
+      Picha is a desktop companion for Immich, the self-hosted photo server. It takes photos and videos from a camera
+      card to your server, and helps to put them in order on the way.
+    </p>
+    <ul>
+      <li>Copy only what is new from cards and folders, checked and sorted by day</li>
+      <li>Correct times, and add locations from GPX tracks or a map, before uploading</li>
+      <li>Undo changes to metadata</li>
+      <li>Upload several files at once, with pause and retry</li>
+      <li>Play GoPro videos beside a map and charts of their telemetry</li>
+    </ul>
+    <p>It needs an Immich server and an API key. Picha isn't part of the Immich project.</p>
+  </description>
+  <launchable type="desktop-id">dev.makalila.Picha.desktop</launchable>
+  <url type="homepage">https://github.com/ardenn/picha</url>
+  <url type="bugtracker">https://github.com/ardenn/picha/issues</url>
+  <provides>
+    <binary>picha</binary>
+    <binary>picha-desktop</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">600</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-28">
+      <description><p>The first release.</p></description>
+    </release>
+  </releases>
+</component>

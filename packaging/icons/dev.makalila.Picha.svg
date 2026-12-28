@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a5fb4"/>
+      <stop offset="0.6" stop-color="#ff7800"/>
+      <stop offset="1" stop-color="#f8e45c"/>
+    </linearGradient>
+    <clipPath id="photo"><rect x="20" y="24" width="88" height="68" rx="6"/></clipPath>
+  </defs>
+  <!-- The edge below the card, as if it had some thickness. -->
+  <rect x="10" y="18" width="108" height="98" rx="14" fill="#c0bfbc"/>
+  <rect x="10" y="14" width="108" height="98" rx="14" fill="#ffffff"/>
+  <g clip-path="url(#photo)">
+    <rect x="20" y="24" width="88" height="68" fill="url(#sky)"/>
+    <circle cx="64" cy="64" r="15" fill="#f9f06b"/>
+    <path d="M20 78 L46 52 L70 78 L86 64 L108 84 V92 H20 Z" fill="#613583"/>
+    <path d="M20 86 Q44 72 66 84 T108 82 V92 H20 Z" fill="#241f31"/>
+  </g>
+  <rect x="50" y="99" width="28" height="5" rx="2.5" fill="#deddda"/>
+</svg>
