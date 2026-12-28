@@ -1,6 +1,7 @@
 //! One `exiftool` that keeps running, as starting it takes far longer than reading a photo with it.
 
 use std::{
+    ffi::OsStr,
     io::{self, ErrorKind},
     os::unix::ffi::OsStrExt,
     path::{self, Path},
@@ -75,10 +76,14 @@ impl Exiftool {
     ///
     /// Returns an error if `exiftool` can't be started or stops halfway. If it runs but reports a failure, that is in
     /// the answer.
-    pub async fn run(&self, options: &[&str], files: &[&Path]) -> Result<Answer, ExiftoolError> {
+    pub async fn run(
+        &self,
+        options: &[impl AsRef<OsStr>],
+        files: &[&Path],
+    ) -> Result<Answer, ExiftoolError> {
         let mut arguments = Vec::new();
         for option in options {
-            push_argument(&mut arguments, option.as_bytes());
+            push_argument(&mut arguments, option.as_ref().as_bytes());
         }
         for file in files {
             // Starts with a slash, so it can't be taken for an option.

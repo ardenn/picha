@@ -2,6 +2,7 @@ pub mod config;
 pub mod connection;
 pub mod copy;
 pub mod database;
+pub mod edit;
 pub mod exiftool;
 pub mod hash;
 pub mod immich;

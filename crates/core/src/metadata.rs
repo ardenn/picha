@@ -202,7 +202,7 @@ impl Tags {
 }
 
 /// Reads an offset such as "+03:00".
-fn parse_offset(text: &str) -> Option<Offset> {
+pub(crate) fn parse_offset(text: &str) -> Option<Offset> {
     match text.trim() {
         "Z" => Some(Offset::UTC),
         text => BrokenDownTime::parse("%:z", text).ok()?.offset(),

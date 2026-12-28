@@ -5,6 +5,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 use directories::ProjectDirs;
@@ -15,13 +16,14 @@ use rusqlite::{
 };
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
-use crate::{ServerId, hash::Checksum, scan::MediaFile};
+use crate::{ServerId, edit::TagChange, hash::Checksum, scan::MediaFile};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
 const STEPS: &[M] = &[
     M::up(include_str!("migrations/1-initial.sql")),
     M::up(include_str!("migrations/2-locations.sql")),
+    M::up(include_str!("migrations/3-edits.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -70,7 +72,7 @@ pub enum DatabaseError {
         path: PathBuf,
         source: rusqlite_migration::Error,
     },
-    #[error("the name of the folder {} isn't valid text, so it can't be saved", .0.display())]
+    #[error("the name of {} isn't valid text, so it can't be saved", .0.display())]
     NotText(PathBuf),
     #[error("could not read or change the database")]
     Query(#[from] rusqlite::Error),
@@ -390,6 +392,231 @@ impl Database {
             .prepare_cached("SELECT 1 FROM uploads WHERE server = ?1 AND sha1 = ?2")?;
         Ok(statement.exists((server.to_string(), checksum))?)
     }
+
+    /// Whether any server had a file with these contents at the last sync with it.
+    pub(crate) fn is_on_any_server(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT 1 FROM uploads WHERE sha1 = ?1")?;
+        Ok(statement.exists([checksum])?)
+    }
+
+    /// Where a file with these contents was imported from, if it was.
+    pub(crate) fn import_source(
+        &self,
+        checksum: &Checksum,
+    ) -> Result<Option<PathBuf>, DatabaseError> {
+        let source: Option<String> = self
+            .connection
+            .prepare_cached("SELECT source_path FROM imports WHERE sha1 = ?1")?
+            .query_row([checksum], |row| row.get(0))
+            .optional()?;
+        Ok(source.map(Into::into))
+    }
+
+    /// Starts a batch in the history, and returns its ID. `undoes` is the batch it undoes, if any.
+    pub(crate) fn add_edit_batch(
+        &self,
+        description: &str,
+        undoes: Option<i64>,
+        created_at: Timestamp,
+    ) -> Result<i64, DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO edit_batches (description, created_at, undoes) VALUES (?1, ?2, ?3)",
+            (description, moment(created_at), undoes),
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    pub(crate) fn edit_description(&self, batch: i64) -> Result<String, DatabaseError> {
+        let description = self.connection.query_row(
+            "SELECT description FROM edit_batches WHERE id = ?1",
+            [batch],
+            |row| row.get(0),
+        )?;
+        Ok(description)
+    }
+
+    /// Adds a file to the history, just before it is replaced. The new contents count as imported from the same place, and
+    /// their checksum is saved.
+    pub(crate) fn record_edit(
+        &self,
+        import_folder: &Path,
+        edit: &NewEdit,
+    ) -> Result<(), DatabaseError> {
+        // Undone if it is dropped before the commit.
+        let transaction = self.connection.unchecked_transaction()?;
+        self.connection.execute(
+            "INSERT INTO edited_files (batch, path, old_sha1, new_sha1, old_modified_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                edit.batch,
+                import_path(import_folder, edit.old_file)?,
+                edit.old_checksum,
+                edit.new_checksum,
+                nanoseconds(edit.old_file.modified),
+            ),
+        )?;
+        let file = self.connection.last_insert_rowid();
+        for TagChange { tag, old, new } in edit.tags {
+            self.connection
+                .prepare_cached(
+                    "INSERT INTO edited_tags (file, tag, old_value, new_value) VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute((file, tag, old, new))?;
+        }
+        self.connection.execute(
+            "INSERT INTO imports (sha1, source_path, import_path, imported_at)
+             SELECT ?2, source_path, import_path, imported_at FROM imports WHERE sha1 = ?1
+             ON CONFLICT DO NOTHING",
+            (edit.old_checksum, edit.new_checksum),
+        )?;
+        self.save_checksum(import_folder, edit.new_file, &edit.new_checksum)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Takes a file out of the history again, as it couldn't be replaced after all.
+    pub(crate) fn forget_edit(
+        &self,
+        batch: i64,
+        import_folder: &Path,
+        file: &MediaFile,
+    ) -> Result<(), DatabaseError> {
+        let edited = (batch, import_path(import_folder, file)?);
+        let transaction = self.connection.unchecked_transaction()?;
+        self.connection.execute(
+            "DELETE FROM edited_tags
+             WHERE file IN (SELECT id FROM edited_files WHERE batch = ?1 AND path = ?2)",
+            edited,
+        )?;
+        self.connection.execute(
+            "DELETE FROM edited_files WHERE batch = ?1 AND path = ?2",
+            edited,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Returns the files of a batch, apart from those that were already undone.
+    pub(crate) fn edited_files(&self, batch: i64) -> Result<Vec<EditedFile>, DatabaseError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, path, new_sha1, old_modified_ns FROM edited_files AS edited
+             WHERE batch = ?1 AND NOT EXISTS (
+               SELECT 1 FROM edited_files AS undone
+               JOIN edit_batches ON edit_batches.id = undone.batch
+               WHERE edit_batches.undoes = edited.batch AND undone.path = edited.path
+             )
+             ORDER BY path",
+        )?;
+        let files = statement.query_map([batch], |row| {
+            Ok((
+                row.get::<_, i64>("id")?,
+                EditedFile {
+                    path: row.get::<_, String>("path")?.into(),
+                    new_checksum: row.get("new_sha1")?,
+                    old_modified: from_nanoseconds(row.get("old_modified_ns")?),
+                    tags: Vec::new(),
+                },
+            ))
+        })?;
+        let mut files = files.collect::<Result<Vec<_>, _>>()?;
+
+        let mut statement = self
+            .connection
+            .prepare("SELECT tag, old_value, new_value FROM edited_tags WHERE file = ?1")?;
+        for (id, file) in &mut files {
+            let tags = statement.query_map([*id], |row| {
+                Ok(TagChange {
+                    tag: row.get("tag")?,
+                    old: row.get("old_value")?,
+                    new: row.get("new_value")?,
+                })
+            })?;
+            file.tags = tags.collect::<Result<_, _>>()?;
+        }
+        Ok(files.into_iter().map(|(_, file)| file).collect())
+    }
+
+    /// Returns what was changed, newest first. Batches in which no file was changed are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn edit_history(&self) -> Result<Vec<EditBatch>, DatabaseError> {
+        let mut statement = self.connection.prepare(
+            "SELECT edit_batches.id, description, created_at,
+               count(*) AS files,
+               sum(EXISTS (
+                 SELECT 1 FROM edited_files AS undone
+                 JOIN edit_batches AS undo ON undo.id = undone.batch
+                 WHERE undo.undoes = edited.batch AND undone.path = edited.path
+               )) AS undone,
+               max(EXISTS (SELECT 1 FROM uploads WHERE sha1 = edited.new_sha1)) AS is_uploaded
+             FROM edit_batches JOIN edited_files AS edited ON edited.batch = edit_batches.id
+             GROUP BY edit_batches.id ORDER BY edit_batches.id DESC",
+        )?;
+        let batches = statement.query_map([], |row| {
+            let (files, undone): (u32, u32) = (row.get("files")?, row.get("undone")?);
+            let state = if undone == files {
+                EditState::Undone
+            } else if row.get("is_uploaded")? {
+                EditState::Uploaded
+            } else {
+                EditState::InPlace
+            };
+            Ok(EditBatch {
+                id: row.get("id")?,
+                description: row.get("description")?,
+                created_at: row
+                    .get::<_, String>("created_at")?
+                    .parse()
+                    .unwrap_or_default(),
+                files,
+                state,
+            })
+        })?;
+        Ok(batches.collect::<Result<_, _>>()?)
+    }
+}
+
+/// A file that is about to be replaced by one with other metadata.
+pub(crate) struct NewEdit<'a> {
+    pub batch: i64,
+    pub old_file: &'a MediaFile,
+    pub old_checksum: Checksum,
+    pub new_file: &'a MediaFile,
+    pub new_checksum: Checksum,
+    pub tags: &'a [TagChange],
+}
+
+/// A file in the history.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EditedFile {
+    /// Within the import folder.
+    pub path: PathBuf,
+    pub new_checksum: Checksum,
+    pub old_modified: SystemTime,
+    pub tags: Vec<TagChange>,
+}
+
+/// Files whose metadata was changed in one go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditBatch {
+    pub id: i64,
+    pub description: String,
+    pub created_at: Timestamp,
+    pub files: u32,
+    pub state: EditState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditState {
+    /// It can be undone.
+    InPlace,
+    Undone,
+    /// A server has at least one of the files, so it can't be undone any more.
+    Uploaded,
 }
 
 /// How a file is recognised without reading it.
@@ -404,11 +631,10 @@ impl<'a> Look<'a> {
     /// Returns `None` if the file can't be described exactly, such as when its path isn't valid UTF-8. It is then read
     /// every time.
     fn new(folder: &Path, file: &'a MediaFile) -> Option<Self> {
-        let modified = Timestamp::try_from(file.modified).ok()?;
         Some(Self {
             path: file.path.strip_prefix(folder).ok()?.to_str()?,
             size: file.size.try_into().ok()?,
-            modified_ns: modified.as_nanosecond().try_into().ok()?,
+            modified_ns: nanoseconds(file.modified)?,
         })
     }
 }
@@ -423,6 +649,30 @@ impl FromSql for Checksum {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         FromSql::column_result(value).map(Self::from_bytes)
     }
+}
+
+/// Returns `None` for a time that is centuries away.
+fn nanoseconds(time: SystemTime) -> Option<i64> {
+    let time = Timestamp::try_from(time).ok()?;
+    time.as_nanosecond().try_into().ok()
+}
+
+fn from_nanoseconds(nanoseconds: i64) -> SystemTime {
+    let distance = Duration::from_nanos(nanoseconds.unsigned_abs());
+    if nanoseconds < 0 {
+        SystemTime::UNIX_EPOCH - distance
+    } else {
+        SystemTime::UNIX_EPOCH + distance
+    }
+}
+
+/// Returns a file's path within the import folder. It has to be exact, as the file is looked for there later.
+fn import_path<'a>(import_folder: &Path, file: &'a MediaFile) -> Result<&'a str, DatabaseError> {
+    file.path
+        .strip_prefix(import_folder)
+        .unwrap_or(&file.path)
+        .to_str()
+        .ok_or_else(|| DatabaseError::NotText(file.path.clone()))
 }
 
 /// Returns a folder's path as it is stored, so that `/photos/` and `/photos` are the same.
@@ -442,10 +692,7 @@ fn moment(time: Timestamp) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        thread,
-        time::{Duration, SystemTime},
-    };
+    use std::thread;
 
     use tempfile::TempDir;
 

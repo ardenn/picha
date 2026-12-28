@@ -500,7 +500,9 @@ async fn upload(
 }
 
 /// Runs slow disk or CPU work on a thread set aside for it, so that it doesn't hold up async tasks.
-async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
     match task::spawn_blocking(work).await {
         Ok(result) => result,
         // The work panicked, so carry the panic on here rather than hiding it.
