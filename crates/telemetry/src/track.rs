@@ -47,12 +47,10 @@ pub(crate) fn stretches<'a>(points: impl Iterator<Item = &'a GpsPoint>) -> Vec<V
 }
 
 fn follows(last: &GpsPoint, next: &GpsPoint) -> bool {
-    let seconds = seconds_between(last, next);
-    if seconds <= 0.0 || seconds > MAX_GAP {
-        return false;
-    }
-    let speed = distance(last, next) / seconds;
-    (speed - next.speed).abs() <= MAX_DIFFERENCE.max(next.speed / 2.0)
+    // The clock of older cameras jumps a little between packets, even backwards.
+    let seconds = seconds_between(last, next).abs();
+    let difference = (distance(last, next) - next.speed * seconds).abs();
+    seconds <= MAX_GAP && difference <= MAX_DIFFERENCE.max(next.speed / 2.0) * seconds.max(0.1)
 }
 
 /// By the clock, as a time lapse has much less video than that.
@@ -153,6 +151,15 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(lengths(&points), [5, 8]);
         assert_eq!(lengths(&[point(0)]), [0; 0]);
+    }
+
+    #[test]
+    fn a_clock_that_jumps_a_little_is_no_gap() {
+        let mut points: Vec<_> = (0..6).map(point).collect();
+        let mut back = points[2];
+        back.time -= SignedDuration::from_millis(10);
+        points.insert(3, back);
+        assert_eq!(lengths(&points), [7]);
     }
 
     #[test]
