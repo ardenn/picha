@@ -144,9 +144,9 @@ struct FileRowWidgets {
     icon: gtk::Image,
     name: gtk::Label,
     /// Says that the file is imported.
-    badge: gtk::Label,
-    /// Makes `badge` follow the file.
-    badge_binding: Option<glib::Binding>,
+    mark: gtk::Image,
+    /// Makes `mark` follow the file.
+    mark_binding: Option<glib::Binding>,
     modified: gtk::Label,
     size: gtk::Label,
 }
@@ -160,6 +160,8 @@ impl RelmListItem for FileRow {
         relm4::view! {
             root = gtk::Box {
                 set_spacing: 12,
+                // The height of a mark, so that rows without one are as high.
+                set_height_request: 22,
                 set_margin_top: 8,
                 set_margin_bottom: 8,
                 set_margin_start: 6,
@@ -177,16 +179,20 @@ impl RelmListItem for FileRow {
                     set_ellipsize: gtk::pango::EllipsizeMode::Middle,
                 },
 
-                #[name = "badge"]
-                gtk::Label {
-                    set_label: "Imported",
+                #[name = "mark"]
+                gtk::Image {
+                    set_icon_name: Some("object-select-symbolic"),
+                    set_tooltip_text: Some("Imported"),
                     // Both are in `style.css`.
-                    add_css_class: "badge",
+                    add_css_class: "mark",
                     add_css_class: "done",
                 },
 
                 #[name = "modified"]
                 gtk::Label {
+                    // Lines the dates up, and with that the marks beside them, as each row is laid out by itself.
+                    set_width_chars: 20,
+                    set_xalign: 1.0,
                     add_css_class: "caption",
                     add_css_class: "dim-label",
                     add_css_class: "numeric",
@@ -194,7 +200,7 @@ impl RelmListItem for FileRow {
 
                 #[name = "size"]
                 gtk::Label {
-                    // Lines the sizes up, as each row is laid out by itself.
+                    // Lines the sizes up too.
                     set_width_chars: 9,
                     set_xalign: 1.0,
                     add_css_class: "caption",
@@ -206,8 +212,8 @@ impl RelmListItem for FileRow {
         let widgets = FileRowWidgets {
             icon,
             name,
-            badge,
-            badge_binding: None,
+            mark,
+            mark_binding: None,
             modified,
             size,
         };
@@ -230,13 +236,13 @@ impl RelmListItem for FileRow {
         let binding = self
             .marks
             .is_done
-            .bind_property("value", &widgets.badge, "visible");
-        widgets.badge_binding = Some(binding.sync_create().build());
+            .bind_property("value", &widgets.mark, "visible");
+        widgets.mark_binding = Some(binding.sync_create().build());
     }
 
     /// Lets go of this file when it is scrolled away, before the widgets show another.
     fn unbind(&mut self, widgets: &mut FileRowWidgets, _root: &mut gtk::Box) {
-        if let Some(binding) = widgets.badge_binding.take() {
+        if let Some(binding) = widgets.mark_binding.take() {
             binding.unbind();
         }
     }

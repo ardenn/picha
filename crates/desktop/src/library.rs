@@ -1,6 +1,7 @@
 //! The grid of photos in the import folder.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
@@ -28,6 +29,7 @@ use tracing::{debug, warn};
 use crate::{
     details::{self, Details, Labels, Selected},
     file_set::{FileSet, Filter, Listed, Marks},
+    kinds::Kinds,
     progress::Activity,
     source_page::After,
     thumbnails::Thumbnails,
@@ -36,6 +38,10 @@ use crate::{
 /// The least width and height of a photo, in pixels before any scaling of the screen. They grow to fill the row.
 const TILE_SIZE: i32 = 140;
 
+/// The filters of the grid, in the order they are added.
+const STATE_FILTER: usize = 0;
+const KINDS_FILTER: usize = 1;
+
 pub struct Library {
     /// The folder that is shown, or is being read. `None` until the first one is given.
     folder: Option<PathBuf>,
@@ -43,6 +49,8 @@ pub struct Library {
     server: Option<ServerId>,
     /// The files, where done means that they are in Immich.
     files: FileSet,
+    /// Shared with the function that GTK calls for each tile, to ask whether to show it.
+    kinds: Rc<Cell<Kinds>>,
     /// Whether a folder has been read.
     is_loaded: bool,
     grid: TypedGridView<Tile, gtk::SingleSelection>,
@@ -80,6 +88,10 @@ pub enum Input {
     Unselect,
     /// A filter was chosen.
     Filter(Filter),
+    /// Other kinds of file were chosen.
+    Kinds(Kinds),
+    /// Show everything that is new.
+    ShowNew,
     /// The button to upload was clicked.
     Sync,
     /// Upload what is new once the folder has been read, or ask for a review if that includes photos without a location.
@@ -144,6 +156,7 @@ impl Component for Library {
 
                 // A row of buttons of which one is always chosen.
                 pack_start = &adw::ToggleGroup {
+                    add_css_class: "filters",
                     #[watch]
                     set_visible: !model.files.is_empty(),
                     add = adw::Toggle {
@@ -236,8 +249,57 @@ impl Component for Library {
 
                     #[wrap(Some)]
                     set_content = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+
+                        // Has a widget at either end.
+                        gtk::CenterBox {
+                            set_margin_top: 6,
+                            set_margin_start: 18,
+                            set_margin_end: 12,
+                            #[watch]
+                            set_visible: !model.files.is_empty(),
+
+                            // The day of the photos at the top of the grid. Changed as it scrolls.
+                            #[wrap(Some)]
+                            #[name = "day_label"]
+                            set_start_widget = &gtk::Label {
+                                add_css_class: "heading",
+                                #[watch]
+                                set_visible: !model.shows_nothing(),
+                            },
+
+                            #[wrap(Some)]
+                            set_end_widget = &adw::ToggleGroup {
+                                add_css_class: "filters",
+                                // Without a background of its own.
+                                add_css_class: "flat",
+                                add = adw::Toggle {
+                                    set_name: Some(Kinds::All.name()),
+                                    set_label: Some("All"),
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Kinds::Photos.name()),
+                                    set_label: Some("Photos"),
+                                },
+                                add = adw::Toggle {
+                                    set_name: Some(Kinds::Videos.name()),
+                                    set_label: Some("Videos"),
+                                },
+                                #[watch]
+                                #[block_signal(kinds_chosen)]
+                                set_active_name: Some(model.kinds.get().name()),
+                                connect_active_name_notify[sender] => move |group| {
+                                    let name = group.active_name();
+                                    if let Some(kinds) = name.and_then(|name| Kinds::from_name(&name)) {
+                                        sender.input(Input::Kinds(kinds));
+                                    }
+                                } @kinds_chosen,
+                            },
+                        },
+
                         adw::StatusPage {
                             set_hexpand: true,
+                            set_vexpand: true,
                             #[watch]
                             set_visible: model.shows_nothing(),
                             #[watch]
@@ -248,36 +310,22 @@ impl Component for Library {
                             set_description: Some(model.message().text),
                         },
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
+                        #[name = "scroller"]
+                        gtk::ScrolledWindow {
+                            set_hexpand: true,
+                            set_vexpand: true,
                             #[watch]
                             set_visible: !model.shows_nothing(),
 
-                            // The day of the photos at the top of the grid. Changed as it scrolls.
-                            #[name = "day_label"]
-                            gtk::Label {
-                                set_xalign: 0.0,
-                                set_margin_top: 12,
-                                set_margin_start: 18,
-                                set_margin_end: 18,
-                                add_css_class: "heading",
-                            },
-
-                            #[name = "scroller"]
-                            gtk::ScrolledWindow {
-                                set_hexpand: true,
-                                set_vexpand: true,
-
-                                // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
-                                #[local_ref]
-                                grid -> gtk::GridView {
-                                    set_margin_all: 6,
-                                    // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
-                                    // fit, so a higher limit uses more memory.
-                                    set_max_columns: 14,
-                                    // Makes the rows as high as the tiles want to be, rather than as low as they can be.
-                                    set_vscroll_policy: gtk::ScrollablePolicy::Natural,
-                                },
+                            // Only has widgets for the items on screen and just outside it, and reuses them when scrolling.
+                            #[local_ref]
+                            grid -> gtk::GridView {
+                                set_margin_all: 6,
+                                // As many as fit, up to this many. GTK prepares about 30 rows of this length, however many
+                                // fit, so a higher limit uses more memory.
+                                set_max_columns: 14,
+                                // Makes the rows as high as the tiles want to be, rather than as low as they can be.
+                                set_vscroll_policy: gtk::ScrollablePolicy::Natural,
                             },
                         },
                     },
@@ -295,6 +343,11 @@ impl Component for Library {
         let mut grid = TypedGridView::<Tile, gtk::SingleSelection>::new();
         let shows = files.predicate();
         grid.add_filter(move |tile| shows(&tile.marks));
+        let kinds = Rc::new(Cell::new(Kinds::All));
+        grid.add_filter({
+            let kinds = Rc::clone(&kinds);
+            move |tile| kinds.get().shows(tile.file.kind)
+        });
         // Otherwise the first file would be selected from the start.
         grid.selection_model.set_autoselect(false);
         grid.selection_model.set_can_unselect(true);
@@ -316,6 +369,7 @@ impl Component for Library {
             folder: None,
             server: None,
             files,
+            kinds,
             is_loaded: false,
             grid,
             thumbnails: Thumbnails::new(),
@@ -386,6 +440,11 @@ impl Component for Library {
             // Moves out the files that have been labelled since the filter was chosen.
             Input::Opening => self.set_filter(self.files.filter()),
             Input::Filter(filter) => self.set_filter(filter),
+            Input::Kinds(kinds) => self.set_kinds(kinds),
+            Input::ShowNew => {
+                self.set_kinds(Kinds::All);
+                self.set_filter(Filter::New);
+            }
             Input::Sync if self.files.unlocated_files() > 0 => {
                 self.ask_about_unlocated(&sender, root);
             }
@@ -539,7 +598,12 @@ impl Library {
 
     fn set_filter(&mut self, filter: Filter) {
         self.files.set_filter(filter);
-        self.grid.notify_filter_changed(0);
+        self.grid.notify_filter_changed(STATE_FILTER);
+    }
+
+    fn set_kinds(&mut self, kinds: Kinds) {
+        self.kinds.set(kinds);
+        self.grid.notify_filter_changed(KINDS_FILTER);
     }
 
     fn has_selection(&self) -> bool {
@@ -574,6 +638,16 @@ impl Library {
                 icon: "image-x-generic-symbolic",
                 title: "Nothing Here Yet",
                 text: "Photos and videos appear here once you have imported them.",
+            };
+        }
+        if self.kinds.get() != Kinds::All {
+            return Message {
+                icon: "edit-find-symbolic",
+                title: match self.kinds.get() {
+                    Kinds::Videos => "No Videos",
+                    Kinds::Photos | Kinds::All => "No Photos",
+                },
+                text: "None match the filter above.",
             };
         }
         match self.files.filter() {
@@ -643,7 +717,7 @@ fn unlocated_question(photos: usize) -> (String, &'static str) {
 
 fn counts(files: usize, new: usize, unlocated: usize) -> String {
     if unlocated > 0 {
-        return format!("{new} not uploaded · {unlocated} without a location");
+        return format!("{new} new · {unlocated} no location");
     }
     let files = if files == 1 {
         "1 item".to_owned()
@@ -746,10 +820,10 @@ struct TileWidgets {
     icon: gtk::Image,
     picture: gtk::Picture,
     /// Says that the file is in Immich.
-    badge: gtk::Label,
-    /// Says that the photo has no location. It never shows along with `badge`.
-    warning: gtk::Label,
-    /// Make the labels follow the tile.
+    done: gtk::Image,
+    /// Says that the photo has no location. It never shows along with `done`.
+    warning: gtk::Image,
+    /// Make the marks follow the tile.
     bindings: Vec<glib::Binding>,
     name: gtk::Label,
     /// Waits for the thumbnail.
@@ -792,25 +866,27 @@ impl RelmGridItem for Tile {
                         set_content_fit: gtk::ContentFit::Cover,
                     },
 
-                    #[name = "badge"]
-                    add_overlay = &gtk::Label {
-                        set_label: "In Immich",
+                    #[name = "done"]
+                    add_overlay = &gtk::Image {
+                        set_icon_name: Some("object-select-symbolic"),
+                        set_tooltip_text: Some("In Immich"),
                         set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Start,
                         set_margin_all: 6,
                         // Both are in `style.css`.
-                        add_css_class: "badge",
+                        add_css_class: "mark",
                         add_css_class: "done",
                     },
 
                     #[name = "warning"]
-                    add_overlay = &gtk::Label {
-                        set_label: "No Location",
+                    add_overlay = &gtk::Image {
+                        set_icon_name: Some("location-services-disabled-symbolic"),
+                        set_tooltip_text: Some("No Location"),
                         set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Start,
                         set_margin_all: 6,
                         // Both are in `style.css`.
-                        add_css_class: "badge",
+                        add_css_class: "mark",
                         add_css_class: "warning",
                     },
                 },
@@ -829,7 +905,7 @@ impl RelmGridItem for Tile {
             item: item.clone(),
             icon,
             picture,
-            badge,
+            done,
             warning,
             bindings: Vec::new(),
             name,
@@ -849,12 +925,12 @@ impl RelmGridItem for Tile {
         widgets.name.set_label(&name.to_string_lossy());
 
         // Copies the value now, and again each time it changes.
-        let labels = [
-            (&self.marks.is_done, &widgets.badge),
+        let images = [
+            (&self.marks.is_done, &widgets.done),
             (&self.marks.is_unlocated, &widgets.warning),
         ];
-        widgets.bindings = labels
-            .map(|(mark, label)| mark.bind_property("value", label, "visible"))
+        widgets.bindings = images
+            .map(|(mark, image)| mark.bind_property("value", image, "visible"))
             .map(|binding| binding.sync_create().build())
             .into();
 
@@ -900,10 +976,7 @@ mod tests {
     fn counts_items() {
         assert_eq!(counts(1240, 52, 0), "1240 items · 52 not uploaded");
         assert_eq!(counts(1, 0, 0), "1 item · everything uploaded");
-        assert_eq!(
-            counts(1625, 437, 2),
-            "437 not uploaded · 2 without a location"
-        );
+        assert_eq!(counts(1625, 437, 2), "437 new · 2 no location");
     }
 
     #[test]

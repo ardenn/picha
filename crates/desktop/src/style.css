@@ -1,4 +1,4 @@
-/* A short label on top of a photo. */
+/* A short label. */
 .badge {
   border-radius: 10px;
   padding: 2px 8px;
@@ -12,16 +12,29 @@
   color: @accent_color;
 }
 
-/* The same in the dark style, as it has to be readable on any photo. */
-.badge.done {
+/* A round icon that says something about a file. Looks the same in the dark style, as it has to be readable on any
+   photo. */
+.mark {
+  border-radius: 50%;
+  padding: 4px;
+  -gtk-icon-size: 14px;
+}
+
+.mark.done {
   background-color: #e4eedd;
   color: #355c31;
 }
 
-/* Something that needs attention. Also the same in the dark style. */
-.badge.warning {
+/* Something that needs attention. */
+.mark.warning {
   background-color: #f8ecd0;
   color: #6b4700;
+}
+
+/* A row of filters. The buttons are narrow otherwise. */
+toggle-group.filters > toggle {
+  padding-left: 14px;
+  padding-right: 14px;
 }
 
 /* A job in the sidebar. Buttons are bold otherwise. */

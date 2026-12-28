@@ -115,6 +115,7 @@ impl Component for SourcePage {
 
                 // A row of buttons of which one is always chosen.
                 pack_start = &adw::ToggleGroup {
+                    add_css_class: "filters",
                     #[watch]
                     set_visible: model.is_available() && !model.files.is_empty(),
                     add = adw::Toggle {

@@ -6,6 +6,7 @@ mod details;
 mod file_set;
 mod folder_chooser;
 mod job_row;
+mod kinds;
 mod library;
 mod log;
 mod preferences;

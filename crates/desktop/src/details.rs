@@ -106,42 +106,40 @@ impl Component for Details {
                         #[watch]
                         set_paintable: model.preview.as_ref(),
                     },
-                },
 
-                gtk::Box {
-                    set_spacing: 6,
-
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_hexpand: true,
-
-                        gtk::Label {
-                            set_xalign: 0.0,
-                            set_ellipsize: gtk::pango::EllipsizeMode::Middle,
-                            add_css_class: "heading",
-                            #[watch]
-                            set_label: &model.name(),
-                        },
-                        gtk::Label {
-                            set_xalign: 0.0,
-                            set_wrap: true,
-                            add_css_class: "caption",
-                            add_css_class: "dim-label",
-                            #[watch]
-                            set_label: &model.summary(),
-                        },
-                    },
-
-                    gtk::Button {
+                    add_overlay = &gtk::Button {
                         set_icon_name: "window-close-symbolic",
                         set_tooltip_text: Some("Close"),
+                        set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Start,
-                        add_css_class: "flat",
+                        set_margin_all: 6,
+                        // Makes it readable on any photo.
+                        add_css_class: "osd",
                         add_css_class: "circular",
                         connect_clicked[sender] => move |_| {
                             // Only fails if the window has been closed.
                             let _ = sender.output(Output::Close);
                         },
+                    },
+                },
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+
+                    gtk::Label {
+                        set_xalign: 0.0,
+                        set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                        add_css_class: "heading",
+                        #[watch]
+                        set_label: &model.name(),
+                    },
+                    gtk::Label {
+                        set_xalign: 0.0,
+                        set_wrap: true,
+                        add_css_class: "caption",
+                        add_css_class: "dim-label",
+                        #[watch]
+                        set_label: &model.summary(),
                     },
                 },
 

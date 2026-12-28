@@ -22,7 +22,6 @@ use tracing::{debug, warn};
 
 use crate::{
     add_source::{self, AddSource},
-    file_set::Filter,
     folder_chooser::choose_folder,
     job_row::{self, JobRow, Outcome},
     library::{self, Library},
@@ -852,7 +851,7 @@ impl App {
 
     fn show_new_files(&mut self) {
         self.show_page(Page::Library);
-        self.library.emit(library::Input::Filter(Filter::New));
+        self.library.emit(library::Input::ShowNew);
     }
 
     fn show_page(&mut self, page: Page) {
