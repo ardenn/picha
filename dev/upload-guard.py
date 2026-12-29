@@ -8,13 +8,21 @@ are passed on until the limit, and everything else is refused. Stopping it with 
 went offline.
 
 Uploaded files are listed in ~/.local/state/picha-dev/guard-uploads.tsv, to find them in Immich afterwards. They count
-towards the limit until that file is deleted. The log beside it has no addresses, keys or file names.
+towards the limit until they are cleaned up. The log beside it has no addresses, keys or file names.
+
+    dev/upload-guard.py https://photos.example.com --clean-up
+
+This moves the listed files to Immich's trash, once the guard is stopped. It asks for an API key with `asset.read` and
+`asset.delete`, which is best made for this alone and deleted afterwards.
 """
 
 import argparse
+import base64
+import getpass
 import http.client
 import json
 import re
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -207,16 +215,76 @@ class Guard(BaseHTTPRequestHandler):
         pass
 
 
+def ask(target, key, method, path, body=None):
+    """Sends one request to Immich, without following redirects, as those would get the key too."""
+    kind = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    server = kind(target.hostname, target.port, timeout=60)
+    try:
+        headers = {"x-api-key": key, "Content-Type": "application/json", "Accept": "application/json"}
+        server.request(method, target.path.rstrip("/") + path, json.dumps(body) if body else None, headers)
+        reply = server.getresponse()
+        return reply.status, reply.read()
+    finally:
+        server.close()
+
+
+def clean_up(target):
+    """Moves the listed files to the trash, if they are still the ones that were uploaded."""
+    lines = UPLOADS.read_text().splitlines() if UPLOADS.exists() else []
+    if not lines:
+        return print("Nothing is listed as uploaded.")
+    key = getpass.getpass("API key with asset.read and asset.delete: ").strip()
+
+    found, done = {}, set()
+    for line in lines:
+        asset, _, checksum, name = line.split("\t", 3)
+        if asset == "no answer":
+            print(f"  look for it yourself, as Immich gave no answer: {name}")
+            continue
+        status, body = ask(target, key, "GET", f"/api/assets/{asset}")
+        if status in (401, 403):
+            sys.exit(f"Immich refused the key ({status}): {json.loads(body).get('message')}")
+        if status != 200:
+            print(f"  not found ({status}), so left on the list: {name}")
+            continue
+        details = json.loads(body)
+        if base64.b64decode(details["checksum"]).hex() != checksum:
+            print(f"  isn't the file that was uploaded, so left alone: {name}")
+        elif details["isTrashed"]:
+            print(f"  already in the trash: {name}")
+            done.add(line)
+        else:
+            print(f"  to the trash: {name}")
+            found[asset] = line
+
+    if found:
+        if input(f"Move {len(found)} files to Immich's trash? [y/N] ").strip().lower() != "y":
+            return print("Nothing was changed.")
+        status, body = ask(target, key, "DELETE", "/api/assets", {"ids": list(found), "force": False})
+        if status != 204:
+            sys.exit(f"Immich refused ({status}): {body.decode(errors='replace')}")
+        for asset, line in found.items():
+            status, body = ask(target, key, "GET", f"/api/assets/{asset}")
+            if status == 200 and json.loads(body)["isTrashed"]:
+                done.add(line)
+        print(f"{len(done & set(found.values()))} of {len(found)} are now in the trash.")
+    UPLOADS.write_text("".join(f"{line}\n" for line in lines if line not in done))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("server", help="address of the Immich server, as in a browser")
     parser.add_argument("--limit", type=int, default=20, help="how many files may be uploaded (default: 20)")
     parser.add_argument("--max-gb", type=float, default=5, help="how many GB they may have in all (default: 5)")
     parser.add_argument("--port", type=int, default=2285)
+    parser.add_argument("--clean-up", action="store_true", help="move what was uploaded to Immich's trash")
     args = parser.parse_args()
     target = urlsplit(args.server)
     if target.scheme not in ("http", "https") or not target.hostname:
         parser.error("the address must start with http:// or https://")
+
+    if args.clean_up:
+        return clean_up(target)
 
     STATE.mkdir(parents=True, exist_ok=True)
     guard = ThreadingHTTPServer(("127.0.0.1", args.port), Guard)
