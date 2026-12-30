@@ -93,7 +93,9 @@ impl Fixture {
         .unwrap();
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
-            events.push(event);
+            if !matches!(event, EditEvent::Working(_)) {
+                events.push(event);
+            }
         }
         (without_batch(summary), events)
     }

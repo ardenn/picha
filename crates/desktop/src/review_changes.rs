@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use adw::{glib, prelude::*};
-use picha_core::{edit::PlannedEdit, metadata::Location};
+use picha_core::{edit::PlannedEdit, media::MediaKind, metadata::Location};
 use relm4::{
     Component, ComponentParts, ComponentSender, FactorySender, adw, gtk,
     prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque},
@@ -17,6 +17,9 @@ use crate::{
 
 /// Every row is a set of widgets that stays in memory.
 const MAX_ROWS: usize = 100;
+
+/// Videos that are larger than this together take long enough to say so.
+const LARGE: u64 = 1_000_000_000;
 
 pub struct ReviewChanges {
     title: String,
@@ -107,6 +110,17 @@ impl Component for ReviewChanges {
                             set_subtitle: &items(model.count()),
                         },
                         adw::ActionRow {
+                            set_title: "Large Videos",
+                            add_css_class: "property",
+                            #[watch]
+                            set_visible: model.video_size() > LARGE,
+                            #[watch]
+                            set_subtitle: &format!(
+                                "{} will be written again in full, which can take minutes",
+                                glib::format_size(model.video_size())
+                            ),
+                        },
+                        adw::ActionRow {
                             set_title: "Left Unchanged",
                             add_css_class: "property",
                             set_visible: model.unchanged > 0,
@@ -141,7 +155,7 @@ impl Component for ReviewChanges {
                             set_wrap: true,
                             add_css_class: "caption",
                             add_css_class: "dim-label",
-                            set_label: "The old values are kept in the History tab of the preferences, so you can undo \
+                            set_label: "The old values are kept under History in the sidebar, so you can undo \
                                         this until the files are uploaded.",
                         },
                     },
@@ -199,6 +213,14 @@ impl ReviewChanges {
 
     fn count(&self) -> usize {
         self.chosen().count()
+    }
+
+    /// The size of the videos to change, in bytes.
+    fn video_size(&self) -> u64 {
+        let videos = self
+            .chosen()
+            .filter(|edit| edit.file.kind == MediaKind::Video);
+        videos.map(|edit| edit.file.size).sum()
     }
 
     fn write_label(&self) -> String {

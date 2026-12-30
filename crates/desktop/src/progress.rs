@@ -6,7 +6,7 @@ use std::{
 };
 
 use picha_core::{
-    edit::EditEvent,
+    edit::{self, EditEvent, Working},
     import::{FileReading, ImportEvent, Reading, Step},
     pace::Pace,
     sync::{self, SyncEvent},
@@ -47,6 +47,8 @@ pub struct Progress {
     pub reading: Option<Reading>,
     /// How fast that goes.
     pace: Pace,
+    /// How far a change to metadata is. `None` for other jobs, and until the first file.
+    working: Option<Working>,
     /// How much of a video has been made, from 0 to 1. `None` for other jobs.
     made: Option<f64>,
     /// Files that will be uploaded once more after a wait.
@@ -101,6 +103,45 @@ impl Activity {
         match self {
             Self::Here { percent, .. } => f64::from(*percent) / 100.0,
             Self::Idle | Self::Elsewhere => 0.0,
+        }
+    }
+}
+
+/// What an import or a change to metadata is doing with a file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileProgress {
+    pub step: &'static str,
+    /// In bytes.
+    pub size: u64,
+    /// From 0 to 1, or `None` if that can't be told.
+    pub fraction: Option<f64>,
+}
+
+impl From<FileReading> for FileProgress {
+    fn from(file: FileReading) -> Self {
+        Self {
+            step: match file.step {
+                Step::Checking => "Checking",
+                Step::Copying => "Copying",
+                Step::CheckingCopy => "Checking the copy",
+            },
+            size: file.size,
+            fraction: Some(file.fraction()),
+        }
+    }
+}
+
+impl From<Working> for FileProgress {
+    fn from(working: Working) -> Self {
+        Self {
+            step: match working.step {
+                edit::Step::Checking => "Checking",
+                edit::Step::Writing => "Writing a copy",
+                edit::Step::Comparing => "Comparing with the copy",
+                edit::Step::CheckingCopy => "Checking the copy",
+            },
+            size: working.size,
+            fraction: working.done.map(|done| ratio(done, working.size)),
         }
     }
 }
@@ -314,6 +355,7 @@ impl Progress {
                 self.status = format!("Changing {} of {}", self.processed + 1, self.files);
                 self.file = name(&path);
             }
+            EditEvent::Working(working) => self.working = Some(working),
             EditEvent::Written { .. } => {
                 self.succeeded += 1;
                 self.processed += 1;
@@ -359,9 +401,12 @@ impl Progress {
         self.reading = Some(reading);
     }
 
-    /// The file that an import is reading.
-    pub fn file_reading(&self) -> Option<FileReading> {
-        self.reading.and_then(|reading| reading.file)
+    /// How far it is with the current file, for an import or a change to metadata.
+    pub fn file_progress(&self) -> Option<FileProgress> {
+        let reading = self.reading.and_then(|reading| reading.file);
+        reading
+            .map(FileProgress::from)
+            .or_else(|| self.working.map(FileProgress::from))
     }
 
     /// Bytes a second of late, if that is known.
@@ -433,9 +478,13 @@ impl Progress {
             return 0.0;
         }
         // Videos are many times larger than photos, so the number of files says little about an upload.
-        let dealt_with = match (&self.transfer, &self.reading) {
-            (Some(transfer), _) => transfer.fraction(),
-            (None, Some(reading)) if reading.total > 0 => ratio(reading.done, reading.total),
+        let dealt_with = match (&self.transfer, &self.reading, &self.working) {
+            (Some(transfer), ..) => transfer.fraction(),
+            (_, Some(reading), _) if reading.total > 0 => ratio(reading.done, reading.total),
+            // At the end, the last file may have failed before the end.
+            (.., Some(working)) if working.total > 0 && self.processed < self.files => {
+                ratio(working.finished, working.total)
+            }
             _ => ratio(self.processed as u64, self.files as u64),
         };
         let fraction = self.check_share * ratio(self.checked as u64, self.to_check as u64)
@@ -795,6 +844,38 @@ mod tests {
         assert_eq!(progress.percent(), 100);
         assert_eq!(progress.outcome("imported"), "2 imported");
         assert_eq!(progress.done_of_total(), "3 of 3");
+    }
+
+    #[test]
+    fn a_metadata_change_goes_by_size() {
+        let mut progress = Progress::default();
+        progress.apply_edit(EditEvent::Found { files: 2 });
+        progress.apply_edit(EditEvent::Writing { path: path() });
+        let working = |step, done, finished| {
+            EditEvent::Working(Working {
+                step,
+                done,
+                size: 100,
+                finished,
+                total: 400,
+            })
+        };
+        progress.apply_edit(working(edit::Step::Writing, Some(50), 50));
+        assert_eq!(progress.percent(), 12);
+        let file = progress.file_progress().unwrap();
+        assert_eq!((file.step, file.fraction), ("Writing a copy", Some(0.5)));
+        progress.apply_edit(working(edit::Step::Comparing, None, 100));
+        assert_eq!(progress.percent(), 25);
+        assert_eq!(progress.file_progress().unwrap().fraction, None);
+        for _ in 0..2 {
+            let source = io::Error::other("full");
+            let error = edit::FileError::Io {
+                path: path(),
+                source,
+            };
+            progress.apply_edit(EditEvent::Failed { error });
+        }
+        assert_eq!(progress.percent(), 100);
     }
 
     #[test]

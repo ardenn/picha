@@ -11,7 +11,7 @@ use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditError, EditEvent, Original},
-    import::{self, FileReading, ImportError, ImportEvent, Step},
+    import::{self, ImportError, ImportEvent},
     overlay::OverlayError,
     sync::{self, SyncError, SyncEvent},
 };
@@ -387,13 +387,18 @@ impl Component for JobRow {
                                     set_icon_name: Some(file_icon(Path::new(&model.progress.file))),
                                 },
 
+                                // Turns while nobody can tell how far the step is.
+                                add_suffix = &adw::Spinner {
+                                    #[watch]
+                                    set_visible: model.is_step_unmeasured(),
+                                },
                                 add_suffix = &gtk::ProgressBar {
                                     set_width_request: 130,
                                     set_valign: gtk::Align::Center,
                                     #[watch]
-                                    set_visible: model.progress.file_reading().is_some(),
+                                    set_visible: model.file_fraction().is_some(),
                                     #[watch]
-                                    set_fraction: model.progress.file_reading().map_or(0.0, FileReading::fraction),
+                                    set_fraction: model.file_fraction().unwrap_or_default(),
                                 },
                                 add_suffix = &gtk::Label {
                                     // Wide enough for "100%", so that the bar doesn't move.
@@ -403,11 +408,12 @@ impl Component for JobRow {
                                     add_css_class: "dim-label",
                                     add_css_class: "numeric",
                                     #[watch]
-                                    set_visible: model.progress.file_reading().is_some(),
+                                    set_visible: model.file_fraction().is_some(),
                                     #[watch]
-                                    set_label: &model.progress.file_reading().map_or_else(String::new, |file| {
-                                        format!("{:.0}%", (file.fraction() * 100.0).floor())
-                                    }),
+                                    set_label: &format!(
+                                        "{:.0}%",
+                                        (model.file_fraction().unwrap_or_default() * 100.0).floor()
+                                    ),
                                 },
                             },
                         },
@@ -726,15 +732,20 @@ impl JobRow {
 
     /// What the job is doing with the current file.
     fn file_status(&self) -> String {
-        let Some(file) = self.progress.file_reading() else {
-            return self.progress.status.clone();
-        };
-        let step = match file.step {
-            Step::Checking => "Checking",
-            Step::Copying => "Copying",
-            Step::CheckingCopy => "Checking the copy",
-        };
-        format!("{step} · {}", glib::format_size(file.size))
+        match self.progress.file_progress() {
+            Some(file) => format!("{} · {}", file.step, glib::format_size(file.size)),
+            None => self.progress.status.clone(),
+        }
+    }
+
+    /// How far it is with the current file, from 0 to 1, if that is known.
+    fn file_fraction(&self) -> Option<f64> {
+        self.progress.file_progress()?.fraction
+    }
+
+    fn is_step_unmeasured(&self) -> bool {
+        let file = self.progress.file_progress();
+        file.is_some_and(|file| file.fraction.is_none())
     }
 
     /// How much was copied, or is left to upload, how fast that goes, and how many files were skipped.

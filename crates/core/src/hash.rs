@@ -44,12 +44,23 @@ impl fmt::Display for Checksum {
 ///
 /// Returns an error if the file can't be opened or read.
 pub fn hash_file(path: &Path) -> io::Result<Checksum> {
-    hash_reader(File::open(path)?)
+    hash_file_with(path, |_| {})
 }
 
+/// Does the same as [`hash_file`], and calls `on_read` with the number of bytes read so far after each chunk.
+pub(crate) fn hash_file_with(path: &Path, on_read: impl FnMut(u64)) -> io::Result<Checksum> {
+    hash_reader_with(File::open(path)?, on_read)
+}
+
+#[cfg(test)]
 pub(crate) fn hash_reader(reader: impl Read) -> io::Result<Checksum> {
+    hash_reader_with(reader, |_| {})
+}
+
+fn hash_reader_with(reader: impl Read, mut on_read: impl FnMut(u64)) -> io::Result<Checksum> {
     // `Infallible` has no values, so there can't be a `Break` to handle.
-    let ControlFlow::Continue(checksum) = copy_and_hash(reader, io::sink(), |_| {
+    let ControlFlow::Continue(checksum) = copy_and_hash(reader, io::sink(), |read| {
+        on_read(read);
         ControlFlow::<Infallible>::Continue(())
     })?;
     Ok(checksum)

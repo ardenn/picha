@@ -2,11 +2,12 @@
 
 mod jpeg;
 pub(crate) mod plan;
+mod report;
 mod write;
 
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::{self, Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -25,6 +26,8 @@ use crate::{
 
 pub use plan::{Change, TagChange, Taken};
 use plan::{TAGS, Tags};
+use report::Reporter;
+pub use report::{Step, Working};
 use write::{Expected, Rewrite, WriteError, Writer};
 
 /// How many files are read with one request.
@@ -54,6 +57,8 @@ pub enum EditEvent {
     Writing {
         path: PathBuf,
     },
+    /// How far it has got. Some can be missing if they come faster than they are received.
+    Working(Working),
     Written {
         path: PathBuf,
         original: Original,
@@ -284,6 +289,7 @@ pub async fn apply(
         .filter(|edit| !edit.tags.is_empty())
         .map(|edit| Rewrite {
             path: edit.file.path.clone(),
+            size: edit.file.size,
             expected: Expected::Look(edit.file),
             tags: edit.tags,
             modified: edit.modified,
@@ -332,11 +338,16 @@ pub async fn undo(
     }
     let rewrites = files
         .into_iter()
-        .map(|file| Rewrite {
-            path: import_folder.join(file.path),
-            expected: Expected::Contents(file.new_checksum),
-            tags: file.tags.into_iter().map(reversed).collect(),
-            modified: file.old_modified,
+        .map(|file| {
+            let path = import_folder.join(file.path);
+            Rewrite {
+                // Only for showing progress. If the file is gone, changing it says so.
+                size: fs::metadata(&path).map_or(0, |file| file.len()),
+                path,
+                expected: Expected::Contents(file.new_checksum),
+                tags: file.tags.into_iter().map(reversed).collect(),
+                modified: file.old_modified,
+            }
         })
         .collect();
     let description = undo_description(&database.edit_description(batch)?);
@@ -391,6 +402,10 @@ async fn run(
         ..Summary::default()
     };
     let files = rewrites.len();
+    let mut reporter = Reporter::new(
+        events.clone(),
+        rewrites.iter().map(|rewrite| rewrite.size).sum(),
+    );
     // Sending fails only if nobody is listening any more, which is no reason to stop.
     let _ = events.send(EditEvent::Found { files }).await;
     for rewrite in rewrites {
@@ -400,7 +415,8 @@ async fn run(
         }
         let path = rewrite.path.clone();
         let _ = events.send(EditEvent::Writing { path: path.clone() }).await;
-        let event = match writer.rewrite(rewrite).await {
+        reporter.start_file(rewrite.size);
+        let event = match writer.rewrite(rewrite, &reporter).await {
             Ok(original) => {
                 summary.changed += 1;
                 EditEvent::Written { path, original }
