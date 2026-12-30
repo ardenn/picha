@@ -47,8 +47,10 @@ pub struct SourcePage {
     labelling: CancellationToken,
     /// Whether `files` has been filled since the page was opened.
     is_loaded: bool,
-    /// How many files the import that ended while the page was open has brought in, until something else is done.
+    /// How many files to upload the import that ended while the page was open has brought in, until something else is done.
     to_review: usize,
+    /// The filter that a job has moved files to, from when it ends until the list has been read again.
+    settling: Option<Filter>,
 }
 
 #[derive(Debug)]
@@ -66,8 +68,13 @@ pub enum Input {
     Reload,
     /// This file has been imported, or had been already.
     Imported(PathBuf),
-    /// An import from this source has ended, and brought in this many files.
-    Ended(usize),
+    /// An import from this source has ended.
+    Ended {
+        /// How many files to upload it has brought in.
+        for_upload: usize,
+        /// The filter that shows what it dealt with.
+        filter: Filter,
+    },
     /// Other files may have been selected, or none.
     Selected,
     /// Open the file at this position in the list in the viewer.
@@ -194,7 +201,7 @@ impl Component for SourcePage {
                     set_label: &model.import_label(),
                     add_css_class: "suggested-action",
                     #[watch]
-                    set_visible: !model.activity.is_here() && model.to_review == 0,
+                    set_visible: !model.activity.is_here() && (model.to_review == 0 || model.files.new_files() > 0),
                     #[watch]
                     set_sensitive: model.can_import(),
                     connect_clicked => Input::Import(After::Nothing),
@@ -202,7 +209,9 @@ impl Component for SourcePage {
 
                 pack_end = &gtk::Button {
                     set_tooltip_text: Some("Show the new files in the library"),
-                    add_css_class: "suggested-action",
+                    // Beside the button to import the rest, that one stands out.
+                    #[watch]
+                    set_class_active: ("suggested-action", model.files.new_files() == 0),
                     #[watch]
                     set_label: &format!("Review {}", model.to_review),
                     #[watch]
@@ -411,6 +420,7 @@ impl Component for SourcePage {
             labelling: CancellationToken::new(),
             is_loaded: false,
             to_review: 0,
+            settling: None,
         };
         let list = model.files.view();
         let widgets = view_output!();
@@ -424,6 +434,7 @@ impl Component for SourcePage {
                 self.row = None;
                 self.is_loaded = false;
                 self.to_review = 0;
+                self.settling = None;
                 self.files.clear();
                 self.labelling.cancel();
             }
@@ -460,7 +471,10 @@ impl Component for SourcePage {
             }
             Input::Reveal(path) => self.files.reveal(&path),
             Input::Unselect => self.files.unselect(),
-            Input::Ended(imported) => self.to_review = imported,
+            Input::Ended { for_upload, filter } => {
+                self.to_review = for_upload;
+                self.settling = Some(filter);
+            }
             Input::Filter(filter) => self.files.set_filter(filter),
             Input::Import(after) => {
                 if let Some(row) = &self.row {
@@ -537,6 +551,8 @@ impl Component for SourcePage {
         if !self.is_loaded {
             self.is_loaded = true;
             self.files.reset_filter();
+        } else if let Some(next) = self.settling.take() {
+            self.files.settle(next);
         }
     }
 }

@@ -152,6 +152,14 @@ impl SourceFiles {
         self.set_filter(initial_filter(self.new_files()));
     }
 
+    /// Moves out the files that no longer match the filter. If that leaves none, it goes on to `next`.
+    pub fn settle(&mut self, next: Filter) {
+        self.set_filter(self.filter());
+        if self.shows_nothing() {
+            self.set_filter(next);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.show(Vec::new());
     }

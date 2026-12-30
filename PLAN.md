@@ -131,7 +131,8 @@ card. Cards are mixed: old photos stay on them, and not every photo was worth up
 - A copied match is shown as uploaded, with a filter of its own. It is never uploaded, and is read-only, as a change
   wouldn't reach Immich.
 - A file that isn't in Immich, although one taken at the same time or later is, was probably passed over on purpose. It
-  is imported, but left out of uploads (`passed_over`), unless a switch in the dialog is turned off.
+  is imported, but left out of uploads (`passed_over`), unless the user chooses otherwise in the dialog. These files and
+  the new ones can each be imported, imported but left out of uploads, or not imported.
 - The user can leave out files too, which `passed_over` records with `by_user`, so that the library can say who did.
 - Files in a source can also be left there for good. An import reads them once and records them in `declined`, and later
   imports skip them on any card, until the user asks for them.

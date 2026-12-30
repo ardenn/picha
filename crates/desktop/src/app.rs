@@ -34,6 +34,7 @@ use crate::{
     add_source::{self, AddSource},
     compare::{self, Compare},
     details::items,
+    file_set::Filter,
     folder_chooser::choose_folder,
     geotag::{self, Geotag},
     history::{self, History},
@@ -1588,10 +1589,17 @@ impl App {
         let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
         let imported = result.as_ref().map_or(0, |summary| summary.imported);
         let declined = result.as_ref().map_or(0, |summary| summary.declined);
+        let for_upload = result.as_ref().map_or(0, |summary| summary.for_upload);
         let is_decline =
             matches!(&self.job, Some(Job::ImportOnly(_, compared)) if compared.only_declines());
         if is_open {
-            self.source_page.emit(source_page::Input::Ended(imported));
+            let filter = if imported == 0 && declined > 0 {
+                Filter::LeftOut
+            } else {
+                Filter::Done
+            };
+            self.source_page
+                .emit(source_page::Input::Ended { for_upload, filter });
         }
         let uploads_next = self.after_import == After::Upload
             && matches!(&result, Ok(summary) if !summary.is_cancelled);
@@ -1606,10 +1614,11 @@ impl App {
                     format!("Import cancelled · {imported} imported")
                 }
                 (_, 0) => "Nothing new to import".to_owned(),
+                _ if for_upload == 0 => format!("{imported} imported, none to upload"),
                 _ => format!("{imported} imported"),
             };
             // The library shows the new files, and the page of the source has its own button for them.
-            if imported > 0 && self.page != Page::Library && !is_open && !uploads_next {
+            if for_upload > 0 && self.page != Page::Library && !is_open && !uploads_next {
                 toast::show_with_review(text);
             } else {
                 toast::show(text);

@@ -132,6 +132,8 @@ pub struct Compared {
     pub copies: HashSet<PathBuf>,
     /// To be imported, but not uploaded by themselves.
     pub passed_over: HashSet<PathBuf>,
+    /// The same, but because the user chose that.
+    pub left_out: HashSet<PathBuf>,
     /// Not to be imported, now or later. They are read to recognise them, but aren't copied.
     pub declined: HashSet<PathBuf>,
     /// Look at just these files and their sidecars, if given. That includes those that were declined before.
@@ -147,6 +149,13 @@ impl Compared {
             only.contains(&file.path)
                 || file.kind == MediaKind::Sidecar && only.iter().any(is_sidecar_of)
         })
+    }
+
+    /// Whether an imported file can be uploaded, and by itself. `copies` are in Immich already.
+    fn is_for_upload(&self, path: &Path) -> bool {
+        let is_sidecar = MediaKind::from_path(path) == Some(MediaKind::Sidecar);
+        let sets = [&self.copies, &self.passed_over, &self.left_out];
+        !is_sidecar && !sets.iter().any(|set| set.contains(path))
     }
 
     /// Whether nothing is to be imported, and it is only about files that the user doesn't want.
@@ -172,6 +181,9 @@ impl Compared {
 pub struct Summary {
     /// In a preview, how many would be.
     pub imported: usize,
+    /// How many of those are there to be uploaded. That leaves out sidecars, and what isn't uploaded by itself. Stays 0 in
+    /// a preview.
+    pub for_upload: usize,
     pub skipped: usize,
     /// How many of those that were skipped the user didn't want, as this import was told.
     pub declined: usize,
@@ -395,7 +407,7 @@ fn import_sets(
             let event = match mode {
                 Mode::Import(compared) => {
                     let path = copy.from.clone();
-                    let is_passed_over = compared.passed_over.contains(&path);
+                    let is_for_upload = compared.is_for_upload(&path);
                     progress.report(ImportEvent::Importing { path });
                     let on_step = |step| {
                         let can_stop = progress.copied(step, size);
@@ -405,20 +417,16 @@ fn import_sets(
                             can_stop
                         }
                     };
-                    let outcome = import_and_record(
-                        database,
-                        import_folder,
-                        now,
-                        copy,
-                        is_passed_over,
-                        on_step,
-                    )?;
+                    let outcome =
+                        import_and_record(database, import_folder, now, copy, compared, on_step)?;
                     progress.tally.end_copy(size);
                     let ControlFlow::Continue(event) = outcome else {
                         progress.should_stop();
                         break 'sets;
                     };
-                    is_begun |= matches!(event, ImportEvent::Imported { .. });
+                    let is_imported = matches!(event, ImportEvent::Imported { .. });
+                    is_begun |= is_imported;
+                    progress.summary.for_upload += usize::from(is_imported && is_for_upload);
                     event
                 }
                 Mode::Preview => ImportEvent::Planned {
@@ -440,7 +448,7 @@ fn import_and_record(
     import_folder: &Path,
     now: &ZonedDateTime,
     PlannedCopy { from, to }: PlannedCopy,
-    is_passed_over: bool,
+    compared: &Compared,
     on_step: impl FnMut(CopyStep) -> ControlFlow<()>,
 ) -> Result<ControlFlow<(), ImportEvent>, DatabaseError> {
     let checksum = match import_file(&from, &to, on_step) {
@@ -453,7 +461,9 @@ fn import_and_record(
     };
     if MediaKind::from_path(&from) != Some(MediaKind::Sidecar) {
         // First, so that the file can't end up without it.
-        if is_passed_over {
+        if compared.left_out.contains(&from) {
+            database.leave_out(&checksum)?;
+        } else if compared.passed_over.contains(&from) {
             database.record_passed_over(&checksum)?;
         }
         let import_path = to.strip_prefix(import_folder).unwrap_or(&to);
@@ -840,9 +850,19 @@ mod tests {
         }
     }
 
+    /// The same summary, for an import that also brought in sidecars, or a preview.
+    fn with_uploads(for_upload: usize, summary: Summary) -> Summary {
+        Summary {
+            for_upload,
+            ..summary
+        }
+    }
+
+    /// Every file that was imported is there to be uploaded.
     fn summary(imported: usize, skipped: usize, failed: usize) -> Summary {
         Summary {
             imported,
+            for_upload: imported,
             skipped,
             declined: 0,
             failed,
@@ -927,7 +947,7 @@ mod tests {
         let cancelled = Summary {
             is_cancelled: true,
             // The sidecar comes too, as it would be left out next time.
-            ..summary(2, 0, 0)
+            ..with_uploads(1, summary(2, 0, 0))
         };
         assert_eq!(result.unwrap(), cancelled);
 
@@ -1236,6 +1256,46 @@ mod tests {
     }
 
     #[test]
+    fn counts_and_marks_what_is_left_out_of_uploads() {
+        let names = ["a.jpg", "a.xmp", "b.jpg", "c.jpg", "d.jpg"];
+        let setup = Setup::new(&names.map(|name| (name, name)));
+        let set = |name| HashSet::from([setup.card().join(name)]);
+        let compared = Compared {
+            left_out: set("b.jpg"),
+            passed_over: set("c.jpg"),
+            declined: set("d.jpg"),
+            ..Compared::default()
+        };
+        let result = import_compared(
+            &compared,
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            (result.imported, result.for_upload, result.declined),
+            (4, 1, 1)
+        );
+        let withheld = ["a.jpg", "b.jpg", "c.jpg"].map(|name| {
+            let photos = setup.photos();
+            let path = photos.join("2026-10-11").join(name);
+            let file = scan(&path).next().unwrap().unwrap();
+            let checksum = hash_file(&path).unwrap();
+            let server = "home".parse().unwrap();
+            let database = &setup.database;
+            database
+                .withheld(&server, &photos, &file, &checksum)
+                .unwrap()
+        });
+        let expected = [None, Some(Withheld::ByUser), Some(Withheld::PassedOver)];
+        assert_eq!(withheld, expected);
+    }
+
+    #[test]
     fn a_single_file_is_imported_with_its_sidecar() {
         let setup = Setup::new(&[
             ("a.jpg", "a"),
@@ -1256,7 +1316,7 @@ mod tests {
             &CancellationToken::new(),
             |_| {},
         );
-        assert_eq!(result.unwrap(), summary(2, 0, 0));
+        assert_eq!(result.unwrap(), with_uploads(1, summary(2, 0, 0)));
         let day = setup.photos().join("2026-10-11");
         assert!(day.join("a.jpg").exists() && day.join("a.xmp").exists());
         assert!(!day.join("a.raf").exists());
@@ -1373,7 +1433,10 @@ mod tests {
             ("b.jpg.xmp", "same edits"),
             ("alone.xmp", "edits"),
         ]);
-        assert_eq!(setup.import("2026-12-26").0, summary(4, 1, 0));
+        assert_eq!(
+            setup.import("2026-12-26").0,
+            with_uploads(2, summary(4, 1, 0))
+        );
         assert!(setup.photos().join("2026-12-26/b.jpg.xmp").exists());
         // Nothing is new, so the sidecars stay behind too.
         assert_eq!(setup.import("2026-12-27").0, summary(0, 5, 0));
@@ -1436,11 +1499,11 @@ mod tests {
                 }
             },
         );
-        assert_eq!(result.unwrap(), summary(3, 1, 0));
+        assert_eq!(result.unwrap(), with_uploads(0, summary(3, 1, 0)));
         assert!(!setup.photos().exists());
 
         let (result, events) = setup.import("2026-12-26");
-        assert_eq!(result, summary(3, 1, 0));
+        assert_eq!(result, with_uploads(2, summary(3, 1, 0)));
         let is_result = |event: &String| !event.starts_with("importing ");
         let imported: Vec<_> = events.into_iter().filter(is_result).collect();
         let planned: Vec<_> = planned

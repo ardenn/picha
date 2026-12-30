@@ -41,8 +41,52 @@ pub struct Compare {
     state: State,
     /// Copies what is in Immich as well.
     copies_matches: bool,
-    /// Keeps what was passed over out of uploads.
-    leaves_out: bool,
+    for_passed_over: Choice,
+    for_new: Choice,
+}
+
+/// What to do with a group of files that Immich doesn't have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Import,
+    /// Import them, but keep them out of uploads.
+    LeaveOut,
+    /// Leave them in the source, now and later.
+    Decline,
+}
+
+impl Choice {
+    /// In the order of the list to choose from.
+    const ALL: [Self; 3] = [Self::Import, Self::LeaveOut, Self::Decline];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Import => "Import",
+            Self::LeaveOut => "Import, but Don’t Upload",
+            Self::Decline => "Don’t Import",
+        }
+    }
+
+    /// What it means for the files.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Import => "Ready to upload afterwards",
+            Self::LeaveOut => "Shown under Left Out in the library",
+            Self::Decline => "Read once, so that they don’t count as new again",
+        }
+    }
+
+    fn position(self) -> u32 {
+        let position = Self::ALL.iter().position(|choice| *choice == self);
+        position
+            .and_then(|position| u32::try_from(position).ok())
+            .unwrap_or_default()
+    }
+
+    fn at(position: u32) -> Self {
+        let position = usize::try_from(position).unwrap_or_default();
+        Self::ALL.get(position).copied().unwrap_or(Self::Import)
+    }
 }
 
 enum State {
@@ -86,7 +130,8 @@ pub struct Init {
 #[derive(Debug)]
 pub enum Input {
     CopyMatches(bool),
-    LeaveOut(bool),
+    ForPassedOver(Choice),
+    ForNew(Choice),
     Import,
 }
 
@@ -217,12 +262,18 @@ impl Component for Compare {
                                 "Not in Immich, though later files are. You may have left them out on purpose.",
                             ),
 
-                            adw::SwitchRow {
-                                set_title: "Leave Out of Uploads",
-                                set_subtitle: "Still imported, and shown under Left Out",
-                                set_active: model.leaves_out,
-                                connect_active_notify[sender] => move |row| {
-                                    sender.input(Input::LeaveOut(row.is_active()));
+                            // A row with a list to choose from.
+                            adw::ComboRow {
+                                set_title: "What to Do",
+                                #[watch]
+                                set_subtitle: &choice_text(
+                                    model.for_passed_over,
+                                    &model.found().comparison.passed_over,
+                                ),
+                                set_model: Some(&choices()),
+                                set_selected: model.for_passed_over.position(),
+                                connect_selected_notify[sender] => move |row| {
+                                    sender.input(Input::ForPassedOver(Choice::at(row.selected())));
                                 },
                             },
                             #[name = "passed_over"]
@@ -239,6 +290,21 @@ impl Component for Compare {
                             set_description: Some(
                                 "May include files you renamed, or whose time you corrected, before uploading them.",
                             ),
+
+                            adw::ComboRow {
+                                set_title: "What to Do",
+                                #[watch]
+                                set_subtitle: &choice_text(model.for_new, &model.found().comparison.new),
+                                set_model: Some(&choices()),
+                                set_selected: model.for_new.position(),
+                                connect_selected_notify[sender] => move |row| {
+                                    sender.input(Input::ForNew(Choice::at(row.selected())));
+                                },
+                            },
+                            #[name = "new"]
+                            adw::ExpanderRow {
+                                set_title: "Show Files",
+                            },
                         },
                     },
 
@@ -260,7 +326,8 @@ impl Component for Compare {
             only: init.only.clone(),
             state: State::Looking(0, 0),
             copies_matches: false,
-            leaves_out: true,
+            for_passed_over: Choice::LeaveOut,
+            for_new: Choice::Import,
         };
         let widgets = view_output!();
         if model.is_asked_for {
@@ -290,7 +357,8 @@ impl Component for Compare {
     fn update(&mut self, input: Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match input {
             Input::CopyMatches(copies_matches) => self.copies_matches = copies_matches,
-            Input::LeaveOut(leaves_out) => self.leaves_out = leaves_out,
+            Input::ForPassedOver(choice) => self.for_passed_over = choice,
+            Input::ForNew(choice) => self.for_new = choice,
             Input::Import => self.import(&sender, root),
         }
     }
@@ -318,6 +386,7 @@ impl Component for Compare {
                 widgets.in_immich.add_row(&file_list(found.matches()));
                 let passed_over = found.comparison.passed_over.iter();
                 widgets.passed_over.add_row(&file_list(passed_over));
+                widgets.new.add_row(&file_list(found.comparison.new.iter()));
                 self.state = State::Found(found);
                 if is_empty && !self.is_asked_for {
                     self.import(&sender, root);
@@ -364,14 +433,25 @@ impl Compare {
         let matches = found.comparison.in_immich.iter();
         let asset_ids = matches.map(|one| (path(&one.file), one.asset_id.clone()));
         let copies = found.matches().filter(|_| self.copies_matches);
-        let passed_over = found.comparison.passed_over.iter();
-        Compared {
+        let mut compared = Compared {
             matches: self.server.clone().map(|id| (id, asset_ids.collect())),
             copies: copies.map(path).collect(),
-            passed_over: passed_over.filter(|_| self.leaves_out).map(path).collect(),
-            declined: HashSet::new(),
             only: self.only.clone(),
+            ..Compared::default()
+        };
+        let passed_over = found.comparison.passed_over.iter().map(path);
+        match self.for_passed_over {
+            Choice::Import => {}
+            Choice::LeaveOut => compared.passed_over.extend(passed_over),
+            Choice::Decline => compared.declined.extend(passed_over),
         }
+        let new = found.comparison.new.iter().map(path);
+        match self.for_new {
+            Choice::Import => {}
+            Choice::LeaveOut => compared.left_out.extend(new),
+            Choice::Decline => compared.declined.extend(new),
+        }
+        compared
     }
 
     /// Whether an import has anything to do.
@@ -379,7 +459,12 @@ impl Compare {
         match &self.state {
             State::Looking(..) => false,
             State::Failed(_) => true,
-            State::Found(found) => self.copy_count() > 0 || !found.comparison.in_immich.is_empty(),
+            State::Found(Found { comparison, .. }) => {
+                let groups = [&comparison.passed_over, &comparison.new];
+                self.copies_matches && self.copy_count() > 0
+                    || !comparison.in_immich.is_empty()
+                    || groups.iter().any(|group| !group.is_empty())
+            }
         }
     }
 
@@ -391,7 +476,14 @@ impl Compare {
         } else {
             0
         };
-        found.comparison.passed_over.len() + found.comparison.new.len() + matches
+        let groups = [
+            (self.for_passed_over, &found.comparison.passed_over),
+            (self.for_new, &found.comparison.new),
+        ];
+        let copied = groups
+            .iter()
+            .filter(|(choice, _)| *choice != Choice::Decline);
+        copied.map(|(_, files)| files.len()).sum::<usize>() + matches
     }
 
     fn import_label(&self) -> String {
@@ -524,6 +616,16 @@ fn read_files(
     })
 }
 
+/// The list to choose from for a group of files.
+fn choices() -> gtk::StringList {
+    gtk::StringList::new(&Choice::ALL.map(Choice::title))
+}
+
+/// How large a group of files is, and what the choice for it means.
+fn choice_text(choice: Choice, files: &[MediaFile]) -> String {
+    format!("{} · {}", size(files.iter()), choice.text())
+}
+
 fn size<'a>(files: impl Iterator<Item = &'a MediaFile>) -> String {
     adw::glib::format_size(files.map(|file| file.size).sum()).to_string()
 }
@@ -580,6 +682,14 @@ fn file_list<'a>(files: impl Iterator<Item = &'a MediaFile>) -> gtk::ScrolledWin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_choice_by_its_position() {
+        for choice in Choice::ALL {
+            assert_eq!(Choice::at(choice.position()), choice);
+        }
+        assert_eq!(Choice::at(gtk::INVALID_LIST_POSITION), Choice::Import);
+    }
 
     #[test]
     fn says_what_is_in_the_trash() {
