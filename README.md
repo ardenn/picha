@@ -98,6 +98,7 @@ cargo run -p picha-desktop
 `dev/reset.sh` starts an Immich server to test with. Before pushing, run `cargo fmt --check`, `cargo clippy` and
 `cargo nextest run`, and `cargo deny check` if the dependencies changed. GitHub runs all of them for releases,
 but not the tests for a push to `main`. [`PLAN.md`](PLAN.md) has the design.
+[`docs/findings.md`](docs/findings.md) has how exiftool, GoPro videos and the player turned out to behave.
 
 ## Issues and contributions
 
