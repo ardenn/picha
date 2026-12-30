@@ -4,6 +4,7 @@
 use std::{
     fmt::Arguments,
     io::{self, ErrorKind, IsTerminal, Stderr, Stdout, Write},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -135,6 +136,18 @@ impl<O: Write, E: Write> Output<O, E> {
     }
 }
 
+/// How much is done, how fast that goes in bytes a second and how long the rest will take, each if it is known. Such as
+/// `45%, 104 MB/s, 3 min left`.
+pub fn note(percent: u64, speed: Option<u64>, time_left: Option<Duration>) -> String {
+    let speed = speed.map(|speed| format!("{} MB/s", speed.div_ceil(1_000_000)));
+    let time_left = time_left.map(|left| match left.as_secs() {
+        0..60 => "less than a minute left".to_owned(),
+        seconds => format!("{} min left", seconds.div_ceil(60)),
+    });
+    let parts = [Some(format!("{percent}%")), speed, time_left];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
 /// Clears the progress line however the command ends, or its error would be printed on the same line.
 impl<O: Write, E: Write> Drop for Output<O, E> {
     fn drop(&mut self) {
@@ -178,6 +191,17 @@ mod tests {
         assert_eq!(
             printed(false, true).1,
             format!("{CLEAR}Checking 1 of 2{CLEAR}Checking 2 of 2{CLEAR}Failed: bad sector\n")
+        );
+    }
+
+    #[test]
+    fn notes_only_what_is_known() {
+        assert_eq!(note(4, None, None), "4%");
+        let minutes = Some(Duration::from_secs(130));
+        assert_eq!(note(45, None, minutes), "45%, 3 min left");
+        assert_eq!(
+            note(99, Some(103_200_000), Some(Duration::from_secs(5))),
+            "99%, 104 MB/s, less than a minute left"
         );
     }
 

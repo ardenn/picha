@@ -750,7 +750,10 @@ impl JobRow {
 
     /// How much was copied, or is left to upload, how fast that goes, and how many files were skipped.
     fn numbers(&self) -> String {
-        let copied = self.progress.reading.filter(|reading| reading.to_copy > 0);
+        let copied = self
+            .progress
+            .reading()
+            .filter(|reading| reading.to_copy > 0);
         let copied = copied.map(|reading| {
             let [copied, total] = [reading.copied, reading.to_copy].map(glib::format_size);
             format!("{copied} of {total} copied")

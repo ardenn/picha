@@ -1,16 +1,16 @@
 //! The `picha import` command.
 
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, time::Instant};
 
 use jiff::ZonedDateTime;
 use picha_core::{
     CancellationToken,
     config::{self, Config},
     database::Database,
-    import::{ImportEvent, SkipReason, Summary, import, preview},
+    import::{ImportEvent, ReadingPace, SkipReason, Step, Summary, import, preview},
 };
 
-use crate::output::Output;
+use crate::output::{Output, note};
 
 /// Imports what is new in `source`, or only works out what that would do if this is a dry run. This blocks until it is
 /// done.
@@ -30,8 +30,9 @@ pub fn run(source: &Path, is_dry_run: bool, is_verbose: bool) -> anyhow::Result<
     } else {
         output.line(format_args!("Importing into {folder}"));
     }
+    let mut pace = ReadingPace::default();
     let on_event = |event| {
-        show(&mut output, event);
+        show(&mut output, &mut pace, event);
         // An import is still worth finishing if nobody reads the output, but a preview isn't.
         if is_dry_run && output.is_broken() {
             cancel.cancel();
@@ -57,13 +58,23 @@ pub fn run(source: &Path, is_dry_run: bool, is_verbose: bool) -> anyhow::Result<
     Ok(summary)
 }
 
-fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
+fn show(output: &mut Output<impl Write, impl Write>, pace: &mut ReadingPace, event: ImportEvent) {
     match event {
         ImportEvent::Found { files } => output.found(files),
         ImportEvent::Remaining { files } => output.left(files),
-        ImportEvent::Hashing { .. } => output.progress("Checking"),
-        ImportEvent::Importing { .. } => output.progress("Importing"),
-        ImportEvent::Reading(_) => {}
+        ImportEvent::Hashing { .. } => show_reading(output, pace, "Checking"),
+        ImportEvent::Importing { .. } => show_reading(output, pace, "Importing"),
+        ImportEvent::Reading(reading) => {
+            pace.apply(reading, Instant::now());
+            if let Some(file) = reading.file {
+                let action = match file.step {
+                    Step::Checking => "Checking",
+                    Step::Copying => "Importing",
+                    Step::CheckingCopy => "Checking the copy of",
+                };
+                show_reading(output, pace, action);
+            }
+        }
         ImportEvent::Imported { from, to } => {
             output.detail(format_args!(
                 "Imported {} to {}",
@@ -94,5 +105,17 @@ fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
             output.failure(error);
             output.file_finished();
         }
+    }
+}
+
+fn show_reading(output: &mut Output<impl Write, impl Write>, pace: &ReadingPace, action: &str) {
+    match pace.latest() {
+        Some(reading) if reading.total > 0 => {
+            let now = Instant::now();
+            let percent = reading.done * 100 / reading.total;
+            let note = note(percent, pace.speed(now), pace.time_left(now));
+            output.progress_with(action, &note);
+        }
+        _ => output.progress(action),
     }
 }

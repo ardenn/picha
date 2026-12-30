@@ -13,7 +13,7 @@ use picha_core::{
 };
 use tokio::sync::mpsc::{self, Receiver};
 
-use crate::output::Output;
+use crate::output::{Output, note};
 
 /// Uploads what is new in `folder`, or in the import folder if none is given.
 pub async fn run(
@@ -98,7 +98,9 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
             }
             SyncEvent::Checked { to_upload, .. } => output.left(to_upload),
             SyncEvent::Uploading { .. } | SyncEvent::Sending { .. } => {
-                output.progress_with("Uploading", &note(&transfer));
+                let percent = transfer.done() * 100 / transfer.total().max(1);
+                let time_left = transfer.time_left(Instant::now());
+                output.progress_with("Uploading", &note(percent, None, time_left));
             }
             SyncEvent::Retrying { path, wait, reason } => {
                 output.detail(format_args!(
@@ -132,15 +134,5 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 output.file_finished();
             }
         }
-    }
-}
-
-/// How much is done and how long the rest will take, such as `45%, 3 min left`.
-fn note(transfer: &Transfer) -> String {
-    let percent = transfer.done() * 100 / transfer.total().max(1);
-    match transfer.time_left(Instant::now()) {
-        None => format!("{percent}%"),
-        Some(left) if left.as_secs() < 60 => format!("{percent}%, less than a minute left"),
-        Some(left) => format!("{percent}%, {} min left", left.as_secs().div_ceil(60)),
     }
 }

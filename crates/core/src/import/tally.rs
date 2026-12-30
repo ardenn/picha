@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::transfer::ratio;
+use crate::{pace::Pace, transfer::ratio};
 
 /// Reports closer together than this wouldn't be noticed.
 const INTERVAL: Duration = Duration::from_millis(100);
@@ -46,6 +46,49 @@ pub enum Step {
     Copying,
     /// Reading a copy back. This isn't part of the total, as the copy is on another disk, which can be far faster.
     CheckingCopy,
+}
+
+/// Follows the readings of an import, to tell how fast it goes.
+#[derive(Debug, Default)]
+pub struct ReadingPace {
+    latest: Option<Reading>,
+    pace: Pace,
+}
+
+impl ReadingPace {
+    /// Takes in a reading that came at `now`.
+    pub fn apply(&mut self, reading: Reading, now: Instant) {
+        if let Some(before) = &self.latest {
+            self.pace.resume(now);
+            self.pace.add(reading.done.saturating_sub(before.done), now);
+        } else {
+            self.pace = Pace::start(now);
+        }
+        // The total leaves this step out, so it would only seem slow.
+        let is_checking_copy = |file: FileReading| file.step == Step::CheckingCopy;
+        if reading.file.is_some_and(is_checking_copy) {
+            self.pace.pause(now);
+        }
+        self.latest = Some(reading);
+    }
+
+    #[must_use]
+    pub fn latest(&self) -> Option<Reading> {
+        self.latest
+    }
+
+    /// Bytes a second of late, if that is known.
+    #[must_use]
+    pub fn speed(&self, now: Instant) -> Option<u64> {
+        self.pace.speed(now)
+    }
+
+    /// How long the rest will take, if that is known.
+    #[must_use]
+    pub fn time_left(&self, now: Instant) -> Option<Duration> {
+        let reading = self.latest?;
+        self.pace.time_for(reading.total - reading.done, now)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -155,6 +198,36 @@ mod tests {
         let reading = tally.report(now);
         assert_eq!((reading.done, reading.copied), (200, 100));
         assert_eq!(reading.file.unwrap().done, 10);
+    }
+
+    #[test]
+    fn checking_a_copy_does_not_count_as_slow() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let reading = |step, done| Reading {
+            file: Some(FileReading {
+                step,
+                done,
+                size: 1000,
+            }),
+            done,
+            total: 2000,
+            copied: 0,
+            to_copy: 1000,
+        };
+        let mut pace = ReadingPace::default();
+        pace.apply(reading(Step::Checking, 0), start);
+        assert_eq!(pace.time_left(after(1)), None);
+        pace.apply(reading(Step::Checking, 500), after(5));
+        assert_eq!(pace.speed(after(5)), Some(100));
+        assert_eq!(pace.time_left(after(5)), Some(Duration::from_secs(15)));
+
+        pace.apply(reading(Step::CheckingCopy, 500), after(5));
+        pace.apply(reading(Step::CheckingCopy, 500), after(30));
+        assert_eq!(pace.speed(after(40)), Some(100));
+        pace.apply(reading(Step::Checking, 500), after(41));
+        pace.apply(reading(Step::Checking, 600), after(42));
+        assert_eq!(pace.speed(after(42)), Some(100));
     }
 
     #[test]

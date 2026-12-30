@@ -26,7 +26,7 @@ use crate::{
 pub use plan::PlanError;
 use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set, split_extension};
 use tally::Tally;
-pub use tally::{FileReading, Reading, Step};
+pub use tally::{FileReading, Reading, ReadingPace, Step};
 
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
