@@ -1,0 +1,104 @@
+---
+title: Picha
+description: Import, prepare and upload photos and videos to Immich, from a GNOME desktop.
+template: splash
+hero:
+  title: Your photos have been on that card long enough
+  tagline: Picha fetches them, fixes the clock you forgot to change, works out where you were, and drops everything off at your own Immich server. For Linux with GNOME.
+  image:
+    html: |
+      <div class="spill" aria-hidden="true">
+        <img src="/photos/1.webp" alt="" width="480" height="360" />
+        <img src="/photos/2.webp" alt="" width="480" height="360" />
+        <img src="/photos/3.webp" alt="" width="480" height="360" />
+        <svg viewBox="0 0 120 150"><path d="M10 0H82L120 38V140a10 10 0 0 1-10 10H10a10 10 0 0 1-10-10V10A10 10 0 0 1 10 0Z" fill="#3a322b"/><g fill="#d9a441"><rect x="14" y="10" width="9" height="24" rx="2"/><rect x="28" y="10" width="9" height="24" rx="2"/><rect x="42" y="10" width="9" height="24" rx="2"/><rect x="56" y="10" width="9" height="24" rx="2"/><rect x="70" y="10" width="9" height="24" rx="2"/></g><rect x="14" y="58" width="92" height="74" rx="6" fill="#faf7f2"/><text x="60" y="91" text-anchor="middle" font-size="15" font-weight="600" fill="#3a322b">holiday</text><text x="60" y="112" text-anchor="middle" font-size="12" fill="#6b6158">(full, again)</text></svg>
+      </div>
+  actions:
+    - text: Get Picha
+      link: /install/
+      icon: right-arrow
+    - text: Peek at the source
+      link: https://github.com/ardenn/picha
+      icon: external
+      variant: minimal
+---
+
+import { Image } from 'astro:assets';
+import gopro from '../../../../docs/screenshots/gopro.webp';
+import card from '../../assets/import.webp';
+import library from '../../../../docs/screenshots/library.webp';
+import locations from '../../../../docs/screenshots/locations.webp';
+import review from '../../../../docs/screenshots/review.webp';
+
+<video controls preload="none" width="1920" height="1080" poster={library.src} aria-label="Picha from connecting to a server to the photos in Immich, in a minute and a half. It has captions and no sound.">
+  <source src="https://github.com/user-attachments/assets/258567b8-3ac7-4bea-9d84-26663ef6b83e" type="video/mp4" />
+</video>
+
+<section class="step on" style="--petal: #fa5a50">
+<div>
+
+## Just the new ones, please
+
+Pop in a card, and Picha picks out what you don't have yet. It double-checks every copy, and leaves the card exactly as
+it found it.
+
+[How importing works](/guides/import/)
+
+</div>
+<Image src={card} alt="The files on a camera card, with a button to import the 11 new ones." />
+</section>
+
+<section class="step left on" style="--petal: #ffb52e">
+<div>
+
+## Where on earth was that?
+
+Hand Picha a GPX track or a GoPro video, and it works out where you took each photo. For the rest, there's a map and
+your memory.
+
+[How to add locations](/guides/locations/)
+
+</div>
+<Image src={locations} alt="Photos matched to a GPX track on a map." />
+</section>
+
+<section class="step on" style="--petal: #2fbf6b">
+<div>
+
+## Forgot to change the clock again?
+
+It happens on every trip. Shift a whole holiday in one go, with the old and new times side by side. Changed your mind?
+Undo it, any time before you upload.
+
+[How to correct times](/guides/times/)
+
+</div>
+<Image src={review} alt="The old and new time of each photo, before anything is written." />
+</section>
+
+<section class="step left" style="--petal: #3b8bfa">
+<div>
+
+## So, how fast did you really go?
+
+GoPro videos play beside their map, speed, altitude and G-force. Keep the best frame as a photo, or export a copy with
+your speed and route on top, for showing off.
+
+[More about GoPro videos](/guides/gopro/)
+
+</div>
+<Image src={gopro} alt="A GoPro video beside a map of its route, with charts of speed, altitude and G-force." />
+</section>
+
+<section class="facts">
+
+## The small print, in normal size
+
+- You need your own [Immich](https://immich.app) server, and an API key for it.
+- Picha only ever adds to Immich. It can't change or delete anything there, even on a bad day.
+- It feels at home on GNOME. Windows and macOS, sorry.
+- There's nothing to download yet, so you [build it yourself](/install/). It takes a few commands and a cup of tea.
+
+</section>
+
+The dates and places in the video and pictures are made up. Picha isn't part of the Immich project, just a fan of it.

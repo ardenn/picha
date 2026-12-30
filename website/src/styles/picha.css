@@ -1,0 +1,205 @@
+:root {
+  --sl-font: 'Adwaita Sans', Inter, system-ui, sans-serif;
+  --sl-content-width: 46rem;
+  --sl-color-accent-low: #3d2012;
+  --sl-color-accent: #c2622b;
+  --sl-color-accent-high: #f3c3a4;
+  --sl-color-white: #f7f1e8;
+  --sl-color-gray-1: #ece4d9;
+  --sl-color-gray-2: #cfc4b6;
+  --sl-color-gray-3: #a3978a;
+  --sl-color-gray-5: #3d3630;
+  --sl-color-gray-6: #29241f;
+  --sl-color-black: #1f1b17;
+  --picture-shadow: 0 1.25rem 3rem -1.5rem rgb(0 0 0 / 60%);
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f6e3d6;
+  --sl-color-accent: #b5541f;
+  --sl-color-accent-high: #8a3d12;
+  --sl-color-white: #2b2520;
+  --sl-color-gray-1: #3a322b;
+  --sl-color-gray-2: #4a4038;
+  --sl-color-gray-3: #6b6158;
+  --sl-color-gray-5: #ddd3c5;
+  --sl-color-gray-6: #f1ece4;
+  --sl-color-gray-7: #f5f1ea;
+  --sl-color-black: #faf7f2;
+  --picture-shadow: 0 1.25rem 3rem -1.5rem rgb(94 62 36 / 35%);
+}
+
+/* Screenshots have the colours of the window, so they need an edge of their own. */
+.sl-markdown-content img,
+.sl-markdown-content video {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.75rem;
+}
+
+/* The front page */
+.hero {
+  padding-block: clamp(2.5rem, 7vw, 5rem) 2.5rem;
+}
+.hero h1 {
+  max-width: 20ch;
+  font-size: clamp(2rem, 4.5vw, 2.9rem);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+.hero .tagline {
+  max-width: 46ch;
+  color: var(--sl-color-gray-3);
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+[data-has-hero] .sl-markdown-content :is(img, video) {
+  border: 0;
+  border-radius: 1rem;
+  box-shadow: var(--picture-shadow);
+}
+
+.step {
+  display: grid;
+  gap: 1.5rem 4rem;
+  align-items: center;
+  margin-block: clamp(4rem, 9vw, 7rem) !important;
+}
+.step > * {
+  margin-block: 0 !important;
+}
+.step h2 {
+  margin-block: 0 0.75rem !important;
+  font-size: 1.6rem;
+  font-weight: 500;
+  text-wrap: balance;
+}
+.step p {
+  color: var(--sl-color-gray-3);
+  line-height: 1.75;
+}
+@media (min-width: 60rem) {
+  .step {
+    grid-template-columns: 2fr 3fr;
+  }
+}
+
+.facts {
+  padding: 2rem 2.25rem;
+  border-radius: 1rem;
+  background: var(--sl-color-gray-6);
+}
+.facts h2 {
+  margin-top: 0 !important;
+  font-size: 1.3rem;
+  font-weight: 500;
+}
+
+/* Photos tumbling out of a memory card */
+.spill {
+  position: relative;
+  width: min(100%, 25rem);
+  aspect-ratio: 5 / 4.4;
+  margin-inline: auto;
+}
+.spill > * {
+  position: absolute;
+  height: auto;
+}
+.spill img {
+  width: 50%;
+  padding: 0.5rem 0.5rem 1.5rem;
+  border-radius: 0.3rem;
+  background: #fffdf9;
+  box-shadow: 0 0.75rem 1.5rem -0.6rem rgb(60 38 20 / 45%);
+}
+.spill img:nth-of-type(1) {
+  top: 2%;
+  left: 0;
+  rotate: -11deg;
+}
+.spill img:nth-of-type(2) {
+  top: 0;
+  right: 1%;
+  rotate: 9deg;
+}
+.spill img:nth-of-type(3) {
+  top: 25%;
+  left: 25%;
+  rotate: -2deg;
+}
+.spill svg {
+  bottom: 0;
+  left: 37%;
+  width: 28%;
+  rotate: 5deg;
+}
+
+/* Every other picture is on the left. They lean a little, until someone points at them. */
+.step {
+  position: relative;
+}
+.step > img {
+  rotate: 1.2deg;
+  transition: rotate 0.35s ease-out;
+}
+.step.left > img {
+  rotate: -1.2deg;
+}
+.step > img:hover {
+  rotate: 0deg;
+}
+
+/* A petal of the icon before each heading */
+.step h2::before {
+  content: '';
+  display: inline-block;
+  width: 0.62em;
+  height: 0.62em;
+  margin-inline-end: 0.5em;
+  border-radius: 50% 50% 50% 0;
+  rotate: -45deg;
+  background: var(--petal);
+}
+
+@media (min-width: 60rem) {
+  .step.left {
+    grid-template-columns: 3fr 2fr;
+  }
+  .step.left > img {
+    order: -1;
+  }
+
+  /* A route from each step to the next, dotted like a track on a map */
+  .step.on::after {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    top: calc(100% + 0.75rem);
+    left: 18%;
+    width: 60%;
+    height: calc(clamp(4rem, 9vw, 7rem) - 1.5rem);
+    background: var(--sl-color-accent);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 88'%3E%3Cpath d='M592 6C560 70 420 20 300 44S60 24 10 80' fill='none' stroke='%23000' stroke-width='4' stroke-linecap='round' stroke-dasharray='.1 13'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+    opacity: 0.55;
+  }
+  .step.left.on::after {
+    scale: -1 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .step > img {
+    transition: none;
+  }
+}
+
+/* Links to the headings are for the documentation. */
+.step .sl-anchor-link,
+.facts .sl-anchor-link {
+  display: none;
+}

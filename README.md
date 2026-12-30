@@ -12,7 +12,7 @@ photos and videos from a camera card to your server, and helps to put them in or
 
 Picha only adds files to Immich. It never changes or deletes any there, and never touches the files on a card.
 
-Picha isn't part of the Immich project.
+Picha isn't part of the Immich project. **[Website and documentation](https://picha.makalila.dev)**
 
 https://github.com/user-attachments/assets/258567b8-3ac7-4bea-9d84-26663ef6b83e
 
@@ -54,35 +54,8 @@ and sources.
 
 ## Use
 
-1. **Add a source**, such as a camera card, and import from it. Files go to `~/Pictures/Picha` unless you choose another
-   folder in the preferences.
-2. **Look through the library.** Photos without a location are marked. Select files to shift their time or add a
-   location. Do this before uploading, as Picha doesn't change uploaded files.
-3. **Upload**, all that is new or only the selected files.
-
-Opening a GPX file with Picha adds locations from it to the photos that have none.
-
-### On the command line
-
-```sh
-picha server add            # connect to a server
-picha import <folder>       # copy what is new into the import folder
-picha sync                  # upload what is new
-picha telemetry <video>     # show what a GoPro recorded
-```
-
-With the Flatpak, start each with `flatpak run --command=picha dev.makalila.Picha` instead of `picha`.
-
-## Files
-
-| What | Installed as a Flatpak | Built with `cargo build --release` |
-|---|---|---|
-| Settings | `~/.var/app/dev.makalila.Picha/config/picha/` | `~/.config/picha/` |
-| Database | `~/.var/app/dev.makalila.Picha/data/picha/` | `~/.local/share/picha/` |
-| Log | `~/.var/app/dev.makalila.Picha/.local/state/picha/` | `~/.local/state/picha/` |
-
-The two don't share anything, API keys included. Neither do debug builds, such as from `cargo run`, which have
-`picha-dev` for the last part of each path and import into `~/Pictures/Picha Dev/Picha`. Their title bar is striped.
+The [documentation](https://picha.makalila.dev/guides/import/) explains how to import, correct times, add locations,
+upload, and use Picha from the command line.
 
 ## Develop
 
@@ -99,6 +72,12 @@ cargo run -p picha-desktop
 `cargo nextest run`, and `cargo deny check` if the dependencies changed. GitHub runs all of them for releases,
 but not the tests for a push to `main`. [`PLAN.md`](PLAN.md) has the design.
 [`docs/findings.md`](docs/findings.md) has how exiftool, GoPro videos and the player turned out to behave.
+
+Debug builds, such as from `cargo run`, keep everything apart from an installed Picha: `picha-dev` for the last part of
+each path, their own API keys, and `~/Pictures/Picha Dev/Picha` as the import folder. Their title bar is striped.
+
+The website is in `website/`, built with [Starlight](https://starlight.astro.build). `pnpm install` and `pnpm dev` there
+show it while you change it.
 
 ## Issues and contributions
 

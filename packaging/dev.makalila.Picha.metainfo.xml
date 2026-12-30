@@ -41,8 +41,10 @@
     </screenshot>
   </screenshots>
   <launchable type="desktop-id">dev.makalila.Picha.desktop</launchable>
-  <url type="homepage">https://github.com/ardenn/picha</url>
+  <url type="homepage">https://picha.makalila.dev</url>
   <url type="bugtracker">https://github.com/ardenn/picha/issues</url>
+  <url type="help">https://picha.makalila.dev/install/</url>
+  <url type="vcs-browser">https://github.com/ardenn/picha</url>
   <provides>
     <binary>picha</binary>
     <binary>picha-desktop</binary>

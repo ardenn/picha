@@ -4,7 +4,8 @@ use adw::{gio, prelude::*};
 use picha_core::folders;
 use relm4::{adw, gtk};
 
-const WEBSITE: &str = "https://github.com/ardenn/picha";
+const WEBSITE: &str = "https://picha.makalila.dev";
+const ISSUES: &str = "https://github.com/ardenn/picha/issues";
 
 /// The main menu. The window has to have the actions of [`add_actions`] and `win.preferences`.
 pub fn main_menu() -> gio::Menu {
@@ -103,7 +104,7 @@ fn about() -> adw::AboutDialog {
         )
         .license_type(gtk::License::Gpl30)
         .website(WEBSITE)
-        .issue_url(format!("{WEBSITE}/issues"))
+        .issue_url(ISSUES)
         .build();
     dialog.add_legal_section(
         "Maps and Time Zones",

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Five petals around a P, whose hole is a lens in the exact middle of the flower. -->
+  <defs>
+    <path id="petal" d="M64 63.6 L90.97 26.48 A28 28 0 0 0 37.03 26.48Z"/>
+  </defs>
+  <use href="#petal" fill="#fa5a50"/>
+  <use href="#petal" fill="#ffb52e" transform="rotate(72 64 67)"/>
+  <use href="#petal" fill="#2fbf6b" transform="rotate(144 64 67)"/>
+  <use href="#petal" fill="#3b8bfa" transform="rotate(216 64 67)"/>
+  <use href="#petal" fill="#f07ab8" transform="rotate(288 64 67)"/>
+  <g fill="#fff">
+    <circle cx="64" cy="67" r="21"/>
+    <path d="M43 67 C43 86 52 101 63.8 113 A4.1 4.1 0 0 0 70.6 109.2 C66.6 101.5 65.8 95 66.8 87 L64 67Z"/>
+  </g>
+  <circle cx="64" cy="67" r="10.2" fill="#26324d"/>
+</svg>
