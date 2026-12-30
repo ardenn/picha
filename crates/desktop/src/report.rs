@@ -6,12 +6,18 @@ use adw::{glib::format_size, prelude::*};
 use picha_core::database::{Database, DatabaseError, FileResult, Job, JobFile, JobKind, LeftOut};
 use relm4::{adw, gtk};
 
+use crate::progress::capitalised;
+
 /// Every row is a set of widgets that stays in memory, and a job can leave out thousands of files.
 const MAX_FILES: usize = 100;
 
 #[derive(Debug)]
 pub struct Report {
     pub job: Job,
+    /// The files that were imported, uploaded or changed.
+    done: Vec<JobFile>,
+    /// The files that failed, with the errors.
+    failed: Vec<(JobFile, String)>,
     /// The files that were left out, by reason, in the order the reasons first came up.
     left_out: Vec<(LeftOut, Vec<JobFile>)>,
 }
@@ -29,16 +35,31 @@ impl Report {
 
     fn new(job: Job, files: Vec<JobFile>) -> Self {
         let mut left_out: Vec<(LeftOut, Vec<JobFile>)> = Vec::new();
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
         for file in files {
-            let FileResult::LeftOut(reason) = file.result else {
-                continue;
+            let reason = match &file.result {
+                FileResult::LeftOut(reason) => *reason,
+                FileResult::Done => {
+                    done.push(file);
+                    continue;
+                }
+                FileResult::Failed(error) => {
+                    let error = capitalised(error);
+                    failed.push((file, error));
+                    continue;
+                }
             };
             match left_out.iter_mut().find(|(other, _)| *other == reason) {
                 Some((_, files)) => files.push(file),
                 None => left_out.push((reason, vec![file])),
             }
         }
-        Self { job, left_out }
+        Self {
+            job,
+            done,
+            failed,
+            left_out,
+        }
     }
 
     /// How much was moved, how long that took and how fast it went, such as `7.3 GB · took 6 min 32 s · 18.6 MB/s`.
@@ -55,6 +76,109 @@ impl Report {
             .map(|speed| format!("{}/s on average", format_size(speed)));
         let parts = [size, time, speed];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+
+    /// Makes a dialog with all there is to know about the job. `result` says what came of it, and `time` when it was.
+    pub fn dialog(&self, title: &str, result: &str, time: &str) -> adw::Dialog {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(24)
+            .width_request(500)
+            .margin_start(20)
+            .margin_end(20)
+            .margin_bottom(20)
+            .build();
+        content.append(&self.summary(result, time));
+
+        let error_row = |title: &str, error: &str| -> adw::PreferencesRow {
+            let row = adw::ActionRow::builder()
+                .use_markup(false)
+                .title(title)
+                .subtitle(error)
+                .subtitle_selectable(true)
+                .build();
+            row.upcast()
+        };
+        let mut failed = Vec::new();
+        if let Some(error) = &self.job.error {
+            failed.push(error_row("Stopped Early", &capitalised(error)));
+        }
+        for (file, error) in self.failed.iter().take(MAX_FILES) {
+            failed.push(error_row(&path(file), error));
+        }
+        failed.extend(more(self.failed.len()).map(Cast::upcast));
+        let mut done: Vec<adw::PreferencesRow> = Vec::new();
+        if !self.done.is_empty() {
+            let title = match self.job.kind {
+                JobKind::Import => "Imported",
+                JobKind::Upload => "Uploaded",
+                JobKind::Edit => "Changed",
+            };
+            done.push(expander(title, "", &self.done).upcast());
+        }
+        for (title, rows) in [
+            ("Failed", failed),
+            ("Done", done),
+            ("Left Alone", self.rows()),
+        ] {
+            if !rows.is_empty() {
+                // A titled list of rows, drawn as one rounded box.
+                let group = adw::PreferencesGroup::builder().title(title).build();
+                for row in rows {
+                    group.add(&row);
+                }
+                content.append(&group);
+            }
+        }
+
+        // Adds scroll bars when its content is too big. The dialog is as high as its content, if there is room.
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&content)
+            .build();
+        // Keeps the header bar at the top. That has the title of the dialog, and a button that closes it.
+        let view = adw::ToolbarView::builder().content(&scrolled).build();
+        view.add_top_bar(&adw::HeaderBar::new());
+        // Shown inside the window, over the rest of it.
+        adw::Dialog::builder()
+            .title(title)
+            .follows_content_size(true)
+            .child(&view)
+            .build()
+    }
+
+    /// Makes the card at the top of the dialog.
+    fn summary(&self, result: &str, time: &str) -> gtk::Box {
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["card"])
+            .build();
+        let lines = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        card.append(&lines);
+        let mut texts = vec![(result, "title-2"), (time, "dim-label")];
+        let numbers = self.numbers();
+        if !numbers.is_empty() {
+            texts.push((&numbers, "dim-label"));
+        }
+        for (text, class) in texts {
+            let label = gtk::Label::builder()
+                .label(text)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .css_classes([class, "numeric"])
+                .build();
+            lines.append(&label);
+        }
+        card
     }
 
     /// Makes a row for each reason why files were left alone, with how many there were.
@@ -82,6 +206,15 @@ impl Report {
         }
         rows
     }
+}
+
+/// The path of a file as it is shown.
+fn path(file: &JobFile) -> String {
+    let path = file.path.as_deref();
+    path.map_or_else(
+        || "Unknown file".to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// What a reason is called, and what it means.
@@ -125,12 +258,10 @@ fn expander(title: &str, subtitle: &str, files: &[JobFile]) -> adw::ExpanderRow 
         .build();
     row.add_suffix(&count_label(files.len() as u64));
     for file in files.iter().take(MAX_FILES) {
-        let path = file.path.as_deref();
-        let name = path.map_or_else(|| "Unknown file".into(), |path| path.to_string_lossy());
         // Otherwise an `&` in a name would be read as markup.
         let file_row = adw::ActionRow::builder()
             .use_markup(false)
-            .title(name)
+            .title(path(file))
             .build();
         if let Some(size) = file.size {
             let label = gtk::Label::new(Some(&format_size(size)));
@@ -139,18 +270,17 @@ fn expander(title: &str, subtitle: &str, files: &[JobFile]) -> adw::ExpanderRow 
         }
         row.add_row(&file_row);
     }
-    if let Some(hidden) = files
-        .len()
-        .checked_sub(MAX_FILES)
-        .filter(|count| *count > 0)
-    {
-        let more = adw::ActionRow::builder()
-            .title(format!("And {hidden} more"))
-            .css_classes(["dim-label"])
-            .build();
+    if let Some(more) = more(files.len()) {
         row.add_row(&more);
     }
     row
+}
+
+/// A row that says how many of this many files aren't shown, if any.
+fn more(files: usize) -> Option<adw::ActionRow> {
+    let hidden = files.checked_sub(MAX_FILES).filter(|count| *count > 0)?;
+    let row = adw::ActionRow::builder().title(format!("And {hidden} more"));
+    Some(row.css_classes(["dim-label"]).build())
 }
 
 fn count_label(count: u64) -> gtk::Label {
@@ -160,7 +290,7 @@ fn count_label(count: u64) -> gtk::Label {
 }
 
 /// Says how long something took, such as `6 min 32 s`.
-fn took(duration: Duration) -> String {
+pub fn took(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
     match (hours, minutes, seconds % 60) {

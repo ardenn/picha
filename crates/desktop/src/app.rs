@@ -138,7 +138,7 @@ enum Page {
     Library,
     /// The source with this folder.
     Source(PathBuf),
-    /// The changes to metadata.
+    /// What was done before.
     History,
 }
 
@@ -1008,8 +1008,6 @@ impl Component for App {
             CommandOutput::SyncEnded(result) => {
                 // Files can also have been deleted from Immich.
                 self.load_library();
-                // The changes to uploaded files can't be undone any more.
-                self.history.emit(history::Input::Reload);
                 self.sync_ended(result, root);
             }
             CommandOutput::FramesTrashed(photos) if photos.is_empty() => {}
@@ -1645,7 +1643,6 @@ impl App {
         sender: &ComponentSender<Self>,
     ) {
         self.load_library();
-        self.history.emit(history::Input::Reload);
         // An original that is linked to an imported file was changed too.
         self.source_page.emit(source_page::Input::Reload);
         self.count_new_files(sender);
@@ -1668,6 +1665,8 @@ impl App {
     fn end_job(&mut self, outcome: Outcome, afterwards: Afterwards) {
         let is_cancelled = outcome == Outcome::Cancelled;
         self.tell_running_job(job_row::Input::Ended(outcome));
+        // Changes to files that were uploaded can't be undone any more either.
+        self.history.emit(history::Input::Reload);
         self.set_job(None);
         let Some(ended) = self.jobs.last() else {
             return;

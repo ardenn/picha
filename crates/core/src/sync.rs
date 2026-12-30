@@ -1149,7 +1149,7 @@ mod tests {
         sync_once("http://127.0.0.1:1").await.unwrap_err();
 
         let database = Database::open(&database).unwrap();
-        let jobs = database.jobs(10).unwrap();
+        let jobs = database.jobs(None, 10).unwrap();
         let [lost, first] = &jobs[..] else {
             panic!("there should be two jobs: {jobs:?}");
         };

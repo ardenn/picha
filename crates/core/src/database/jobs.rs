@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use jiff::Timestamp;
 use rusqlite::{
-    Row, ToSql,
+    Params, Row, ToSql,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 
@@ -187,13 +187,16 @@ impl Database {
         Ok(())
     }
 
-    /// Returns the latest jobs, newest first, but not more than `limit`.
+    /// Returns the latest jobs, newest first, but not more than `limit`. If a kind is given, only jobs of that kind.
     ///
     /// # Errors
     ///
     /// Returns an error if the database can't be read.
-    pub fn jobs(&self, limit: u32) -> Result<Vec<Job>, DatabaseError> {
-        self.select_jobs("ORDER BY id DESC LIMIT ?1", limit.into())
+    pub fn jobs(&self, kind: Option<JobKind>, limit: u32) -> Result<Vec<Job>, DatabaseError> {
+        self.select_jobs(
+            "WHERE ?1 IS NULL OR kind = ?1 ORDER BY id DESC LIMIT ?2",
+            (kind, limit),
+        )
     }
 
     /// Returns the job with this ID, if there is one.
@@ -202,11 +205,11 @@ impl Database {
     ///
     /// Returns an error if the database can't be read.
     pub fn job(&self, id: i64) -> Result<Option<Job>, DatabaseError> {
-        Ok(self.select_jobs("WHERE id = ?1", id)?.pop())
+        Ok(self.select_jobs("WHERE id = ?1", [id])?.pop())
     }
 
-    /// Returns the jobs that `which` selects, a piece of SQL with one parameter, newest first.
-    fn select_jobs(&self, which: &str, parameter: i64) -> Result<Vec<Job>, DatabaseError> {
+    /// Returns the jobs that `which` selects, a piece of SQL with these parameters, newest first.
+    fn select_jobs(&self, which: &str, parameters: impl Params) -> Result<Vec<Job>, DatabaseError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT jobs.*,
                count(*) FILTER (WHERE result = 'done') AS done,
@@ -217,7 +220,7 @@ impl Database {
              LEFT JOIN job_files ON job_files.job = jobs.id
              GROUP BY jobs.id ORDER BY jobs.id DESC",
         ))?;
-        let jobs = statement.query_map([parameter], read_job)?;
+        let jobs = statement.query_map(parameters, read_job)?;
         Ok(jobs.collect::<Result<_, _>>()?)
     }
 
@@ -368,7 +371,7 @@ mod tests {
         MIGRATIONS.to_latest(&mut connection).unwrap();
 
         let database = Database { connection };
-        let jobs = database.jobs(10).unwrap();
+        let jobs = database.jobs(None, 10).unwrap();
         let summary: Vec<_> = jobs
             .iter()
             .map(|job| (job.name.as_str(), job.edit_batch, job.done))
@@ -404,7 +407,7 @@ mod tests {
         };
         let time = "2026-12-28T10:02:00Z".parse().unwrap();
         database.end_job(id, &end, time).unwrap();
-        let job = database.jobs(1).unwrap().remove(0);
+        let job = database.jobs(None, 1).unwrap().remove(0);
         assert_eq!(job.duration, Some(Duration::from_secs(80)));
         assert_eq!(job.outcome, Some(JobOutcome::Failed));
         assert_eq!(job.error.as_deref(), Some("lost the server"));
@@ -423,9 +426,11 @@ mod tests {
             };
             database.start_job(&job, Timestamp::UNIX_EPOCH).unwrap();
         }
-        let jobs = database.jobs(2).unwrap();
+        let jobs = database.jobs(None, 2).unwrap();
         let names: Vec<_> = jobs.iter().map(|job| job.name.as_str()).collect();
         assert_eq!(names, ["c", "b"]);
+        assert_eq!(database.jobs(Some(JobKind::Upload), 2).unwrap(), []);
+        assert_eq!(database.jobs(Some(JobKind::Import), 2).unwrap(), jobs);
         assert_eq!((jobs[0].outcome, jobs[0].done), (None, 0));
         assert_eq!(database.job(jobs[1].id).unwrap().unwrap().name, "b");
         assert_eq!(database.job(100).unwrap(), None);

@@ -230,7 +230,7 @@ mod tests {
         let result: Result<(), DatabaseError> = Ok(());
         recorder.end(&database, result, |()| true).unwrap();
 
-        let [job] = &database.jobs(10).unwrap()[..] else {
+        let [job] = &database.jobs(None, 10).unwrap()[..] else {
             panic!("there should be one job");
         };
         assert_eq!(job.outcome, Some(JobOutcome::Cancelled));

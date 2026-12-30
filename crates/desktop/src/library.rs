@@ -1344,7 +1344,7 @@ fn time_at(items: &gtk::MultiSelection, position: u32) -> Option<DateTime> {
 }
 
 /// Writes a day as in "Saturday 11 October", with the year if it isn't this one.
-fn day(day: Date, today: Date) -> String {
+pub fn day(day: Date, today: Date) -> String {
     let format = if day.year() == today.year() {
         "%A %-d %B"
     } else {

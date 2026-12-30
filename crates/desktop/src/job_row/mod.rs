@@ -45,7 +45,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn title(&self, is_active: bool) -> String {
+    pub fn title(&self, is_active: bool) -> String {
         match (self, is_active) {
             (Self::Import(source), true) => format!("Importing from {source}"),
             (Self::Import(source), false) => format!("Import from {source}"),

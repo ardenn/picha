@@ -823,7 +823,7 @@ mod tests {
         setup.import("2026-12-26");
         setup.import("2026-12-27");
 
-        let jobs = setup.database.jobs(10).unwrap();
+        let jobs = setup.database.jobs(None, 10).unwrap();
         let [second, first] = &jobs[..] else {
             panic!("there should be two jobs: {jobs:?}");
         };
@@ -863,7 +863,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let now = ZonedDateTime::now();
         preview(&setup.database, &card, &photos, &now, &cancel, |_| {}).unwrap();
-        assert_eq!(setup.database.jobs(10).unwrap(), []);
+        assert_eq!(setup.database.jobs(None, 10).unwrap(), []);
     }
 
     #[test]

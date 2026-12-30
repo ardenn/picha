@@ -209,7 +209,7 @@ async fn changes_a_photo_and_its_original_and_undoes_it() {
     assert_eq!(fixture.history()[0].description, "Redo Shift Time");
 
     let database = fixture.database();
-    let jobs = database.jobs(3).unwrap();
+    let jobs = database.jobs(None, 3).unwrap();
     let names: Vec<_> = jobs.iter().map(|job| job.name.as_str()).collect();
     assert_eq!(names, ["Redo Shift Time", "Undo Shift Time", "Shift Time"]);
     let batches: Vec<_> = fixture
@@ -473,7 +473,7 @@ async fn cancelling_stops_before_the_next_file() {
     .unwrap();
     assert!(summary.is_cancelled);
     assert_eq!(summary.changed, 0);
-    let job = fixture.database().jobs(1).unwrap().remove(0);
+    let job = fixture.database().jobs(None, 1).unwrap().remove(0);
     assert_eq!(job.outcome, Some(JobOutcome::Cancelled));
     assert_eq!((job.done, job.not_reached), (0, 1));
 }
