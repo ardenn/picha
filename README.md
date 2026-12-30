@@ -86,8 +86,26 @@ cargo run -p picha-desktop
 ```
 
 `dev/reset.sh` starts an Immich server to test with. Before pushing, run `cargo fmt --check`, `cargo clippy` and
-`cargo nextest run`, and `cargo deny check` if the dependencies changed. GitHub runs all of them for pull requests and
-releases, but not the tests for a push to `main`. [`PLAN.md`](PLAN.md) has the design.
+`cargo nextest run`, and `cargo deny check` if the dependencies changed. GitHub runs all of them for releases,
+but not the tests for a push to `main`. [`PLAN.md`](PLAN.md) has the design.
+
+## Issues and contributions
+
+I made Picha mainly for my own use, and share the source in case it is useful to you.
+
+- **Issues are welcome,** for bugs, security problems and ideas alike, but I don't promise when I'll get to them, or
+  that I will. Leave out your API key, the address of your server and private photos.
+- **I don't accept pull requests.** You are free to fork Picha and change it under its licence.
+
+## How Picha was built
+
+Picha started with a problem of my own: getting photos and videos from my cameras to Immich, in order and with the right
+times and places. I worked out what it should do, how it should behave and which trade-offs to make, and I test it with
+my own cameras and cards. [`PLAN.md`](PLAN.md) has those decisions and the reasons for them.
+
+I built it with Claude, Anthropic's AI model, which typed most of the code. The design is agreed before any code is
+written, and the code is there to be understood, not just to work. Picha is also how I'm learning Rust, so I'm going
+through the code concept by concept, with the aim of being able to read, explain and change every line.
 
 ## Licence
 
