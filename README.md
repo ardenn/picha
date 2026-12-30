@@ -14,6 +14,11 @@ Picha only adds files to Immich. It never changes or deletes any there, and neve
 
 Picha isn't part of the Immich project.
 
+
+https://github.com/user-attachments/assets/258567b8-3ac7-4bea-9d84-26663ef6b83e
+
+
+
 ![A GoPro video beside a map of its route, with charts of speed, altitude and G-force](docs/screenshots/gopro.webp)
 
 | Library | Add locations | Review changes |
