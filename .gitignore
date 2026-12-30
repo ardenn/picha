@@ -4,5 +4,3 @@ dev/immich/data-second/
 dev/.env.test
 dev/.env.second
 /packaging/cargo-sources.json
-/notes
-/CLAUDE.local.md
