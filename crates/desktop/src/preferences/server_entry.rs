@@ -7,7 +7,7 @@ use relm4::{
     prelude::{DynamicIndex, FactoryComponent},
 };
 
-/// A server whose name can be edited.
+/// A server that can be edited or removed.
 #[derive(Debug)]
 pub struct ServerEntry {
     pub id: ServerId,
@@ -30,7 +30,7 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum Output {
-    Rename { id: ServerId, name: String },
+    Edit(ServerId, ServerConfig),
     MakeDefault(ServerId),
     Remove { id: ServerId, name: String },
 }
@@ -44,22 +44,11 @@ impl FactoryComponent for ServerEntry {
     type ParentWidget = adw::PreferencesGroup;
 
     view! {
-        // A list row that is a text field, with its title as the label.
-        #[name = "entry"]
-        adw::EntryRow {
+        // A list row with a title and subtitle, and room for widgets at either end.
+        adw::ActionRow {
             set_use_markup: false,
-            set_title: &self.server.url,
-            set_text: &self.server.name,
-            set_show_apply_button: true,
-            connect_apply[sender, id = self.id.clone(), old = self.server.name.clone()] => move |row| {
-                let name = row.text().trim().to_owned();
-                if name.is_empty() {
-                    row.set_text(&old);
-                    return;
-                }
-                // Only fails if the dialog has been closed.
-                let _ = sender.output(Output::Rename { id: id.clone(), name });
-            },
+            set_title: &self.server.name,
+            set_subtitle: &self.server.url,
 
             add_suffix = &gtk::Label {
                 set_label: "Default",
@@ -75,7 +64,18 @@ impl FactoryComponent for ServerEntry {
                 #[watch]
                 set_visible: !self.is_default(),
                 connect_clicked[sender, id = self.id.clone()] => move |_| {
+                    // Only fails if the dialog has been closed.
                     let _ = sender.output(Output::MakeDefault(id.clone()));
+                },
+            },
+
+            add_suffix = &gtk::Button {
+                set_icon_name: "document-edit-symbolic",
+                set_tooltip_text: Some("Edit"),
+                set_valign: gtk::Align::Center,
+                add_css_class: "flat",
+                connect_clicked[sender, id = self.id.clone(), server = self.server.clone()] => move |_| {
+                    let _ = sender.output(Output::Edit(id.clone(), server.clone()));
                 },
             },
 
@@ -87,9 +87,8 @@ impl FactoryComponent for ServerEntry {
                 add_css_class: "flat",
                 #[watch]
                 set_sensitive: self.can_remove(),
-                connect_clicked[sender, entry, id = self.id.clone()] => move |_| {
-                    let name = entry.text().into();
-                    let _ = sender.output(Output::Remove { id: id.clone(), name });
+                connect_clicked[sender, id = self.id.clone(), name = self.server.name.clone()] => move |_| {
+                    let _ = sender.output(Output::Remove { id: id.clone(), name: name.clone() });
                 },
             },
         }

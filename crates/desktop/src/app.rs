@@ -43,7 +43,7 @@ use crate::{
     menu,
     preferences::{self, Preferences, Settings},
     progress::{self, Activity, FIRST_STATUS, capitalised},
-    server_form::{self, ServerForm},
+    server_form::{self, Purpose, ServerForm},
     source_page::{self, After, SourcePage},
     sources::{self, SourceRow},
     toast,
@@ -758,10 +758,12 @@ impl Component for App {
     ) -> ComponentParts<Self> {
         // Not in `main`, as GTK has to be running.
         relm4::set_global_css(include_str!("style.css"));
-        let welcome_form = ServerForm::builder().launch("Home".to_owned()).forward(
-            sender.input_sender(),
-            |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
-        );
+        let welcome_form = ServerForm::builder()
+            .launch(Purpose::Add("Home".to_owned()))
+            .forward(
+                sender.input_sender(),
+                |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
+            );
         let import_folder = import_folder().map_err(toast::show_error).ok();
         let (exiftool, serve_exiftool) = Exiftool::new();
         relm4::spawn(serve_exiftool);

@@ -12,7 +12,7 @@ use picha_core::{
     config::{self, Config, ConfigError, ServerConfig, UploadConfig},
     connection::Connection,
     database::{Database, DatabaseError, Source},
-    servers::{ServerError, remove_server, rename_server, set_default_server},
+    servers::{ServerError, remove_server, set_default_server},
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -26,7 +26,7 @@ use self::{
 };
 use crate::{
     folder_chooser::choose_folder,
-    server_form::{self, ServerForm},
+    server_form::{self, Purpose, ServerForm},
     toast,
 };
 
@@ -58,6 +58,7 @@ pub enum Input {
     Remove(Source),
     AddServer,
     ServerAdded(Connection),
+    ServerChanged(Connection),
     Server(server_entry::Output),
     RemoveServer(ServerId),
     /// How many files to upload at once.
@@ -87,7 +88,7 @@ pub enum CommandOutput {
 pub enum Output {
     ImportFolder(PathBuf),
     Sources,
-    /// A server was added or renamed, or made the default.
+    /// A server was added or changed, or made the default.
     Servers,
     ServerRemoved(ServerId),
 }
@@ -271,12 +272,13 @@ impl Component for Preferences {
                 }
             }),
             Input::AddServer => {
-                let form = ServerForm::builder().launch(String::new()).forward(
-                    sender.input_sender(),
-                    |server_form::Output::Connected(connection)| Input::ServerAdded(connection),
-                );
-                root.push_subpage(&server_page(form.widget()));
-                self.server_form = Some(form);
+                let purpose = Purpose::Add(String::new());
+                self.open_form(purpose, Input::ServerAdded, &sender, root);
+            }
+            Input::ServerChanged(connection) => {
+                root.pop_subpage();
+                self.show_change(connection);
+                let _ = sender.output(Output::Servers);
             }
             Input::ServerAdded(connection) => {
                 root.pop_subpage();
@@ -379,12 +381,47 @@ impl Preferences {
         if self.servers.is_empty() {
             self.default_server = Some(connection.id.clone());
         }
-        let server = ServerConfig {
-            name: connection.name,
-            url: connection.address.to_string(),
-        };
+        let server = server_config(&connection);
         self.push_server(connection.id, server);
         self.update_server_entries();
+    }
+
+    /// Replaces the row of a server that was changed.
+    fn show_change(&mut self, connection: Connection) {
+        let index = self
+            .servers
+            .iter()
+            .position(|entry| entry.id == connection.id);
+        if let Some(index) = index {
+            let entry = ServerEntry {
+                server: server_config(&connection),
+                id: connection.id,
+                others: self.others(),
+            };
+            let mut servers = self.servers.guard();
+            servers.remove(index);
+            servers.insert(index, entry);
+        }
+    }
+
+    /// Opens the page with the form. `done` is what to do with the server once it is saved.
+    fn open_form(
+        &mut self,
+        purpose: Purpose,
+        done: fn(Connection) -> Input,
+        sender: &ComponentSender<Self>,
+        root: &adw::PreferencesDialog,
+    ) {
+        let title = match purpose {
+            Purpose::Add(_) => "Add Server",
+            Purpose::Edit(..) => "Edit Server",
+        };
+        let form = ServerForm::builder().launch(purpose).forward(
+            sender.input_sender(),
+            move |server_form::Output::Connected(connection)| done(connection),
+        );
+        root.push_subpage(&server_page(title, form.widget()));
+        self.server_form = Some(form);
     }
 
     fn change_server(
@@ -394,7 +431,11 @@ impl Preferences {
         root: &adw::PreferencesDialog,
     ) {
         let result = match change {
-            server_entry::Output::Rename { id, name } => rename_server(&id, &name),
+            server_entry::Output::Edit(id, server) => {
+                let purpose = Purpose::Edit(id, server);
+                self.open_form(purpose, Input::ServerChanged, sender, root);
+                return;
+            }
             server_entry::Output::MakeDefault(id) => {
                 let result = set_default_server(&id);
                 if result.is_ok() {
@@ -455,14 +496,21 @@ impl Preferences {
     }
 }
 
-/// The page that slides in to add a server.
-fn server_page(form: &gtk::Box) -> adw::NavigationPage {
+fn server_config(connection: &Connection) -> ServerConfig {
+    ServerConfig {
+        name: connection.name.clone(),
+        url: connection.address.to_string(),
+    }
+}
+
+/// The page that slides in to add or change a server.
+fn server_page(title: &str, form: &gtk::Box) -> adw::NavigationPage {
     form.set_margin_all(24);
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(form));
     // A page with a title, and a back button once it is shown.
-    adw::NavigationPage::new(&view, "Add Server")
+    adw::NavigationPage::new(&view, title)
 }
 
 fn ask_to_remove(

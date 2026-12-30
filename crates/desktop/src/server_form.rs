@@ -1,25 +1,36 @@
-//! The form for adding a server.
+//! The form for adding a server, or changing one.
 
 use adw::prelude::*;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use picha_core::{
-    config::{self, Config},
-    connection::Connection,
-    immich::{Client, is_exposed, parse_address},
-    keyring::ApiKey,
-    servers::add_server,
+    ServerId,
+    config::{self, Config, ServerConfig},
+    connection::{Connection, api_key_from_env},
+    immich::{Client, Url, is_exposed, parse_address},
+    keyring::{ApiKey, load_api_key},
+    servers::{add_server, edit_server},
 };
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 use crate::progress::capitalised;
 
 pub struct ServerForm {
+    purpose: Purpose,
     name: String,
     address: String,
     /// Whether an API key was entered. The key itself stays in its field until it is needed.
     has_key: bool,
     is_connecting: bool,
     error: String,
+}
+
+/// What the form is for.
+#[derive(Debug, Clone)]
+pub enum Purpose {
+    /// Add a server, for which this name is suggested.
+    Add(String),
+    /// Change this one.
+    Edit(ServerId, ServerConfig),
 }
 
 /// What was entered.
@@ -40,20 +51,19 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum Output {
-    /// Immich accepted the server's details, and it was saved.
+    /// The server was saved. Immich has accepted its details, unless only the name is new.
     Connected(Connection),
 }
 
 #[derive(Debug)]
 pub enum CommandOutput {
-    /// The server that was added, or why it couldn't be.
+    /// The server that was added or changed, or why it couldn't be.
     Checked(anyhow::Result<Connection>),
 }
 
 #[relm4::component(pub)]
 impl Component for ServerForm {
-    /// The name to suggest.
-    type Init = String;
+    type Init = Purpose;
     type Input = Input;
     type Output = Output;
     type CommandOutput = CommandOutput;
@@ -65,7 +75,7 @@ impl Component for ServerForm {
 
             // A titled list of rows, drawn as one rounded box.
             adw::PreferencesGroup {
-                set_description: Some("Create an API key in Immich, under Account Settings > API Keys."),
+                set_description: Some(model.description()),
                 #[watch]
                 set_sensitive: !model.is_connecting,
 
@@ -81,6 +91,7 @@ impl Component for ServerForm {
                 adw::EntryRow {
                     set_title: "Immich Address",
                     set_input_purpose: gtk::InputPurpose::Url,
+                    set_text: &model.address,
                     connect_changed[sender] => move |row| {
                         sender.input(Input::AddressChanged(row.text().into()));
                     },
@@ -89,7 +100,7 @@ impl Component for ServerForm {
                 // An `EntryRow` that hides what is typed.
                 #[name = "key_row"]
                 adw::PasswordEntryRow {
-                    set_title: "API Key",
+                    set_title: model.key_title(),
                     connect_changed[sender] => move |row| {
                         let is_empty = row.text().trim().is_empty();
                         sender.input(Input::KeyChanged { is_empty });
@@ -111,6 +122,14 @@ impl Component for ServerForm {
 
             gtk::Label {
                 set_wrap: true,
+                add_css_class: "warning",
+                set_label: "The current API key will be sent to the new address.",
+                #[watch]
+                set_visible: model.sends_key_elsewhere(),
+            },
+
+            gtk::Label {
+                set_wrap: true,
                 add_css_class: "error",
                 #[watch]
                 set_label: &model.error,
@@ -124,7 +143,7 @@ impl Component for ServerForm {
                 add_css_class: "suggested-action",
                 add_css_class: "pill",
                 #[watch]
-                set_label: if model.is_connecting { "Connecting…" } else { "Connect" },
+                set_label: if model.is_connecting { "Connecting…" } else { model.action() },
                 #[watch]
                 set_sensitive: model.can_connect(),
                 connect_clicked[sender, key_row] => move |_| {
@@ -135,10 +154,19 @@ impl Component for ServerForm {
         }
     }
 
-    fn init(name: String, root: Self::Root, sender: ComponentSender<Self>) -> ComponentParts<Self> {
+    fn init(
+        purpose: Purpose,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let (name, address) = match &purpose {
+            Purpose::Add(name) => (name.clone(), String::new()),
+            Purpose::Edit(_, server) => (server.name.clone(), server.url.clone()),
+        };
         let model = ServerForm {
+            purpose,
             name,
-            address: String::new(),
+            address,
             has_key: false,
             is_connecting: false,
             error: String::new(),
@@ -160,7 +188,13 @@ impl Component for ServerForm {
                 };
                 self.is_connecting = true;
                 self.error.clear();
-                sender.oneshot_command(async { CommandOutput::Checked(add(details).await) });
+                let purpose = self.purpose.clone();
+                sender.oneshot_command(async move {
+                    CommandOutput::Checked(match purpose {
+                        Purpose::Add(_) => add(details).await,
+                        Purpose::Edit(id, old) => change(id, &old, details).await,
+                    })
+                });
             }
         }
     }
@@ -200,11 +234,46 @@ impl Component for ServerForm {
 }
 
 impl ServerForm {
+    fn description(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Add(_) => "Create an API key in Immich, under Account Settings > API Keys.",
+            Purpose::Edit(..) => {
+                "For the same Immich at another address, or with another key. If it is another Immich, add it as a \
+                 new server, as Picha remembers what it has uploaded to each."
+            }
+        }
+    }
+
+    fn key_title(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Add(_) => "API Key",
+            Purpose::Edit(..) => "New API Key (leave empty to keep the current one)",
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Add(_) => "Connect",
+            Purpose::Edit(..) => "Save",
+        }
+    }
+
+    /// Whether the current key would go to an address that it wasn't meant for.
+    fn sends_key_elsewhere(&self) -> bool {
+        match &self.purpose {
+            Purpose::Add(_) => false,
+            Purpose::Edit(_, old) => {
+                !self.has_key
+                    && parse_address(self.address.trim()).is_ok_and(|new| is_moved(old, &new))
+            }
+        }
+    }
+
     /// Whether every field is filled in. Mistakes in them are only reported after connecting.
     fn can_connect(&self) -> bool {
         !self.name.trim().is_empty()
             && !self.address.trim().is_empty()
-            && self.has_key
+            && (self.has_key || matches!(self.purpose, Purpose::Edit(..)))
             && !self.is_connecting
     }
 
@@ -214,13 +283,57 @@ impl ServerForm {
     }
 }
 
-/// Saves the server if Immich accepts its details.
-async fn add(details: Details) -> anyhow::Result<Connection> {
+/// Whether `new` isn't the address that the server has now.
+fn is_moved(server: &ServerConfig, new: &Url) -> bool {
+    parse_address(&server.url).ok().as_ref() != Some(new)
+}
+
+fn check_filled_in(details: &Details) -> anyhow::Result<()> {
     ensure!(!details.name.is_empty(), "Enter a name for the server.");
     ensure!(
         !details.address.is_empty(),
         "Enter the address of your Immich server."
     );
+    Ok(())
+}
+
+/// Saves what is new about a server. Unless that is only its name, Immich has to accept it first.
+async fn change(id: ServerId, old: &ServerConfig, details: Details) -> anyhow::Result<Connection> {
+    check_filled_in(&details)?;
+    let address = parse_address(&details.address)?;
+    let is_new_key = !details.api_key.as_str().is_empty();
+    let needs_check = is_new_key || is_moved(old, &address);
+    let api_key = if is_new_key {
+        ensure!(
+            api_key_from_env(&id).is_none(),
+            "The API key is given by {}, so it can’t be changed here.",
+            id.api_key_variable()
+        );
+        details.api_key
+    } else {
+        let current = match api_key_from_env(&id) {
+            Some(key) => Some(key),
+            None => load_api_key(&id).await?,
+        };
+        current.context("No API key is saved for this server. Enter one.")?
+    };
+    let connection = Connection {
+        id,
+        name: details.name,
+        address,
+        api_key,
+    };
+    if needs_check {
+        let client = Client::new(&connection.address, connection.api_key.as_str())?;
+        client.current_user().await?;
+    }
+    edit_server(&connection).await?;
+    Ok(connection)
+}
+
+/// Saves the server if Immich accepts its details.
+async fn add(details: Details) -> anyhow::Result<Connection> {
+    check_filled_in(&details)?;
     ensure!(!details.api_key.as_str().is_empty(), "Enter an API key.");
 
     let config = Config::load(&config::default_path()?)?;
@@ -242,6 +355,7 @@ mod tests {
 
     fn filled_in() -> ServerForm {
         ServerForm {
+            purpose: Purpose::Add(String::new()),
             name: "Home".to_owned(),
             address: "https://photos.example.com".to_owned(),
             has_key: true,
@@ -265,6 +379,27 @@ mod tests {
         let mut no_key = filled_in();
         no_key.has_key = false;
         assert!(!no_key.can_connect());
+    }
+
+    #[test]
+    fn a_server_can_keep_its_key() {
+        let server = ServerConfig {
+            name: "Home".to_owned(),
+            url: "https://photos.example.com/".to_owned(),
+        };
+        let mut form = ServerForm {
+            purpose: Purpose::Edit("home".parse().unwrap(), server),
+            has_key: false,
+            ..filled_in()
+        };
+        assert!(form.can_connect());
+        // Only the slash at the end is missing.
+        assert!(!form.sends_key_elsewhere());
+
+        form.address = "https://other.example.com".to_owned();
+        assert!(form.sends_key_elsewhere());
+        form.has_key = true;
+        assert!(!form.sends_key_elsewhere());
     }
 
     #[test]
