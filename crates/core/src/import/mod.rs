@@ -17,9 +17,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     ServerId,
     copy::{CopyError, CopyStep, import_file},
-    database::{Database, DatabaseError},
+    database::{Database, DatabaseError, FileResult, JobKind, LeftOut, Source},
     hash::{Checksum, copy_and_hash},
     media::MediaKind,
+    recorder::Recorder,
     scan::{MediaFile, ScanError, scan},
 };
 
@@ -280,21 +281,51 @@ fn run(
         });
     }
     check_overlap(&source, import_folder)?;
+    let recorder = match mode {
+        Mode::Import(_) => {
+            let name = source_name(database, &source)?;
+            Recorder::start(database, JobKind::Import, &name, &source, None)?
+        }
+        Mode::Preview => Recorder::off(),
+    };
     let mut progress = Progress {
         on_event,
         cancel,
         summary: Summary::default(),
         tally: Tally::default(),
+        recorder,
     };
+    let result = import_sets(mode, database, &source, import_folder, now, &mut progress);
+    let result = result.map(|()| progress.summary);
+    progress
+        .recorder
+        .end(database, result, |summary| summary.is_cancelled)
+}
 
+/// What the user calls a source, or the name of its folder if it isn't saved as one.
+fn source_name(database: &Database, folder: &Path) -> Result<String, DatabaseError> {
+    let sources = database.sources()?;
+    let saved = sources.into_iter().find(|source| source.folder == folder);
+    let source = saved.unwrap_or_else(|| Source::from_folder(folder.to_owned()));
+    Ok(source.name)
+}
+
+fn import_sets(
+    mode: Mode<'_>,
+    database: &Database,
+    source: &Path,
+    import_folder: &Path,
+    now: &ZonedDateTime,
+    progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
+) -> Result<(), ImportError> {
     let nothing = Compared::default();
     let compared = match mode {
         Mode::Import(compared) => compared,
         Mode::Preview => &nothing,
     };
-    let files = find_files(&source, compared, &mut progress);
+    let files = find_files(source, compared, progress);
     let sets = group_into_sets(files);
-    let mut sets = skip_known(mode, database, &source, sets, compared, &mut progress)?;
+    let mut sets = skip_known(mode, database, source, sets, compared, progress)?;
     progress.report_reading();
     // `false` comes first.
     sets.sort_by_key(|(_, set)| {
@@ -310,16 +341,17 @@ fn run(
         let checked = keep_new(
             mode,
             database,
-            &source,
+            source,
             set,
             compared,
             &mut checksums,
-            &mut progress,
+            progress,
         )?;
         let ControlFlow::Continue(new) = checked else {
             progress.should_stop();
             break;
         };
+        progress.recorder.save_if_due(database)?;
         if new.is_empty() {
             continue;
         }
@@ -331,7 +363,7 @@ fn run(
             new.into_iter().map(|file| (file.path, file.size)).unzip();
         let mut is_begun = false;
         // The copies are in the same order as the paths.
-        let copies = plan_set(&source, import_folder, now.date(), &stem, paths, &mut names)?;
+        let copies = plan_set(source, import_folder, now.date(), &stem, paths, &mut names)?;
         for (copy, size) in copies.into_iter().zip(sizes) {
             let event = match mode {
                 Mode::Import(compared) => {
@@ -368,10 +400,11 @@ fn run(
                 },
             };
             progress.report(event);
+            progress.recorder.save_if_due(database)?;
         }
     }
     progress.report_reading();
-    Ok(progress.summary)
+    Ok(())
 }
 
 /// Returns how it went, as an event to report, or breaks if `on_step` does. Only a problem with the database is an error.
@@ -412,6 +445,7 @@ struct Progress<'a, F> {
     cancel: &'a CancellationToken,
     summary: Summary,
     tally: Tally,
+    recorder: Recorder,
 }
 
 impl<F: FnMut(ImportEvent)> Progress<'_, F> {
@@ -428,7 +462,27 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             | ImportEvent::Importing { .. }
             | ImportEvent::Reading(_) => {}
         }
+        self.record(&event);
         (self.on_event)(event);
+    }
+
+    /// Takes in what an event says about a file for the history.
+    fn record(&mut self, event: &ImportEvent) {
+        let (path, result) = match event {
+            ImportEvent::Imported { from, .. } => (from, FileResult::Done),
+            ImportEvent::Skipped { path, reason } => {
+                let reason = match reason {
+                    SkipReason::AlreadyImported => return self.recorder.known(path),
+                    SkipReason::Duplicate => LeftOut::Duplicate,
+                    SkipReason::SidecarAlone => LeftOut::SidecarAlone,
+                    SkipReason::InImmich => LeftOut::InImmich,
+                };
+                (path, FileResult::LeftOut(reason))
+            }
+            ImportEvent::Failed { error } => return self.recorder.failed(error.path(), error),
+            _ => return,
+        };
+        self.recorder.ended(Some(path), result);
     }
 
     /// Takes in that a step has read this much of a file. Breaks if it should stop there.
@@ -481,6 +535,7 @@ fn find_files(
             }
         }
     }
+    progress.recorder.found_all(&files);
     progress.report(ImportEvent::Found { files: files.len() });
     files
 }
@@ -590,6 +645,7 @@ fn keep_new(
                 continue;
             }
         };
+        progress.recorder.hashed(&path, checksum);
         if saved.is_none() {
             database.save_checksum(source, &file, &checksum)?;
         }
@@ -654,7 +710,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{database::Withheld, hash::hash_file};
+    use crate::{
+        database::{JobOutcome, Withheld},
+        hash::hash_file,
+    };
 
     /// A temporary folder with a `card` to import from, a `photos` folder to import into, and a database.
     struct Setup {
@@ -738,6 +797,61 @@ mod tests {
             failed,
             is_cancelled: false,
         }
+    }
+
+    #[test]
+    fn records_what_happened_to_each_file() {
+        let files = [("a.jpg", "one"), ("b.jpg", "one"), ("c.xmp", "sidecar")];
+        let setup = Setup::new(&files);
+        let source = Source {
+            name: "My Camera".to_owned(),
+            folder: setup.card(),
+        };
+        setup.database.add_source(&source).unwrap();
+        setup.import("2026-12-26");
+        setup.import("2026-12-27");
+
+        let jobs = setup.database.jobs(10).unwrap();
+        let [second, first] = &jobs[..] else {
+            panic!("there should be two jobs: {jobs:?}");
+        };
+        assert_eq!(
+            (first.kind, first.name.as_str()),
+            (JobKind::Import, "My Camera")
+        );
+        assert_eq!(first.outcome, Some(JobOutcome::Completed));
+        assert_eq!((first.done, first.bytes, first.left_out), (1, 3, 2));
+        // The second time, there is nothing to say about the photos.
+        assert_eq!((second.done, second.known, second.left_out), (0, 2, 1));
+
+        let files = setup.database.job_files(first.id).unwrap();
+        let checksum = hash_file(&setup.card().join("a.jpg")).unwrap();
+        let expected = [
+            ("a.jpg", Some(checksum), FileResult::Done),
+            (
+                "b.jpg",
+                Some(checksum),
+                FileResult::LeftOut(LeftOut::Duplicate),
+            ),
+            ("c.xmp", None, FileResult::LeftOut(LeftOut::SidecarAlone)),
+        ];
+        for (path, checksum, result) in expected {
+            let file = files
+                .iter()
+                .find(|file| file.path.as_deref() == Some(Path::new(path)))
+                .unwrap();
+            assert_eq!((file.checksum, &file.result), (checksum, &result), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_preview_is_not_recorded() {
+        let setup = Setup::new(&[("a.jpg", "a")]);
+        let (card, photos) = (setup.card(), setup.photos());
+        let cancel = CancellationToken::new();
+        let now = ZonedDateTime::now();
+        preview(&setup.database, &card, &photos, &now, &cancel, |_| {}).unwrap();
+        assert_eq!(setup.database.jobs(10).unwrap(), []);
     }
 
     #[test]

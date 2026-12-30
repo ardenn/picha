@@ -18,9 +18,10 @@ use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    database::{Database, DatabaseError},
+    database::{Database, DatabaseError, FileResult, JobKind},
     exiftool::{Exiftool, ExiftoolError},
     metadata::Location,
+    recorder::Recorder,
     scan::{MediaFile, ScanError},
 };
 
@@ -303,7 +304,7 @@ pub async fn apply(
         exiftool,
         database,
         import_folder,
-        batch,
+        (batch, description),
         rewrites,
         cancel,
         events,
@@ -356,7 +357,7 @@ pub async fn undo(
         exiftool,
         database,
         import_folder,
-        undo,
+        (undo, &description),
         rewrites,
         cancel,
         events,
@@ -386,19 +387,35 @@ async fn run(
     exiftool: &Exiftool,
     database: Database,
     import_folder: &Path,
-    batch: i64,
+    (batch, description): (i64, &str),
     rewrites: Vec<Rewrite>,
     cancel: &CancellationToken,
     events: Sender<EditEvent>,
 ) -> Result<Summary, EditError> {
+    let kind = JobKind::Edit;
+    let mut recorder = Recorder::start(&database, kind, description, import_folder, Some(batch))?;
+    for rewrite in &rewrites {
+        recorder.found(&rewrite.path, rewrite.size);
+    }
     let mut writer = Writer {
         exiftool,
         database,
         import_folder,
         batch,
     };
+    let result = rewrite_all(&mut writer, rewrites, &mut recorder, cancel, events).await;
+    recorder.end(&writer.database, result, |summary| summary.is_cancelled)
+}
+
+async fn rewrite_all(
+    writer: &mut Writer<'_>,
+    rewrites: Vec<Rewrite>,
+    recorder: &mut Recorder,
+    cancel: &CancellationToken,
+    events: Sender<EditEvent>,
+) -> Result<Summary, EditError> {
     let mut summary = Summary {
-        batch: Some(batch),
+        batch: Some(writer.batch),
         ..Summary::default()
     };
     let files = rewrites.len();
@@ -419,14 +436,17 @@ async fn run(
         let event = match writer.rewrite(rewrite, &reporter).await {
             Ok(original) => {
                 summary.changed += 1;
+                recorder.ended(Some(&path), FileResult::Done);
                 EditEvent::Written { path, original }
             }
             Err(WriteError::Fatal(error)) => return Err(error),
             Err(WriteError::File(error)) => {
                 summary.failed += 1;
+                recorder.failed(Some(&path), &error);
                 EditEvent::Failed { error }
             }
         };
+        recorder.save_if_due(&writer.database)?;
         let _ = events.send(event).await;
     }
     Ok(summary)

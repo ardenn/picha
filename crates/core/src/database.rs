@@ -1,5 +1,7 @@
 //! What Picha knows about this computer's files, kept in a small database.
 
+mod jobs;
+
 use std::{
     collections::HashMap,
     fs, io,
@@ -23,6 +25,9 @@ use crate::{
     special::Special,
 };
 
+pub use jobs::{FileResult, Job, JobFile, JobKind, JobOutcome, LeftOut};
+pub(crate) use jobs::{JobEnd, NewJob};
+
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
 const STEPS: &[M] = &[
@@ -33,6 +38,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/5-times.sql")),
     M::up(include_str!("migrations/6-deleted-uploads.sql")),
     M::up(include_str!("migrations/7-comparisons.sql")),
+    M::up(include_str!("migrations/8-jobs.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.

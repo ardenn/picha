@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::{
-    database::{EditBatch, EditState, Source, Withheld},
+    database::{EditBatch, EditState, JobOutcome, Source, Withheld},
     hash::hash_file,
     import, library,
     metadata::{self, Position},
@@ -207,6 +207,21 @@ async fn changes_a_photo_and_its_original_and_undoes_it() {
     assert_eq!(fixture.undo(undo).await.unwrap(), changed(2));
     assert_eq!(fixture.taken(&after[0].path).await, "2026:10:11 09:42:54");
     assert_eq!(fixture.history()[0].description, "Redo Shift Time");
+
+    let database = fixture.database();
+    let jobs = database.jobs(3).unwrap();
+    let names: Vec<_> = jobs.iter().map(|job| job.name.as_str()).collect();
+    assert_eq!(names, ["Redo Shift Time", "Undo Shift Time", "Shift Time"]);
+    let batches: Vec<_> = fixture
+        .history()
+        .iter()
+        .map(|batch| Some(batch.id))
+        .collect();
+    let linked: Vec<_> = jobs.iter().map(|job| job.edit_batch).collect();
+    assert_eq!(linked, batches);
+    assert_eq!((jobs[0].done, jobs[0].failed), (2, 0));
+    let files = database.job_files(jobs[0].id).unwrap();
+    assert_eq!(files[0].checksum, hash_file(&after[0].path).ok());
 }
 
 #[tokio::test]
@@ -458,6 +473,9 @@ async fn cancelling_stops_before_the_next_file() {
     .unwrap();
     assert!(summary.is_cancelled);
     assert_eq!(summary.changed, 0);
+    let job = fixture.database().jobs(1).unwrap().remove(0);
+    assert_eq!(job.outcome, Some(JobOutcome::Cancelled));
+    assert_eq!((job.done, job.not_reached), (0, 1));
 }
 
 #[tokio::test]

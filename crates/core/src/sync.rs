@@ -28,11 +28,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ServerId,
-    database::{Database, DatabaseError, Withheld},
+    database::{Database, DatabaseError, FileResult, JobKind, LeftOut, Withheld},
     hash::{Checksum, hash_file},
     immich::{Client, ImmichError, Upload, UploadStatus},
     location::{self, LocationError},
     media::MediaKind,
+    recorder::Recorder,
     scan::{MediaFile, ScanError, scan},
 };
 
@@ -289,17 +290,44 @@ async fn sync_with_retry_delays(
         return Err(SyncError::Folder { path, source });
     }
     let Controls { cancel, commands } = controls;
+    let server = records.server.to_string();
+    let recorder = Recorder::start(&records.database, JobKind::Upload, &server, folder, None)?;
     let mut progress = Progress {
         records,
         events,
         cancel: &cancel,
         summary: Summary::default(),
+        recorder,
     };
+    let result = check_and_upload(
+        client,
+        folder,
+        options,
+        commands,
+        retry_delays,
+        &mut progress,
+    )
+    .await;
+    let result = result.map(|()| progress.summary);
+    progress
+        .recorder
+        .end(&progress.records.database, result, |summary| {
+            summary.is_cancelled
+        })
+}
 
-    let files = find_files(folder, options.only.as_deref(), &mut progress).await;
-    let hashed = hash_files(folder, files, &mut progress).await?;
+async fn check_and_upload(
+    client: &Client,
+    folder: &Path,
+    options: &Options,
+    commands: UnboundedReceiver<Command>,
+    retry_delays: &[Duration],
+    progress: &mut Progress<'_>,
+) -> Result<(), SyncError> {
+    let files = find_files(folder, options.only.as_deref(), progress).await;
+    let hashed = hash_files(folder, files, progress).await?;
     if progress.should_stop() {
-        return Ok(progress.summary);
+        return Ok(());
     }
 
     let checksums: Vec<Checksum> = hashed.iter().map(|(_, checksum)| *checksum).collect();
@@ -333,7 +361,7 @@ async fn sync_with_retry_delays(
                     !existing.contains_key(checksum) && !withheld.contains_key(&file.path)
                 })
                 .map(|(file, _)| file);
-            find_unlocated(folder, new, &mut progress)
+            find_unlocated(folder, new, progress)
                 .await
                 .map_err(SyncError::Location)?
         }
@@ -369,10 +397,9 @@ async fn sync_with_retry_delays(
         options.concurrency,
         retry_delays,
         commands,
-        &mut progress,
+        progress,
     )
-    .await?;
-    Ok(progress.summary)
+    .await
 }
 
 /// Uploads these files, a few at once.
@@ -423,8 +450,14 @@ async fn upload_all(
             }
             Some(command) = commands.recv() => {
                 match command {
-                    Command::Pause => _ = paused_sender.send_replace(true),
-                    Command::Resume => _ = paused_sender.send_replace(false),
+                    Command::Pause => {
+                        paused_sender.send_replace(true);
+                        progress.recorder.pause();
+                    }
+                    Command::Resume => {
+                        paused_sender.send_replace(false);
+                        progress.recorder.resume();
+                    }
                     Command::Retry(path) => {
                         if let Some(waker) = wakers.get(&path) {
                             waker.notify_waiters();
@@ -463,6 +496,7 @@ async fn upload_all(
             }
         };
         progress.report(event).await;
+        progress.recorder.save_if_due(&progress.records.database)?;
     }
 }
 
@@ -472,6 +506,7 @@ struct Progress<'a> {
     events: Sender<SyncEvent>,
     cancel: &'a CancellationToken,
     summary: Summary,
+    recorder: Recorder,
 }
 
 impl Progress<'_> {
@@ -499,8 +534,32 @@ impl Progress<'_> {
             | SyncEvent::Sending { .. }
             | SyncEvent::Retrying { .. } => {}
         }
+        self.record(&event);
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
         let _ = self.events.send(event).await;
+    }
+
+    /// Takes in what an event says about a file for the history.
+    fn record(&mut self, event: &SyncEvent) {
+        let (path, result) = match event {
+            SyncEvent::Uploaded { path } => (path, FileResult::Done),
+            SyncEvent::Skipped { path, reason } => {
+                let reason = match reason {
+                    SkipReason::AlreadyInImmich | SkipReason::Matched => {
+                        return self.recorder.known(path);
+                    }
+                    SkipReason::Sidecar => LeftOut::Sidecar,
+                    SkipReason::NoLocation => LeftOut::NoLocation,
+                    SkipReason::Withheld(Withheld::Deleted) => LeftOut::Deleted,
+                    SkipReason::Withheld(Withheld::Changed) => LeftOut::Changed,
+                    SkipReason::Withheld(Withheld::PassedOver) => LeftOut::PassedOver,
+                };
+                (path, FileResult::LeftOut(reason))
+            }
+            SyncEvent::Failed { error } => return self.recorder.failed(error.path(), error),
+            _ => return,
+        };
+        self.recorder.ended(Some(path), result);
     }
 
     /// Whether to stop now. This is also what marks the summary as cancelled.
@@ -538,6 +597,7 @@ async fn find_files(
             }
         }
     }
+    progress.recorder.found_all(&files);
     let found = files.len();
     progress.report(SyncEvent::Found { files: found }).await;
     files
@@ -560,6 +620,7 @@ async fn hash_files(
             .report(SyncEvent::Hashing { path: path.clone() })
             .await;
         if let Some(checksum) = progress.records.database.saved_checksum(folder, &file)? {
+            progress.recorder.hashed(&file.path, checksum);
             hashed.push((file, checksum));
             continue;
         }
@@ -572,6 +633,7 @@ async fn hash_files(
             Ok(checksum) => {
                 let database = &progress.records.database;
                 database.save_checksum(folder, &file, &checksum)?;
+                progress.recorder.hashed(&file.path, checksum);
                 hashed.push((file, checksum));
             }
             Err(source) => {
@@ -752,6 +814,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::database::{JobFile, JobOutcome};
 
     fn folder_with(files: &[(&str, &str)]) -> TempDir {
         let folder = tempfile::tempdir().unwrap();
@@ -1041,6 +1104,56 @@ mod tests {
 
         assert!(matches!(result, Err(SyncError::Lost { uploaded: 1, .. })));
         assert!(!events.contains(&"uploading c.jpg".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn records_what_happened_to_each_file() {
+        let files = [
+            ("a.jpg", "a"),
+            ("b.jpg", "b"),
+            ("c.xmp", ""),
+            ("old.jpg", "old"),
+        ];
+        let folder = folder_with(&files);
+        let server = server_with(&[folder.path().join("old.jpg")]).await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        answer_upload(&server, "b.jpg", ResponseTemplate::new(400)).await;
+        let state = tempfile::tempdir().unwrap();
+        let database = state.path().join("state.db");
+        let sync_once = async |server: &str| {
+            sync_with_retry_delays(
+                &client(server),
+                records_at(&database),
+                folder.path(),
+                &one_at_a_time(Unlocated::Upload),
+                Controls::none(),
+                mpsc::channel(100).0,
+                &[],
+            )
+            .await
+        };
+        sync_once(&server.uri()).await.unwrap();
+        // Nothing listens there.
+        sync_once("http://127.0.0.1:1").await.unwrap_err();
+
+        let database = Database::open(&database).unwrap();
+        let jobs = database.jobs(10).unwrap();
+        let [lost, first] = &jobs[..] else {
+            panic!("there should be two jobs: {jobs:?}");
+        };
+        assert_eq!((first.kind, first.name.as_str()), (JobKind::Upload, "home"));
+        assert_eq!(first.outcome, Some(JobOutcome::Completed));
+        assert_eq!((first.done, first.bytes, first.known), (1, 1, 1));
+        assert_eq!((first.left_out, first.failed), (1, 1));
+        let files = database.job_files(first.id).unwrap();
+        let failed = |file: &&JobFile| matches!(file.result, FileResult::Failed(_));
+        let failed = files.iter().find(failed).unwrap();
+        assert_eq!(failed.path.as_deref(), Some(Path::new("b.jpg")));
+        assert!(failed.checksum.is_some());
+
+        assert_eq!(lost.outcome, Some(JobOutcome::Failed));
+        assert!(lost.error.is_some());
+        assert_eq!(lost.not_reached, 3);
     }
 
     #[tokio::test]

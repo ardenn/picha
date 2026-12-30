@@ -22,6 +22,7 @@ pub mod metadata;
 pub mod overlay;
 pub mod pace;
 pub mod preview;
+mod recorder;
 pub mod scan;
 mod server_id;
 pub mod servers;
