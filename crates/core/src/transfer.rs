@@ -1,17 +1,11 @@
 //! How far the uploads of a sync have got, and how long the rest will take.
 
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use crate::sync::SyncEvent;
-
-/// How far back the speed looks. Long enough to even out the gaps between small files.
-const WINDOW: Duration = Duration::from_secs(15);
-/// The speed isn't known until it has been measured for this long.
-const SHORTEST: Duration = Duration::from_secs(2);
+use crate::{pace::Pace, sync::SyncEvent};
 
 /// Adds up the events of a sync, from [`SyncEvent::Checked`] on.
 #[derive(Debug, Default)]
@@ -20,10 +14,8 @@ pub struct Transfer {
     /// The size of the files that have been dealt with, however they ended.
     finished: u64,
     active: Vec<ActiveUpload>,
-    /// Everything that was sent, including attempts that failed.
-    sent: u64,
-    /// What `sent` was at some earlier moments, oldest first.
-    samples: VecDeque<(Instant, u64)>,
+    /// Goes by everything that was sent, including attempts that failed.
+    pace: Pace,
 }
 
 /// A file that is being uploaded, or that waits for another attempt.
@@ -50,9 +42,9 @@ impl Transfer {
             SyncEvent::Checked { bytes, .. } => {
                 *self = Self {
                     total: *bytes,
+                    pace: Pace::start(now),
                     ..Self::default()
                 };
-                self.samples.push_back((now, 0));
             }
             SyncEvent::Uploading { path, size } => {
                 if let Some(upload) = self.find(path) {
@@ -69,8 +61,7 @@ impl Transfer {
                 if let Some(upload) = self.find(path) {
                     let more = sent.saturating_sub(upload.sent);
                     upload.sent = *sent;
-                    self.sent += more;
-                    self.add_sample(now);
+                    self.pace.add(more, now);
                 }
             }
             SyncEvent::Uploaded { path } | SyncEvent::Skipped { path, .. } => self.finish(path),
@@ -89,8 +80,7 @@ impl Transfer {
 
     /// Forgets the speed. To be called when a pause ends, as the pause would count as slow.
     pub fn restart_clock(&mut self, now: Instant) {
-        self.samples.clear();
-        self.samples.push_back((now, self.sent));
+        self.pace.restart(now);
     }
 
     fn find(&mut self, path: &Path) -> Option<&mut ActiveUpload> {
@@ -101,18 +91,6 @@ impl Transfer {
     fn finish(&mut self, path: &Path) {
         if let Some(index) = self.active.iter().position(|upload| upload.path == path) {
             self.finished += self.active.remove(index).size;
-        }
-    }
-
-    fn add_sample(&mut self, now: Instant) {
-        self.samples.push_back((now, self.sent));
-        // The first one is kept until the second is old enough to take its place.
-        while self
-            .samples
-            .get(1)
-            .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
-        {
-            self.samples.pop_front();
         }
     }
 
@@ -148,35 +126,24 @@ impl Transfer {
     /// Bytes a second of late, or `None` if that isn't known yet or nothing moves.
     #[must_use]
     pub fn speed(&self, now: Instant) -> Option<u64> {
-        let (since, before) = self.samples.front()?;
-        let elapsed = now.duration_since(*since);
-        if elapsed < SHORTEST {
-            return None;
-        }
-        let millis = u64::try_from(elapsed.as_millis()).ok()?;
-        let speed = (self.sent - before).saturating_mul(1000) / millis;
-        (speed > 0).then_some(speed)
+        self.pace.speed(now)
     }
 
     /// How long the rest will take at the current speed, if that is known.
     #[must_use]
     pub fn time_left(&self, now: Instant) -> Option<Duration> {
-        let speed = self.speed(now)?;
-        Some(Duration::from_secs(
-            (self.total - self.done()).div_ceil(speed),
-        ))
+        self.pace.time_for(self.total - self.done(), now)
     }
 
     /// How long the files in progress will take at the current speed, if that is known.
     #[must_use]
     pub fn active_time_left(&self, now: Instant) -> Option<Duration> {
-        let speed = self.speed(now)?;
         let left: u64 = self
             .active
             .iter()
             .map(|upload| upload.size.saturating_sub(upload.sent))
             .sum();
-        Some(Duration::from_secs(left.div_ceil(speed)))
+        self.pace.time_for(left, now)
     }
 }
 
