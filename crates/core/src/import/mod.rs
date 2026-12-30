@@ -1,11 +1,14 @@
 //! Bringing everything new in a folder into the import folder.
 
 pub(crate) mod plan;
+mod tally;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
+    ops::ControlFlow,
     path::{self, Path, PathBuf},
+    time::Instant,
 };
 
 use jiff::{Timestamp, ZonedDateTime};
@@ -13,15 +16,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ServerId,
-    copy::{CopyError, import_file},
+    copy::{CopyError, CopyStep, import_file},
     database::{Database, DatabaseError},
-    hash::{Checksum, hash_file},
+    hash::{Checksum, copy_and_hash},
     media::MediaKind,
     scan::{MediaFile, ScanError, scan},
 };
 
 pub use plan::PlanError;
 use plan::{PlannedCopy, check_overlap, group_into_sets, plan_set, split_extension};
+use tally::Tally;
+pub use tally::{FileReading, Reading, Step};
 
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
@@ -41,6 +46,9 @@ pub enum ImportEvent {
     Importing {
         path: PathBuf,
     },
+    /// How far it has got by size. Comes after [`Remaining`](Self::Remaining), at most ten times a second from then on,
+    /// and once more at the end.
+    Reading(Reading),
     Imported {
         from: PathBuf,
         to: PathBuf,
@@ -150,7 +158,8 @@ pub struct Summary {
 /// Imports the files in `source` that were never imported before, one at a time. `now` decides the folder they go in.
 ///
 /// Files that belong together, such as a photo and its sidecar, form a set. Each set is checked and imported before the
-/// next one is read. Cancelling leaves the remaining sets for the next import, and never splits one.
+/// next one is read. Cancelling leaves the remaining sets for the next import, and never splits one. It stops within a
+/// file, unless another file of its set was copied already.
 ///
 /// This reads every file in `source` that it hasn't read before, so it can take minutes and must not run on a thread
 /// that has to stay responsive.
@@ -239,6 +248,16 @@ enum Mode<'a> {
     Preview,
 }
 
+impl Mode<'_> {
+    /// How much copying a file will have to read, as far as is known before it has been checked.
+    fn copy_size(self, file: &MediaFile) -> u64 {
+        match self {
+            Self::Import(compared) if !compared.leaves(&file.path) => file.size,
+            Self::Import(_) | Self::Preview => 0,
+        }
+    }
+}
+
 fn run(
     mode: Mode<'_>,
     database: &Database,
@@ -265,6 +284,7 @@ fn run(
         on_event,
         cancel,
         summary: Summary::default(),
+        tally: Tally::default(),
     };
 
     let nothing = Compared::default();
@@ -274,7 +294,8 @@ fn run(
     };
     let files = find_files(&source, compared, &mut progress);
     let sets = group_into_sets(files);
-    let mut sets = skip_known(database, &source, sets, compared, &mut progress)?;
+    let mut sets = skip_known(mode, database, &source, sets, compared, &mut progress)?;
+    progress.report_reading();
     // `false` comes first.
     sets.sort_by_key(|(_, set)| {
         set.iter()
@@ -282,11 +303,12 @@ fn run(
     });
     let mut checksums = HashSet::new();
     let mut names = HashSet::new();
-    for (stem, set) in sets {
+    'sets: for (stem, set) in sets {
         if progress.should_stop() {
             break;
         }
-        let new = keep_new(
+        let checked = keep_new(
+            mode,
             database,
             &source,
             set,
@@ -294,6 +316,10 @@ fn run(
             &mut checksums,
             &mut progress,
         )?;
+        let ControlFlow::Continue(new) = checked else {
+            progress.should_stop();
+            break;
+        };
         if new.is_empty() {
             continue;
         }
@@ -301,13 +327,40 @@ fn run(
         if progress.should_stop() {
             break;
         }
-        for copy in plan_set(&source, import_folder, now.date(), &stem, new, &mut names)? {
+        let (paths, sizes): (Vec<_>, Vec<_>) =
+            new.into_iter().map(|file| (file.path, file.size)).unzip();
+        let mut is_begun = false;
+        // The copies are in the same order as the paths.
+        let copies = plan_set(&source, import_folder, now.date(), &stem, paths, &mut names)?;
+        for (copy, size) in copies.into_iter().zip(sizes) {
             let event = match mode {
                 Mode::Import(compared) => {
                     let path = copy.from.clone();
                     let is_passed_over = compared.passed_over.contains(&path);
                     progress.report(ImportEvent::Importing { path });
-                    import_and_record(database, import_folder, now, copy, is_passed_over)?
+                    let on_step = |step| {
+                        let can_stop = progress.copied(step, size);
+                        if is_begun {
+                            ControlFlow::Continue(())
+                        } else {
+                            can_stop
+                        }
+                    };
+                    let outcome = import_and_record(
+                        database,
+                        import_folder,
+                        now,
+                        copy,
+                        is_passed_over,
+                        on_step,
+                    )?;
+                    progress.tally.end_file(size);
+                    let ControlFlow::Continue(event) = outcome else {
+                        progress.should_stop();
+                        break 'sets;
+                    };
+                    is_begun |= matches!(event, ImportEvent::Imported { .. });
+                    event
                 }
                 Mode::Preview => ImportEvent::Planned {
                     from: copy.from,
@@ -317,22 +370,25 @@ fn run(
             progress.report(event);
         }
     }
+    progress.report_reading();
     Ok(progress.summary)
 }
 
-/// Returns how it went, as an event to report. Only a problem with the database is an error.
+/// Returns how it went, as an event to report, or breaks if `on_step` does. Only a problem with the database is an error.
 fn import_and_record(
     database: &Database,
     import_folder: &Path,
     now: &ZonedDateTime,
     PlannedCopy { from, to }: PlannedCopy,
     is_passed_over: bool,
-) -> Result<ImportEvent, DatabaseError> {
-    let checksum = match import_file(&from, &to) {
-        Ok(checksum) => checksum,
+    on_step: impl FnMut(CopyStep) -> ControlFlow<()>,
+) -> Result<ControlFlow<(), ImportEvent>, DatabaseError> {
+    let checksum = match import_file(&from, &to, on_step) {
+        Ok(ControlFlow::Continue(checksum)) => checksum,
+        Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
         Err(error) => {
             let error = error.into();
-            return Ok(ImportEvent::Failed { error });
+            return Ok(ControlFlow::Continue(ImportEvent::Failed { error }));
         }
     };
     if MediaKind::from_path(&from) != Some(MediaKind::Sidecar) {
@@ -347,7 +403,7 @@ fn import_and_record(
             database.save_checksum(import_folder, &copy, &checksum)?;
         }
     }
-    Ok(ImportEvent::Imported { from, to })
+    Ok(ControlFlow::Continue(ImportEvent::Imported { from, to }))
 }
 
 /// Sends events and keeps count of the outcomes.
@@ -355,6 +411,7 @@ struct Progress<'a, F> {
     on_event: F,
     cancel: &'a CancellationToken,
     summary: Summary,
+    tally: Tally,
 }
 
 impl<F: FnMut(ImportEvent)> Progress<'_, F> {
@@ -368,9 +425,37 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             ImportEvent::Found { .. }
             | ImportEvent::Remaining { .. }
             | ImportEvent::Hashing { .. }
-            | ImportEvent::Importing { .. } => {}
+            | ImportEvent::Importing { .. }
+            | ImportEvent::Reading(_) => {}
         }
         (self.on_event)(event);
+    }
+
+    /// Takes in that a step has read this much of a file. Breaks if it should stop there.
+    fn read(&mut self, step: Step, done: u64, size: u64) -> ControlFlow<()> {
+        self.tally.read(step, done, size);
+        if self.tally.is_due(Instant::now()) {
+            self.report_reading();
+        }
+        // With nothing left to read, it is quicker to finish than to do it all again next time.
+        if done < size && self.cancel.is_cancelled() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Does the same as [`read`](Self::read) while a file is copied.
+    fn copied(&mut self, step: CopyStep, size: u64) -> ControlFlow<()> {
+        match step {
+            CopyStep::Copying(done) => self.read(Step::Copying, done, size),
+            CopyStep::Checking(done) => self.read(Step::CheckingCopy, done, size),
+        }
+    }
+
+    fn report_reading(&mut self) {
+        let reading = self.tally.report(Instant::now());
+        self.report(ImportEvent::Reading(reading));
     }
 
     /// Whether to stop now. This is also what marks the summary as cancelled.
@@ -405,6 +490,7 @@ fn find_files(
 ///
 /// Sidecars are left out if no photo or video of their set remains.
 fn skip_known(
+    mode: Mode<'_>,
     database: &Database,
     source: &Path,
     sets: BTreeMap<PathBuf, Vec<MediaFile>>,
@@ -414,22 +500,29 @@ fn skip_known(
     let mut remaining = Vec::new();
     for (stem, set) in sets {
         let mut unknown = Vec::new();
+        let mut to_read = 0;
         for file in set {
-            let is_known = file.kind != MediaKind::Sidecar
-                && match database.saved_checksum(source, &file)? {
-                    Some(checksum) => is_done(database, compared, &file.path, &checksum)?,
-                    None => false,
-                };
+            let mut is_known = false;
+            if file.kind != MediaKind::Sidecar {
+                match database.saved_checksum(source, &file)? {
+                    Some(checksum) => {
+                        is_known = is_done(database, compared, &file.path, &checksum)?;
+                    }
+                    None => to_read += file.size,
+                }
+            }
             if is_known {
                 progress.report(ImportEvent::Skipped {
                     path: file.path,
                     reason: SkipReason::AlreadyImported,
                 });
             } else {
+                to_read += mode.copy_size(&file);
                 unknown.push(file);
             }
         }
         if unknown.iter().any(|file| file.kind != MediaKind::Sidecar) {
+            progress.tally.expect(to_read);
             remaining.push((stem, unknown));
             continue;
         }
@@ -461,14 +554,17 @@ fn is_done(
 ///
 /// Sidecars are kept if any other file in the set is. Their own contents don't matter, because the sidecars of two
 /// photos can be identical.
+///
+/// Breaks if it was cancelled within a file.
 fn keep_new(
+    mode: Mode<'_>,
     database: &Database,
     source: &Path,
     set: Vec<MediaFile>,
     compared: &Compared,
     checksums: &mut HashSet<Checksum>,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
-) -> Result<Vec<PathBuf>, DatabaseError> {
+) -> Result<ControlFlow<(), Vec<MediaFile>>, DatabaseError> {
     let (sidecars, media): (Vec<_>, Vec<_>) = set
         .into_iter()
         .partition(|file| file.kind == MediaKind::Sidecar);
@@ -478,9 +574,15 @@ fn keep_new(
         let path = file.path.clone();
         progress.report(ImportEvent::Hashing { path: path.clone() });
         let saved = database.saved_checksum(source, &file)?;
-        let checksum = match saved.map_or_else(|| hash_file(&path), Ok) {
-            Ok(checksum) => checksum,
+        let checked = match saved {
+            Some(checksum) => Ok(ControlFlow::Continue(checksum)),
+            None => check(&file, progress),
+        };
+        let checksum = match checked {
+            Ok(ControlFlow::Continue(checksum)) => checksum,
+            Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
             Err(source) => {
+                progress.tally.forgo(mode.copy_size(&file));
                 let error = FileError::Read { path, source };
                 progress.report(ImportEvent::Failed { error });
                 continue;
@@ -491,9 +593,11 @@ fn keep_new(
         }
         // Asked first, as the database already has the files imported a moment ago.
         if !checksums.insert(checksum) {
+            progress.tally.forgo(mode.copy_size(&file));
             let reason = SkipReason::Duplicate;
             progress.report(ImportEvent::Skipped { path, reason });
         } else if is_done(database, compared, &path, &checksum)? {
+            progress.tally.forgo(mode.copy_size(&file));
             let reason = SkipReason::AlreadyImported;
             progress.report(ImportEvent::Skipped { path, reason });
         } else {
@@ -507,21 +611,37 @@ fn keep_new(
                 let reason = SkipReason::InImmich;
                 progress.report(ImportEvent::Skipped { path, reason });
             } else {
-                new.push(path);
+                new.push(file);
             }
         }
     }
 
     let has_new_media = !new.is_empty();
-    for MediaFile { path, .. } in sidecars {
+    for sidecar in sidecars {
         if has_new_media {
-            new.push(path);
+            new.push(sidecar);
         } else {
+            progress.tally.forgo(mode.copy_size(&sidecar));
+            let path = sidecar.path;
             let reason = SkipReason::SidecarAlone;
             progress.report(ImportEvent::Skipped { path, reason });
         }
     }
-    Ok(new)
+    Ok(ControlFlow::Continue(new))
+}
+
+/// Reads a file to work out its checksum. Breaks if it was cancelled before the end.
+fn check(
+    file: &MediaFile,
+    progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
+) -> io::Result<ControlFlow<(), Checksum>> {
+    let result = fs::File::open(&file.path).and_then(|opened| {
+        copy_and_hash(opened, io::sink(), |done| {
+            progress.read(Step::Checking, done, file.size)
+        })
+    });
+    progress.tally.end_file(file.size);
+    result
 }
 
 #[cfg(test)]
@@ -531,7 +651,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::database::Withheld;
+    use crate::{database::Withheld, hash::hash_file};
 
     /// A temporary folder with a `card` to import from, a `photos` folder to import into, and a database.
     struct Setup {
@@ -576,7 +696,9 @@ mod tests {
                 &now,
                 &CancellationToken::new(),
                 |event| {
-                    events.push(self.describe(&event));
+                    if !matches!(event, ImportEvent::Reading(_)) {
+                        events.push(self.describe(&event));
+                    }
                 },
             )
             .unwrap();
@@ -593,6 +715,7 @@ mod tests {
                 ImportEvent::Remaining { files } => format!("{files} remaining"),
                 ImportEvent::Hashing { path } => format!("hashing {}", name(path)),
                 ImportEvent::Importing { path } => format!("importing {}", name(path)),
+                ImportEvent::Reading(reading) => format!("{reading:?}"),
                 ImportEvent::Imported { to, .. } => format!("imported {}", name(to)),
                 ImportEvent::Planned { to, .. } => format!("planned {}", name(to)),
                 ImportEvent::Skipped { path, reason } => {
@@ -668,6 +791,126 @@ mod tests {
         };
         assert_eq!(result.unwrap(), cancelled);
         assert!(!photos.exists());
+    }
+
+    /// More than is read at a time.
+    const LARGE: usize = 3 * 1024 * 1024;
+
+    /// Imports the card, and cancels at the first event that `is_moment` accepts. Returns the summary, with what it had
+    /// read at the start and at the end.
+    fn import_until(
+        setup: &Setup,
+        is_moment: impl Fn(&ImportEvent) -> bool,
+    ) -> (Summary, Reading, Reading) {
+        let cancel = CancellationToken::new();
+        let mut readings = Vec::new();
+        let summary = import(
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &"2026-12-26T12:00[Africa/Nairobi]".parse().unwrap(),
+            &cancel,
+            |event| {
+                if is_moment(&event) {
+                    cancel.cancel();
+                }
+                if let ImportEvent::Reading(reading) = event {
+                    readings.push(reading);
+                }
+            },
+        );
+        (summary.unwrap(), readings[0], *readings.last().unwrap())
+    }
+
+    #[test]
+    fn cancelling_stops_within_a_large_file() {
+        let large = "a".repeat(LARGE);
+        let setup = Setup::new(&[("a.jpg", &large)]);
+        let is_check = |event: &ImportEvent| matches!(event, ImportEvent::Hashing { .. });
+        let (result, _, end) = import_until(&setup, is_check);
+        assert!(result.is_cancelled);
+        assert!(end.done < LARGE as u64);
+        let file = scan(&setup.card()).next().unwrap().unwrap();
+        let saved = setup.database.saved_checksum(&setup.card(), &file);
+        assert_eq!(saved.unwrap(), None);
+
+        let is_copy = |event: &ImportEvent| matches!(event, ImportEvent::Importing { .. });
+        let (result, _, end) = import_until(&setup, is_copy);
+        let nothing = summary(0, 0, 0);
+        let is_cancelled = true;
+        assert_eq!(
+            result,
+            Summary {
+                is_cancelled,
+                ..nothing
+            }
+        );
+        assert!((LARGE as u64..2 * LARGE as u64).contains(&end.done));
+        assert_eq!(scan(&setup.photos()).count(), 0);
+
+        assert_eq!(setup.import("2026-12-26").0, summary(1, 0, 0));
+    }
+
+    #[test]
+    fn cancelling_finishes_a_set_that_was_begun() {
+        let [raw, jpeg] = ["a", "b"].map(|text| text.repeat(LARGE));
+        let setup = Setup::new(&[("a.cr3", &raw), ("a.jpg", &jpeg), ("b.jpg", "b")]);
+        let is_second = |event: &ImportEvent| matches!(event, ImportEvent::Importing { path } if path.ends_with("a.jpg"));
+        let (result, ..) = import_until(&setup, is_second);
+        assert_eq!((result.imported, result.is_cancelled), (2, true));
+    }
+
+    #[test]
+    fn counts_what_it_reads() {
+        let setup = Setup::new(&[
+            ("a.jpg", "12345"),
+            ("a.xmp", "123"),
+            // The same as the first, so it isn't copied.
+            ("b.jpg", "12345"),
+            ("b.xmp", "123"),
+        ]);
+        let (_, start, end) = import_until(&setup, |_| false);
+        assert_eq!((start.done, start.total), (0, 26));
+        assert_eq!((end.done, end.total), (18, 18));
+        assert_eq!(end.file, None);
+
+        let (_, start, end) = import_until(&setup, |_| false);
+        assert_eq!((start.total, end.total), (0, 0));
+    }
+
+    #[test]
+    fn a_file_that_was_checked_before_only_counts_for_copying() {
+        let setup = Setup::new(&[("a.jpg", "12345")]);
+        import_until(&setup, |event| matches!(event, ImportEvent::Hashing { .. }));
+        let (_, start, end) = import_until(&setup, |_| false);
+        assert_eq!((start.total, end.done), (5, 5));
+    }
+
+    #[test]
+    fn a_file_in_immich_only_counts_for_checking() {
+        let setup = Setup::new(&[("a.jpg", "12345"), ("b.jpg", "123")]);
+        let asset_ids = HashMap::from([(setup.card().join("a.jpg"), "1".to_owned())]);
+        let compared = Compared {
+            matches: Some(("home".parse().unwrap(), asset_ids)),
+            ..Compared::default()
+        };
+        let mut readings = Vec::new();
+        import_compared(
+            &compared,
+            &setup.database,
+            &setup.card(),
+            &setup.photos(),
+            &"2026-12-26T12:00[Africa/Nairobi]".parse().unwrap(),
+            &CancellationToken::new(),
+            |event| {
+                if let ImportEvent::Reading(reading) = event {
+                    readings.push((reading.done, reading.total));
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(readings.first(), Some(&(0, 11)));
+        assert_eq!(readings.last(), Some(&(11, 11)));
     }
 
     #[test]
@@ -962,7 +1205,11 @@ mod tests {
             &setup.photos(),
             &now,
             &CancellationToken::new(),
-            |event| planned.push(setup.describe(&event)),
+            |event| {
+                if !matches!(event, ImportEvent::Reading(_)) {
+                    planned.push(setup.describe(&event));
+                }
+            },
         );
         assert_eq!(result.unwrap(), summary(3, 1, 0));
         assert!(!setup.photos().exists());

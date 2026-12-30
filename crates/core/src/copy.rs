@@ -3,12 +3,22 @@
 use std::{
     fs::{self, File},
     io::{self, ErrorKind},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
 use tempfile::NamedTempFile;
 
-use crate::hash::{Checksum, copy_and_hash, hash_file, hash_reader};
+use crate::hash::{Checksum, copy_and_hash};
+
+/// How far [`import_file`] has got, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyStep {
+    /// This much of the original has been read.
+    Copying(u64),
+    /// This much of the copy has been read back.
+    Checking(u64),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CopyError {
@@ -53,11 +63,17 @@ impl CopyError {
 ///
 /// `from` must not be a symbolic link. [`scan`](crate::scan::scan) never returns one.
 ///
+/// `on_step` is called often. If it breaks, the import of this file stops there, and this returns the same value.
+///
 /// # Errors
 ///
 /// Returns an error if the file can't be read or copied, if the copy is not the same, or if `to` already exists.
-/// Nothing is then left at `to` that wasn't there before.
-pub fn import_file(from: &Path, to: &Path) -> Result<Checksum, CopyError> {
+/// Nothing is then left at `to` that wasn't there before, and neither is if it was stopped.
+pub fn import_file<B>(
+    from: &Path,
+    to: &Path,
+    mut on_step: impl FnMut(CopyStep) -> ControlFlow<B>,
+) -> Result<ControlFlow<B, Checksum>, CopyError> {
     let failed = CopyError::copying(from, to);
     let original = File::open(from).map_err(|source| CopyError::Open {
         path: from.to_owned(),
@@ -67,32 +83,55 @@ pub fn import_file(from: &Path, to: &Path) -> Result<Checksum, CopyError> {
     fs::create_dir_all(folder).map_err(failed)?;
 
     match fs::hard_link(from, to) {
-        Ok(()) => hash_reader(&original).map_err(|error| {
-            // Only removes the new name.
-            let _ = fs::remove_file(to);
-            failed(error)
-        }),
+        Ok(()) => {
+            let result = copy_and_hash(&original, io::sink(), |read| {
+                on_step(CopyStep::Copying(read))
+            });
+            if !matches!(result, Ok(ControlFlow::Continue(_))) {
+                // Only removes the new name.
+                let _ = fs::remove_file(to);
+            }
+            result.map_err(failed)
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             Err(CopyError::Taken(to.to_owned()))
         }
         // Not possible between two filesystems, and some have no hard links at all.
-        Err(_) => copy_file(&original, from, to),
+        Err(_) => copy_file(&original, from, to, on_step),
     }
 }
 
 /// Copies `original`, which was opened from `from`, keeping its modified time.
-fn copy_file(original: &File, from: &Path, to: &Path) -> Result<Checksum, CopyError> {
+fn copy_file<B>(
+    original: &File,
+    from: &Path,
+    to: &Path,
+    mut on_step: impl FnMut(CopyStep) -> ControlFlow<B>,
+) -> Result<ControlFlow<B, Checksum>, CopyError> {
     let failed = CopyError::copying(from, to);
     let folder = to.parent().unwrap_or(Path::new("."));
     // Has a temporary name until it has been checked, and is deleted when dropped if it never gets its final one.
     let copy = temporary_file(folder).map_err(failed)?;
-    let checksum = write_copy(original, copy.as_file()).map_err(failed)?;
-    if hash_file(copy.path()).map_err(failed)? != checksum {
-        return Err(CopyError::Mismatch(from.to_owned()));
+    let on_read = |read| on_step(CopyStep::Copying(read));
+    let checksum = match copy_and_hash(original, copy.as_file(), on_read).map_err(failed)? {
+        ControlFlow::Continue(checksum) => checksum,
+        stopped @ ControlFlow::Break(_) => return Ok(stopped),
+    };
+    // Writing the last of it to the disk can take a while too.
+    if let ControlFlow::Break(value) = on_step(CopyStep::Checking(0)) {
+        return Ok(ControlFlow::Break(value));
+    }
+    finish_copy(original, copy.as_file()).map_err(failed)?;
+    let written = File::open(copy.path()).map_err(failed)?;
+    let on_read = |read| on_step(CopyStep::Checking(read));
+    match copy_and_hash(written, io::sink(), on_read).map_err(failed)? {
+        ControlFlow::Continue(copied) if copied == checksum => {}
+        ControlFlow::Continue(_) => return Err(CopyError::Mismatch(from.to_owned())),
+        stopped @ ControlFlow::Break(_) => return Ok(stopped),
     }
 
     match copy.persist_noclobber(to) {
-        Ok(_) => Ok(checksum),
+        Ok(_) => Ok(ControlFlow::Continue(checksum)),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
             Err(CopyError::Taken(to.to_owned()))
         }
@@ -110,21 +149,24 @@ fn temporary_file(folder: &Path) -> io::Result<NamedTempFile> {
     builder.tempfile_in(folder)
 }
 
-fn write_copy(original: &File, copy: &File) -> io::Result<Checksum> {
-    let checksum = copy_and_hash(original, copy)?;
+/// Gives a copy the modified time of the original, and makes sure that it is on the disk.
+fn finish_copy(original: &File, copy: &File) -> io::Result<()> {
     // Immich falls back on this for files that don't say when they were taken.
     copy.set_modified(original.metadata()?.modified()?)?;
-    copy.sync_all()?;
-    Ok(checksum)
+    copy.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::{
+        convert::Infallible,
+        time::{Duration, SystemTime},
+    };
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::hash::hash_file;
 
     /// A temporary folder with a `card` holding `a.jpg`, last modified in 2001.
     fn card_with_photo() -> (TempDir, PathBuf) {
@@ -148,9 +190,49 @@ mod tests {
             .collect()
     }
 
+    fn carry_on(_: CopyStep) -> ControlFlow<Infallible> {
+        ControlFlow::Continue(())
+    }
+
+    fn import_file(from: &Path, to: &Path) -> Result<Checksum, CopyError> {
+        let ControlFlow::Continue(checksum) = super::import_file(from, to, carry_on)?;
+        Ok(checksum)
+    }
+
     /// Copies even though the temporary folder is on one filesystem, where `import_file` would make a link.
     fn copy(from: &Path, to: &Path) -> Result<Checksum, CopyError> {
-        copy_file(&File::open(from).unwrap(), from, to)
+        let original = File::open(from).unwrap();
+        let ControlFlow::Continue(checksum) = copy_file(&original, from, to, carry_on)?;
+        Ok(checksum)
+    }
+
+    #[test]
+    fn stopping_leaves_nothing_behind() {
+        let (root, photo) = card_with_photo();
+        let to = root.path().join("photos/a.jpg");
+        let stopped = super::import_file(&photo, &to, |_| ControlFlow::Break(()));
+        assert_eq!(stopped.unwrap(), ControlFlow::Break(()));
+        assert!(names_in(to.parent().unwrap()).is_empty());
+
+        let original = File::open(&photo).unwrap();
+        for stop_at in [
+            CopyStep::Copying(5),
+            CopyStep::Checking(0),
+            CopyStep::Checking(5),
+        ] {
+            let stopped = copy_file(&original, &photo, &to, |step| {
+                if step == stop_at {
+                    ControlFlow::Break(step)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            // Each round reads the same open file.
+            io::Seek::rewind(&mut &original).unwrap();
+            assert_eq!(stopped.unwrap(), ControlFlow::Break(stop_at));
+            assert!(names_in(to.parent().unwrap()).is_empty());
+        }
+        assert_eq!(fs::read(&photo).unwrap(), b"photo");
     }
 
     #[cfg(unix)]

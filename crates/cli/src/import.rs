@@ -63,6 +63,7 @@ fn show(output: &mut Output<impl Write, impl Write>, event: ImportEvent) {
         ImportEvent::Remaining { files } => output.left(files),
         ImportEvent::Hashing { .. } => output.progress("Checking"),
         ImportEvent::Importing { .. } => output.progress("Importing"),
+        ImportEvent::Reading(_) => {}
         ImportEvent::Imported { from, to } => {
             output.detail(format_args!(
                 "Imported {} to {}",

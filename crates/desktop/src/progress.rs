@@ -293,6 +293,7 @@ impl Progress {
                 }
                 self.importing(&path);
             }
+            ImportEvent::Reading(_) => {}
             // Before that, they aren't part of the total.
             ImportEvent::Skipped { .. } if !self.is_total_known => self.skipped += 1,
             ImportEvent::Skipped { reason, .. } => {

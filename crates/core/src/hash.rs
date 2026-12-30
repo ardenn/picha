@@ -1,9 +1,11 @@
 //! Checksums of file contents.
 
 use std::{
+    convert::Infallible,
     fmt,
     fs::File,
     io::{self, ErrorKind, Read, Write},
+    ops::ControlFlow,
     path::Path,
 };
 
@@ -46,21 +48,39 @@ pub fn hash_file(path: &Path) -> io::Result<Checksum> {
 }
 
 pub(crate) fn hash_reader(reader: impl Read) -> io::Result<Checksum> {
-    copy_and_hash(reader, io::sink())
+    // `Infallible` has no values, so there can't be a `Break` to handle.
+    let ControlFlow::Continue(checksum) = copy_and_hash(reader, io::sink(), |_| {
+        ControlFlow::<Infallible>::Continue(())
+    })?;
+    Ok(checksum)
 }
 
 /// Copies everything from `reader` to `writer`, and returns the checksum of what was read.
-pub(crate) fn copy_and_hash(mut reader: impl Read, mut writer: impl Write) -> io::Result<Checksum> {
+///
+/// `on_read` gets the number of bytes read so far, after each chunk. If it breaks, so does this, with the same value.
+pub(crate) fn copy_and_hash<B>(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    mut on_read: impl FnMut(u64) -> ControlFlow<B>,
+) -> io::Result<ControlFlow<B, Checksum>> {
     let mut hasher = Sha1::new();
     let mut buffer = vec![0; BUFFER_SIZE];
+    let mut read = 0;
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(Checksum(hasher.finalize().into())),
+            Ok(0) => {
+                let checksum = Checksum(hasher.finalize().into());
+                return Ok(ControlFlow::Continue(checksum));
+            }
             // A read may fill only part of the buffer; the rest is left over from earlier reads.
             Ok(count) => {
                 let chunk = &buffer[..count];
                 hasher.update(chunk);
                 writer.write_all(chunk)?;
+                read += chunk.len() as u64;
+                if let ControlFlow::Break(value) = on_read(read) {
+                    return Ok(ControlFlow::Break(value));
+                }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
@@ -96,9 +116,24 @@ mod tests {
     fn copies_what_it_hashes() {
         let data = vec![7; BUFFER_SIZE + 123];
         let mut copy = Vec::new();
-        let checksum = copy_and_hash(data.as_slice(), &mut copy).unwrap();
+        let mut reports = Vec::new();
+        let result = copy_and_hash(data.as_slice(), &mut copy, |read| {
+            reports.push(read);
+            ControlFlow::<()>::Continue(())
+        });
         assert_eq!(copy, data);
-        assert_eq!(checksum, hash_reader(data.as_slice()).unwrap());
+        let checksum = hash_reader(data.as_slice()).unwrap();
+        assert_eq!(result.unwrap(), ControlFlow::Continue(checksum));
+        assert_eq!(reports, [BUFFER_SIZE as u64, data.len() as u64]);
+    }
+
+    #[test]
+    fn stops_when_told_to() {
+        let data = vec![7; BUFFER_SIZE * 3];
+        let mut copy = Vec::new();
+        let result = copy_and_hash(data.as_slice(), &mut copy, |_| ControlFlow::Break("enough"));
+        assert_eq!(result.unwrap(), ControlFlow::Break("enough"));
+        assert_eq!(copy.len(), BUFFER_SIZE);
     }
 
     #[test]
