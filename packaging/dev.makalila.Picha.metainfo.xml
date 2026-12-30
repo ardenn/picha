@@ -22,6 +22,24 @@
     </ul>
     <p>It needs an Immich server and an API key. Picha isn't part of the Immich project.</p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/ardenn/picha/0b60b1c5d079f72f7548a232fcc46a0750776ff4/docs/screenshots/gopro.webp</image>
+      <caption>A GoPro video beside a map and charts</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ardenn/picha/0b60b1c5d079f72f7548a232fcc46a0750776ff4/docs/screenshots/library.webp</image>
+      <caption>The library, sorted by day</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ardenn/picha/0b60b1c5d079f72f7548a232fcc46a0750776ff4/docs/screenshots/locations.webp</image>
+      <caption>Photos matched to a GPX track</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ardenn/picha/0b60b1c5d079f72f7548a232fcc46a0750776ff4/docs/screenshots/review.webp</image>
+      <caption>Reviewing changes before they are written</caption>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">dev.makalila.Picha.desktop</launchable>
   <url type="homepage">https://github.com/ardenn/picha</url>
   <url type="bugtracker">https://github.com/ardenn/picha/issues</url>
