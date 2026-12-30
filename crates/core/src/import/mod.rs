@@ -354,7 +354,7 @@ fn run(
                         is_passed_over,
                         on_step,
                     )?;
-                    progress.tally.end_file(size);
+                    progress.tally.end_copy(size);
                     let ControlFlow::Continue(event) = outcome else {
                         progress.should_stop();
                         break 'sets;
@@ -500,7 +500,7 @@ fn skip_known(
     let mut remaining = Vec::new();
     for (stem, set) in sets {
         let mut unknown = Vec::new();
-        let mut to_read = 0;
+        let (mut to_check, mut to_copy) = (0, 0);
         for file in set {
             let mut is_known = false;
             if file.kind != MediaKind::Sidecar {
@@ -508,7 +508,7 @@ fn skip_known(
                     Some(checksum) => {
                         is_known = is_done(database, compared, &file.path, &checksum)?;
                     }
-                    None => to_read += file.size,
+                    None => to_check += file.size,
                 }
             }
             if is_known {
@@ -517,12 +517,13 @@ fn skip_known(
                     reason: SkipReason::AlreadyImported,
                 });
             } else {
-                to_read += mode.copy_size(&file);
+                to_copy += mode.copy_size(&file);
                 unknown.push(file);
             }
         }
         if unknown.iter().any(|file| file.kind != MediaKind::Sidecar) {
-            progress.tally.expect(to_read);
+            progress.tally.expect_check(to_check);
+            progress.tally.expect_copy(to_copy);
             remaining.push((stem, unknown));
             continue;
         }
@@ -582,7 +583,7 @@ fn keep_new(
             Ok(ControlFlow::Continue(checksum)) => checksum,
             Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
             Err(source) => {
-                progress.tally.forgo(mode.copy_size(&file));
+                progress.tally.forgo_copy(mode.copy_size(&file));
                 let error = FileError::Read { path, source };
                 progress.report(ImportEvent::Failed { error });
                 continue;
@@ -593,11 +594,11 @@ fn keep_new(
         }
         // Asked first, as the database already has the files imported a moment ago.
         if !checksums.insert(checksum) {
-            progress.tally.forgo(mode.copy_size(&file));
+            progress.tally.forgo_copy(mode.copy_size(&file));
             let reason = SkipReason::Duplicate;
             progress.report(ImportEvent::Skipped { path, reason });
         } else if is_done(database, compared, &path, &checksum)? {
-            progress.tally.forgo(mode.copy_size(&file));
+            progress.tally.forgo_copy(mode.copy_size(&file));
             let reason = SkipReason::AlreadyImported;
             progress.report(ImportEvent::Skipped { path, reason });
         } else {
@@ -621,7 +622,7 @@ fn keep_new(
         if has_new_media {
             new.push(sidecar);
         } else {
-            progress.tally.forgo(mode.copy_size(&sidecar));
+            progress.tally.forgo_copy(mode.copy_size(&sidecar));
             let path = sidecar.path;
             let reason = SkipReason::SidecarAlone;
             progress.report(ImportEvent::Skipped { path, reason });
@@ -640,7 +641,7 @@ fn check(
             progress.read(Step::Checking, done, file.size)
         })
     });
-    progress.tally.end_file(file.size);
+    progress.tally.end_check(file.size);
     result
 }
 

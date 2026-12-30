@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::transfer::ratio;
+
 /// Reports closer together than this wouldn't be noticed.
 const INTERVAL: Duration = Duration::from_millis(100);
 
@@ -14,6 +16,10 @@ pub struct Reading {
     pub done: u64,
     /// Goes down if a file turns out to need less than expected, such as one that was imported from another card.
     pub total: u64,
+    /// The part of `done` that was for copying.
+    pub copied: u64,
+    /// The size of everything to copy.
+    pub to_copy: u64,
 }
 
 /// How far a step has got with one file.
@@ -23,6 +29,14 @@ pub struct FileReading {
     /// In bytes, as is `size`.
     pub done: u64,
     pub size: u64,
+}
+
+impl FileReading {
+    /// From 0 to 1.
+    #[must_use]
+    pub fn fraction(self) -> f64 {
+        ratio(self.done, self.size)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +53,9 @@ pub(super) struct Tally {
     /// What the steps that have ended have read.
     done: u64,
     total: u64,
+    /// The parts of `done` and `total` that are for copying.
+    copied: u64,
+    to_copy: u64,
     /// How much of the current file has been read from the source.
     read: u64,
     file: Option<FileReading>,
@@ -46,14 +63,21 @@ pub(super) struct Tally {
 }
 
 impl Tally {
-    /// Adds something that will have to be read.
-    pub fn expect(&mut self, bytes: u64) {
+    /// Adds something that will have to be checked.
+    pub fn expect_check(&mut self, bytes: u64) {
         self.total += bytes;
     }
 
-    /// Takes off something expected that doesn't have to be read after all.
-    pub fn forgo(&mut self, bytes: u64) {
+    /// Adds something that will have to be copied.
+    pub fn expect_copy(&mut self, bytes: u64) {
+        self.total += bytes;
+        self.to_copy += bytes;
+    }
+
+    /// Takes off something that doesn't have to be copied after all.
+    pub fn forgo_copy(&mut self, bytes: u64) {
         self.total = self.total.saturating_sub(bytes);
+        self.to_copy = self.to_copy.saturating_sub(bytes);
     }
 
     /// Records that a step has read this much of a file with this size.
@@ -66,10 +90,19 @@ impl Tally {
         self.file = Some(FileReading { step, done, size });
     }
 
-    /// Ends reading a file with this size. Whatever wasn't read of it is taken off the total.
-    pub fn end_file(&mut self, size: u64) {
+    /// Ends checking a file with this size. Whatever wasn't read of it is taken off the total.
+    pub fn end_check(&mut self, size: u64) {
         self.done += self.read;
-        self.forgo(size.saturating_sub(self.read));
+        self.total = self.total.saturating_sub(size.saturating_sub(self.read));
+        self.read = 0;
+        self.file = None;
+    }
+
+    /// Ends copying a file with this size. Whatever wasn't read of it is taken off the total.
+    pub fn end_copy(&mut self, size: u64) {
+        self.done += self.read;
+        self.copied += self.read;
+        self.forgo_copy(size.saturating_sub(self.read));
         self.read = 0;
         self.file = None;
     }
@@ -83,10 +116,14 @@ impl Tally {
     /// Returns what to report at `now`.
     pub fn report(&mut self, now: Instant) -> Reading {
         self.reported = Some(now);
+        let is_copy = self.file.is_some_and(|file| file.step != Step::Checking);
+        let copied = self.copied + if is_copy { self.read } else { 0 };
         Reading {
             file: self.file,
             done: (self.done + self.read).min(self.total),
             total: self.total,
+            copied: copied.min(self.to_copy),
+            to_copy: self.to_copy,
         }
     }
 }
@@ -99,30 +136,38 @@ mod tests {
     fn counts_a_file_for_each_time_it_is_read() {
         let now = Instant::now();
         let mut tally = Tally::default();
-        tally.expect(200);
+        tally.expect_check(100);
+        tally.expect_copy(100);
         tally.read(Step::Checking, 40, 100);
         assert_eq!((tally.report(now).done, tally.report(now).total), (40, 200));
         tally.read(Step::Checking, 100, 100);
-        tally.end_file(100);
+        assert_eq!(tally.report(now).copied, 0);
+        tally.end_check(100);
         tally.read(Step::Copying, 50, 100);
-        assert_eq!(tally.report(now).done, 150);
+        let reading = tally.report(now);
+        assert_eq!(
+            (reading.done, reading.copied, reading.to_copy),
+            (150, 50, 100)
+        );
         tally.read(Step::Copying, 100, 100);
         // Reading the copy changes only what is said about the file.
         tally.read(Step::CheckingCopy, 10, 100);
         let reading = tally.report(now);
-        assert_eq!(reading.done, 200);
+        assert_eq!((reading.done, reading.copied), (200, 100));
         assert_eq!(reading.file.unwrap().done, 10);
     }
 
     #[test]
     fn takes_off_what_was_not_read() {
         let mut tally = Tally::default();
-        tally.expect(300);
+        tally.expect_check(100);
+        tally.expect_copy(200);
         tally.read(Step::Checking, 30, 100);
-        tally.end_file(100);
-        tally.forgo(100);
+        tally.end_check(100);
+        tally.forgo_copy(100);
         let reading = tally.report(Instant::now());
         assert_eq!((reading.done, reading.total), (30, 130));
+        assert_eq!((reading.copied, reading.to_copy), (0, 100));
     }
 
     #[test]

@@ -2,13 +2,13 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use picha_core::{
     edit::EditEvent,
-    import::{self, ImportEvent},
-    media::MediaKind,
+    import::{FileReading, ImportEvent, Reading, Step},
+    pace::Pace,
     sync::{self, SyncEvent},
     transfer::{ActiveUpload, Transfer},
 };
@@ -16,8 +16,6 @@ use picha_core::{
 /// The status of a job that has only just started.
 pub const FIRST_STATUS: &str = "Looking for files…";
 
-/// Files are read once to check them, and again to copy them.
-const IMPORT_CHECK_SHARE: f64 = 0.5;
 /// Most files were checked by an earlier sync, and an upload takes far longer than a check.
 const SYNC_CHECK_SHARE: f64 = 0.1;
 /// As far as the bar goes before the last file is done, which leaves a gap that can be seen. The last files can be tiny
@@ -45,6 +43,10 @@ pub struct Progress {
     is_total_known: bool,
     /// How much was uploaded, in bytes. `None` for other jobs, and until the files have been checked.
     pub transfer: Option<Transfer>,
+    /// How much of an import has been read. `None` for other jobs, and until it is known what has to be read.
+    pub reading: Option<Reading>,
+    /// How fast that goes.
+    pace: Pace,
     /// How much of a video has been made, from 0 to 1. `None` for other jobs.
     made: Option<f64>,
     /// Files that will be uploaded once more after a wait.
@@ -276,30 +278,21 @@ impl Progress {
 
     pub fn apply_import(&mut self, event: ImportEvent) {
         match event {
-            ImportEvent::Found { files } => self.found(files, IMPORT_CHECK_SHARE),
+            // Both checking and copying are counted by `reading`.
+            ImportEvent::Found { files } => self.found(files, 0.0),
             ImportEvent::Remaining { files } => {
                 self.to_check = files;
                 self.files = files;
                 self.is_total_known = true;
             }
-            ImportEvent::Hashing { path } => {
-                self.checked += 1;
-                self.importing(&path);
+            ImportEvent::Hashing { path } | ImportEvent::Importing { path } => {
+                self.status = format!("Importing {} of {}", self.processed + 1, self.files);
+                self.file = name(&path);
             }
-            ImportEvent::Importing { path } => {
-                // Sidecars are part of the total, but aren't checked.
-                if MediaKind::from_path(&path) == Some(MediaKind::Sidecar) {
-                    self.checked += 1;
-                }
-                self.importing(&path);
-            }
-            ImportEvent::Reading(_) => {}
+            ImportEvent::Reading(reading) => self.read(reading, Instant::now()),
             // Before that, they aren't part of the total.
             ImportEvent::Skipped { .. } if !self.is_total_known => self.skipped += 1,
-            ImportEvent::Skipped { reason, .. } => {
-                if reason == import::SkipReason::SidecarAlone {
-                    self.checked += 1;
-                }
+            ImportEvent::Skipped { .. } => {
                 self.skipped += 1;
                 self.processed += 1;
             }
@@ -351,9 +344,42 @@ impl Progress {
         self.status = format!("Found {files} files");
     }
 
-    fn importing(&mut self, path: &Path) {
-        self.status = format!("Importing {} of {}", self.processed + 1, self.files);
-        self.file = name(path);
+    fn read(&mut self, reading: Reading, now: Instant) {
+        let is_checking_copy = |file: FileReading| file.step == Step::CheckingCopy;
+        if let Some(before) = &self.reading {
+            self.pace.resume(now);
+            self.pace.add(reading.done.saturating_sub(before.done), now);
+        } else {
+            self.pace = Pace::start(now);
+        }
+        // The total leaves this step out, so it would only seem slow.
+        if reading.file.is_some_and(is_checking_copy) {
+            self.pace.pause(now);
+        }
+        self.reading = Some(reading);
+    }
+
+    /// The file that an import is reading.
+    pub fn file_reading(&self) -> Option<FileReading> {
+        self.reading.and_then(|reading| reading.file)
+    }
+
+    /// Bytes a second of late, if that is known.
+    pub fn speed(&self, now: Instant) -> Option<u64> {
+        match &self.transfer {
+            Some(transfer) => transfer.speed(now),
+            None => self.pace.speed(now),
+        }
+    }
+
+    /// How long the rest will take, or only the files in progress if it is pausing.
+    pub fn time_left(&self, now: Instant) -> Option<Duration> {
+        match (&self.transfer, &self.reading) {
+            (Some(transfer), _) if self.is_paused => transfer.active_time_left(now),
+            (Some(transfer), _) => transfer.time_left(now),
+            (None, Some(reading)) => self.pace.time_for(reading.total - reading.done, now),
+            (None, None) => None,
+        }
     }
 
     fn failed(&mut self, failure: Failure) {
@@ -407,11 +433,12 @@ impl Progress {
             return 0.0;
         }
         // Videos are many times larger than photos, so the number of files says little about an upload.
-        let dealt_with = self
-            .transfer
-            .as_ref()
-            .map_or_else(|| ratio(self.processed, self.files), Transfer::fraction);
-        let fraction = self.check_share * ratio(self.checked, self.to_check)
+        let dealt_with = match (&self.transfer, &self.reading) {
+            (Some(transfer), _) => transfer.fraction(),
+            (None, Some(reading)) if reading.total > 0 => ratio(reading.done, reading.total),
+            _ => ratio(self.processed as u64, self.files as u64),
+        };
+        let fraction = self.check_share * ratio(self.checked as u64, self.to_check as u64)
             + (1.0 - self.check_share) * dealt_with;
         if self.processed < self.files {
             fraction.min(ALMOST_DONE)
@@ -422,7 +449,7 @@ impl Progress {
 }
 
 /// How much of `total` is done, from 0 to 1.
-fn ratio(done: usize, total: usize) -> f64 {
+fn ratio(done: u64, total: u64) -> f64 {
     if total == 0 {
         return 1.0;
     }
@@ -460,7 +487,7 @@ pub fn name(path: &Path) -> String {
 mod tests {
     use std::{io, time::Duration};
 
-    use picha_core::{edit::Original, immich::ImmichError, sync::FileError};
+    use picha_core::{edit::Original, immich::ImmichError, import, sync::FileError};
 
     use super::*;
 
@@ -762,11 +789,44 @@ mod tests {
         assert_eq!(progress.status, "Importing 3 of 3");
         assert_eq!(progress.file, "a.xmp");
         assert!(progress.fraction() < 1.0);
-        assert_eq!(progress.percent(), 83);
+        assert_eq!(progress.percent(), 66);
         progress.apply_import(imported("a.xmp"));
         assert!((progress.fraction() - 1.0).abs() < f64::EPSILON);
         assert_eq!(progress.percent(), 100);
         assert_eq!(progress.outcome("imported"), "2 imported");
         assert_eq!(progress.done_of_total(), "3 of 3");
+    }
+
+    #[test]
+    fn an_import_goes_by_how_much_was_read() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let reading = |step, done| Reading {
+            file: Some(FileReading {
+                step,
+                done,
+                size: 1000,
+            }),
+            done,
+            total: 2000,
+            copied: 0,
+            to_copy: 1000,
+        };
+        let mut progress = Progress::default();
+        progress.apply_import(ImportEvent::Found { files: 2 });
+        progress.apply_import(ImportEvent::Remaining { files: 2 });
+        progress.read(reading(Step::Checking, 0), start);
+        assert_eq!(progress.time_left(after(1)), None);
+        progress.read(reading(Step::Checking, 500), after(5));
+        assert_eq!(progress.percent(), 25);
+        assert_eq!(progress.speed(after(5)), Some(100));
+        assert_eq!(progress.time_left(after(5)), Some(Duration::from_secs(15)));
+
+        progress.read(reading(Step::CheckingCopy, 500), after(5));
+        progress.read(reading(Step::CheckingCopy, 500), after(30));
+        assert_eq!(progress.speed(after(40)), Some(100));
+        progress.read(reading(Step::Checking, 500), after(41));
+        progress.read(reading(Step::Checking, 600), after(42));
+        assert_eq!(progress.speed(after(42)), Some(100));
     }
 }

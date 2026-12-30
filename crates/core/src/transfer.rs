@@ -148,7 +148,7 @@ impl Transfer {
 }
 
 /// How much of `total` is done, from 0 to 1. Nothing to do counts as done.
-fn ratio(done: u64, total: u64) -> f64 {
+pub(crate) fn ratio(done: u64, total: u64) -> f64 {
     if total == 0 {
         return 1.0;
     }

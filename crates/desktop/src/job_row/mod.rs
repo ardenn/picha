@@ -11,7 +11,7 @@ use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditError, EditEvent, Original},
-    import::{self, ImportError, ImportEvent},
+    import::{self, FileReading, ImportError, ImportEvent, Step},
     overlay::OverlayError,
     sync::{self, SyncError, SyncEvent},
 };
@@ -84,10 +84,10 @@ pub struct JobRow {
     waiting: FactoryVecDeque<WaitingRow>,
     /// What `failures` was last told.
     retries: Retries,
-    /// How fast an upload goes, and how long the rest will take. Only changes once a second, or it couldn't be read.
+    /// How fast an import or upload goes, and how long the rest will take. Only changes once a second, or it couldn't be read.
     speed: Option<String>,
     time_left: Option<String>,
-    /// Sends `Input::Tick` every second while an upload is running.
+    /// Sends `Input::Tick` every second while an import or upload is running.
     clock: Option<glib::SourceId>,
     started: Instant,
 }
@@ -95,7 +95,7 @@ pub struct JobRow {
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     Running,
-    /// It was told to stop. An import still finishes the files in progress.
+    /// It was told to stop. An import still finishes a set of files that it has begun to copy.
     Stopping,
     Ended {
         outcome: Outcome,
@@ -380,11 +380,34 @@ impl Component for JobRow {
                                 #[watch]
                                 set_title: &model.progress.file,
                                 #[watch]
-                                set_subtitle: &model.progress.status,
+                                set_subtitle: &model.file_status(),
 
                                 add_prefix = &gtk::Image {
                                     #[watch]
                                     set_icon_name: Some(file_icon(Path::new(&model.progress.file))),
+                                },
+
+                                add_suffix = &gtk::ProgressBar {
+                                    set_width_request: 130,
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_visible: model.progress.file_reading().is_some(),
+                                    #[watch]
+                                    set_fraction: model.progress.file_reading().map_or(0.0, FileReading::fraction),
+                                },
+                                add_suffix = &gtk::Label {
+                                    // Wide enough for "100%", so that the bar doesn't move.
+                                    set_width_chars: 5,
+                                    set_xalign: 1.0,
+                                    add_css_class: "caption",
+                                    add_css_class: "dim-label",
+                                    add_css_class: "numeric",
+                                    #[watch]
+                                    set_visible: model.progress.file_reading().is_some(),
+                                    #[watch]
+                                    set_label: &model.progress.file_reading().map_or_else(String::new, |file| {
+                                        format!("{:.0}%", (file.fraction() * 100.0).floor())
+                                    }),
                                 },
                             },
                         },
@@ -490,8 +513,8 @@ impl Component for JobRow {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let is_upload = matches!(kind, Kind::Sync(_));
-        let clock = is_upload.then(|| {
+        let has_speed = matches!(kind, Kind::Import(_) | Kind::Sync(_));
+        let clock = has_speed.then(|| {
             let sender = sender.input_sender().clone();
             glib::timeout_add_seconds_local(1, move || {
                 sender.emit(Input::Tick);
@@ -701,9 +724,27 @@ impl JobRow {
         }
     }
 
-    /// How much there is left to upload, or was uploaded in the end, how fast that goes, and how many files were skipped.
+    /// What the job is doing with the current file.
+    fn file_status(&self) -> String {
+        let Some(file) = self.progress.file_reading() else {
+            return self.progress.status.clone();
+        };
+        let step = match file.step {
+            Step::Checking => "Checking",
+            Step::Copying => "Copying",
+            Step::CheckingCopy => "Checking the copy",
+        };
+        format!("{step} · {}", glib::format_size(file.size))
+    }
+
+    /// How much was copied, or is left to upload, how fast that goes, and how many files were skipped.
     fn numbers(&self) -> String {
-        let bytes = self.progress.transfer.as_ref().map(|transfer| {
+        let copied = self.progress.reading.filter(|reading| reading.to_copy > 0);
+        let copied = copied.map(|reading| {
+            let [copied, total] = [reading.copied, reading.to_copy].map(glib::format_size);
+            format!("{copied} of {total} copied")
+        });
+        let uploaded = self.progress.transfer.as_ref().map(|transfer| {
             let (done, total) = (transfer.done(), transfer.total());
             if self.is_active() {
                 // Near the end, what is done would round to the total.
@@ -716,24 +757,17 @@ impl JobRow {
         });
         let skipped = self.progress.skipped();
         let skipped = (skipped > 0).then(|| format!("{skipped} skipped"));
-        let parts = [bytes, self.speed.clone(), skipped];
+        let parts = [copied, uploaded, self.speed.clone(), skipped];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 
-    /// Works out how fast an upload goes at the moment.
+    /// Works out how fast an import or upload goes at the moment.
     fn measure(&mut self) {
         let now = Instant::now();
-        let transfer = self.progress.transfer.as_ref();
-        let (is_paused, is_pausing) = (self.progress.is_paused(), self.progress.is_pausing());
-        let transfer = transfer.filter(|_| self.is_active() && (!is_paused || is_pausing));
-        let speed = transfer.and_then(|transfer| transfer.speed(now));
-        let left = transfer.and_then(|transfer| {
-            if is_pausing {
-                transfer.active_time_left(now)
-            } else {
-                transfer.time_left(now)
-            }
-        });
+        let is_moving = !self.progress.is_paused() || self.progress.is_pausing();
+        let progress = (self.is_active() && is_moving).then_some(&self.progress);
+        let speed = progress.and_then(|progress| progress.speed(now));
+        let left = progress.and_then(|progress| progress.time_left(now));
         self.speed = speed.map(|speed| format!("{}/s", glib::format_size(speed)));
         self.time_left = left.map(time_left);
     }

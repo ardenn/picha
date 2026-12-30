@@ -17,6 +17,8 @@ pub struct Pace {
     moved: u64,
     /// What `moved` was at some earlier moments, oldest first.
     samples: VecDeque<(Instant, u64)>,
+    /// When it was paused, if it is.
+    paused: Option<Instant>,
 }
 
 impl Pace {
@@ -32,6 +34,21 @@ impl Pace {
     pub fn restart(&mut self, now: Instant) {
         self.samples.clear();
         self.samples.push_back((now, self.moved));
+    }
+
+    /// Stops the clock at `now`, for a step that moves nothing. The speed stays what it was until [`resume`](Self::resume).
+    pub fn pause(&mut self, now: Instant) {
+        self.paused.get_or_insert(now);
+    }
+
+    /// Carries on after [`pause`](Self::pause), as if no time had passed in between.
+    pub fn resume(&mut self, now: Instant) {
+        if let Some(paused) = self.paused.take() {
+            let gap = now.duration_since(paused);
+            for (at, _) in &mut self.samples {
+                *at += gap;
+            }
+        }
     }
 
     /// Takes in that this many more bytes had been moved by `now`.
@@ -51,6 +68,7 @@ impl Pace {
     /// Bytes a second of late, or `None` if that isn't known yet or nothing moves.
     #[must_use]
     pub fn speed(&self, now: Instant) -> Option<u64> {
+        let now = self.paused.unwrap_or(now);
         let (since, before) = self.samples.front()?;
         let elapsed = now.duration_since(*since);
         if elapsed < SHORTEST {
@@ -99,6 +117,21 @@ mod tests {
         pace.add(1000, start + seconds(5));
         assert_eq!(pace.speed(start + seconds(5)), Some(200));
         assert_eq!(pace.speed(start + seconds(10)), Some(100));
+    }
+
+    #[test]
+    fn a_pause_does_not_change_the_speed() {
+        let start = Instant::now();
+        let mut pace = Pace::start(start);
+        pace.add(400, start + seconds(4));
+        pace.pause(start + seconds(4));
+        // Only the first call counts.
+        pace.pause(start + seconds(50));
+        assert_eq!(pace.speed(start + seconds(60)), Some(100));
+        pace.resume(start + seconds(60));
+        assert_eq!(pace.speed(start + seconds(60)), Some(100));
+        pace.add(400, start + seconds(64));
+        assert_eq!(pace.speed(start + seconds(64)), Some(100));
     }
 
     #[test]
