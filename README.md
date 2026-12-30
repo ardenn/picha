@@ -14,6 +14,14 @@ Picha only adds files to Immich. It never changes or deletes any there, and neve
 
 Picha isn't part of the Immich project.
 
+![A GoPro video beside a map of its route, with charts of speed, altitude and G-force](docs/screenshots/gopro.webp)
+
+| Library | Add locations | Review changes |
+|---|---|---|
+| ![Imported photos in a grid, with those without a location marked](docs/screenshots/library.webp) | ![Photos matched to a GPX track on a map](docs/screenshots/locations.webp) | ![The old and new time of each photo, before anything is written](docs/screenshots/review.webp) |
+
+The screenshots show sample data, with made-up dates and places.
+
 ## Install
 
 There is no release to download yet, so build the Flatpak yourself. This needs about 5 GB of space for the tools:
