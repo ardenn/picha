@@ -1540,7 +1540,7 @@ impl App {
                     // It may stay paused for days.
                     sync::Command::Pause => self.stay_awake(false),
                     sync::Command::Resume => self.stay_awake(self.keep_awake),
-                    sync::Command::Retry(_) => {}
+                    sync::Command::Retry(_) | sync::Command::TryServer => {}
                 }
                 if let Some(commands) = &self.commands {
                     // Fails if the upload has just ended.

@@ -70,6 +70,10 @@ impl Transfer {
                     self.finish(path);
                 }
             }
+            // It starts again from nothing.
+            SyncEvent::Interrupted { path } => self.active.retain(|upload| upload.path != *path),
+            // The outage would count as slow.
+            SyncEvent::ServerBack => self.restart_clock(now),
             // It was part of `finished`.
             SyncEvent::Requeued { size, .. } => {
                 self.finished = self.finished.saturating_sub(*size);
@@ -77,7 +81,8 @@ impl Transfer {
             SyncEvent::Recorded { .. }
             | SyncEvent::Found { .. }
             | SyncEvent::Hashing { .. }
-            | SyncEvent::Retrying { .. } => {}
+            | SyncEvent::Retrying { .. }
+            | SyncEvent::ServerLost { .. } => {}
         }
     }
 

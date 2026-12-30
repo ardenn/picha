@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use self::files::{FailureRow, Retries, Retry, SendingRow, WaitingRow, file_icon};
 use crate::{
-    progress::{self, Progress},
+    progress::{self, Outage, Progress},
     report::Report,
 };
 
@@ -384,9 +384,37 @@ impl Component for JobRow {
 
                         // A titled list of rows, drawn as one rounded box.
                         adw::PreferencesGroup {
+                            #[watch]
+                            set_visible: model.outage().is_some(),
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_title: "Waiting for the Server",
+                                #[watch]
+                                set_subtitle: &model.outage_text(),
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("network-offline-symbolic"),
+                                    add_css_class: "warning",
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_label: "Try Now",
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_sensitive: !model.progress.is_paused(),
+                                    connect_clicked[sender] => move |_| {
+                                        // Only fails if the window has been closed.
+                                        let _ = sender.output(Output::Steer(sync::Command::TryServer));
+                                    },
+                                },
+                            },
+                        },
+
+                        adw::PreferencesGroup {
                             set_title: "In Progress",
                             #[watch]
-                            set_visible: model.is_active() && model.progress.transfer.is_none() && !model.progress.file.is_empty(),
+                            set_visible: model.shows_file(),
 
                             // A list row with a title and subtitle, and room for widgets at either end.
                             adw::ActionRow {
@@ -744,6 +772,29 @@ impl JobRow {
         !self.is_active() && self.kind.can_repeat() && (!is_complete || self.needs_attention())
     }
 
+    /// Whether it is busy with a single file. Uploads have rows of their own.
+    fn shows_file(&self) -> bool {
+        self.is_active()
+            && self.outage().is_none()
+            && self.progress.transfer.is_none()
+            && !self.progress.file.is_empty()
+    }
+
+    /// The outage that the upload is waiting out.
+    fn outage(&self) -> Option<&Outage> {
+        self.progress.outage.as_ref().filter(|_| self.is_active())
+    }
+
+    fn outage_text(&self) -> String {
+        let Some(outage) = self.outage() else {
+            return String::new();
+        };
+        if self.progress.is_paused() {
+            return format!("{} · trying again after the pause", outage.reason);
+        }
+        format!("{} · since {}", outage.reason, outage.since)
+    }
+
     fn has_left_out(&self) -> bool {
         let job = self.report.as_ref().map(|report| &report.job);
         job.is_some_and(|job| job.left_out + job.known + job.not_reached > 0)
@@ -752,7 +803,9 @@ impl JobRow {
     fn short_status(&self) -> String {
         match &self.state {
             State::Running | State::Stopping
-                if self.progress.is_paused() || !self.progress.has_results() =>
+                if self.progress.is_paused()
+                    || self.progress.outage.is_some()
+                    || !self.progress.has_results() =>
             {
                 self.progress.status.clone()
             }
@@ -876,6 +929,7 @@ impl JobRow {
     fn measure(&mut self) {
         let now = Instant::now();
         let is_moving = !self.progress.is_paused() || self.progress.is_pausing();
+        let is_moving = is_moving && self.progress.outage.is_none();
         let progress = (self.is_active() && is_moving).then_some(&self.progress);
         let speed = progress.and_then(|progress| progress.speed(now));
         let left = progress.and_then(|progress| progress.time_left(now));

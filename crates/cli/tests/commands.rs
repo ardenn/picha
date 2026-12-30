@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -9,7 +10,7 @@ use std::{
 use picha_core::folders::NAME;
 use tempfile::TempDir;
 
-/// Nothing listens at this address, so anything that reaches for the server fails.
+/// Nothing listens at this address, so anything that needs the server waits for it.
 const SETTINGS: &str = r#"
 default = "test"
 
@@ -147,8 +148,21 @@ fn syncs_the_import_folder_unless_told_otherwise() {
     assert_eq!(last_line(&before), "Nothing has been imported yet");
 
     picha(home.path(), &["import", "card"]);
-    let after = picha(home.path(), &["sync"]);
-    let text = String::from_utf8(after.stdout).unwrap();
+    let mut child = command(home.path(), &["sync"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It would go on for minutes, in case the server comes back.
+    let mut lines = Vec::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        lines.push(line.unwrap());
+        if lines.last().unwrap().starts_with("Waiting for the server") {
+            child.kill().unwrap();
+        }
+    }
+    child.wait().unwrap();
+    let text = lines.join("\n");
+    assert!(text.contains("Waiting for the server"), "{text}");
     let folder = home.path().join("Imported");
     assert!(
         text.contains(&format!("Syncing {}", folder.display())),

@@ -8,11 +8,12 @@ use std::{
     num::NonZeroUsize,
     panic,
     path::{Path, PathBuf},
+    pin::pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use jiff::Timestamp;
 use tokio::{
     fs,
@@ -37,12 +38,20 @@ use crate::{
     scan::{MediaFile, ScanError, scan},
 };
 
-/// How long to wait before each new attempt at an upload that failed for a reason that may pass.
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(4),
     Duration::from_secs(15),
 ];
+const PATIENCE: Patience = Patience {
+    retry_delays: &RETRY_DELAYS,
+    outage_delays: &RETRY_DELAYS,
+    longest_outage: Duration::from_mins(10),
+};
+
+/// How often the server can go away during the upload of one file before that file counts as failed. It may be what makes
+/// the server stop.
+const MAX_INTERRUPTIONS: usize = 5;
 
 /// How long to wait between two reports of how much of a file has been sent.
 const SENDING_INTERVAL: Duration = Duration::from_millis(100);
@@ -85,6 +94,16 @@ pub enum SyncEvent {
         wait: Duration,
         reason: ImmichError,
     },
+    /// The server went away during an upload, which starts again once it is back.
+    Interrupted {
+        path: PathBuf,
+    },
+    /// The server can't be reached, for this reason. Nothing new is sent until it answers.
+    ServerLost {
+        reason: ImmichError,
+    },
+    /// The server answers again.
+    ServerBack,
     Uploaded {
         path: PathBuf,
     },
@@ -142,13 +161,15 @@ pub enum Command {
     Resume,
     /// Upload this file now, if it waits for another attempt, or once more, if that failed.
     Retry(PathBuf),
+    /// If the server can't be reached, ask it again now rather than after the wait.
+    TryServer,
 }
 
 /// Steers a sync that is running.
 #[derive(Debug)]
 pub struct Controls {
     pub cancel: CancellationToken,
-    /// Read once the uploads start. It is fine to close it early.
+    /// Until the uploads start, only `TryServer` does anything. It is fine to close it early.
     pub commands: UnboundedReceiver<Command>,
 }
 
@@ -249,8 +270,8 @@ pub struct Records {
 /// Cancelling stops it straight away, even during uploads. Those files are left for the next sync, which skips any that
 /// the server got all of after all.
 ///
-/// An upload that fails because of the network or a busy server is tried again a few times. If the server then can't be
-/// reached at all, the whole sync stops.
+/// An upload that fails because of the network or a busy server is tried again a few times. If the server can't be
+/// reached at all, the sync waits for it, and only stops after ten minutes.
 ///
 /// Takes ownership of `events` so that the channel closes when the sync ends, which tells the receiver to stop waiting.
 ///
@@ -267,26 +288,31 @@ pub async fn sync(
     controls: Controls,
     events: Sender<SyncEvent>,
 ) -> Result<Summary, SyncError> {
-    sync_with_retry_delays(
-        client,
-        records,
-        folder,
-        options,
-        controls,
-        events,
-        &RETRY_DELAYS,
+    sync_with_patience(
+        client, records, folder, options, controls, events, &PATIENCE,
     )
     .await
 }
 
-async fn sync_with_retry_delays(
+/// How long to go on if something fails for a reason that may pass.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// How long to wait before each new attempt at an upload.
+    retry_delays: &'static [Duration],
+    /// How long to wait before asking a server again that can't be reached. The last one is repeated.
+    outage_delays: &'static [Duration],
+    /// When to stop asking.
+    longest_outage: Duration,
+}
+
+async fn sync_with_patience(
     client: &Client,
     records: Records,
     folder: &Path,
     options: &Options,
     controls: Controls,
     events: Sender<SyncEvent>,
-    retry_delays: &[Duration],
+    patience: &Patience,
 ) -> Result<Summary, SyncError> {
     // The scan would report this as one file that failed.
     if let Err(source) = fs::metadata(folder).await {
@@ -306,15 +332,7 @@ async fn sync_with_retry_delays(
     if let Some(job) = progress.recorder.job() {
         progress.report(SyncEvent::Recorded { job }).await;
     }
-    let result = check_and_upload(
-        client,
-        folder,
-        options,
-        commands,
-        retry_delays,
-        &mut progress,
-    )
-    .await;
+    let result = check_and_upload(client, folder, options, commands, patience, &mut progress).await;
     let result = result.map(|()| progress.summary);
     progress
         .recorder
@@ -327,8 +345,8 @@ async fn check_and_upload(
     client: &Client,
     folder: &Path,
     options: &Options,
-    commands: UnboundedReceiver<Command>,
-    retry_delays: &[Duration],
+    mut commands: UnboundedReceiver<Command>,
+    patience: &Patience,
     progress: &mut Progress<'_>,
 ) -> Result<(), SyncError> {
     let files = find_files(folder, options.only.as_deref(), progress).await;
@@ -338,7 +356,10 @@ async fn check_and_upload(
     }
 
     let checksums: Vec<Checksum> = hashed.iter().map(|(_, checksum)| *checksum).collect();
-    let existing = client.find_existing(&checksums).await?;
+    let found = find_existing(client, &checksums, &mut commands, patience, progress).await?;
+    let Some(existing) = found else {
+        return Ok(());
+    };
     let Records { database, server } = &progress.records;
     database.record_existing(server, &checksums, &existing, Timestamp::now())?;
 
@@ -402,11 +423,80 @@ async fn check_and_upload(
         client,
         to_upload,
         options.concurrency,
-        retry_delays,
+        patience,
         commands,
         progress,
     )
     .await
+}
+
+/// Finds which files the server has. If it can't be reached, waits for it. Returns `None` if that is cancelled.
+async fn find_existing(
+    client: &Client,
+    checksums: &[Checksum],
+    commands: &mut UnboundedReceiver<Command>,
+    patience: &Patience,
+    progress: &mut Progress<'_>,
+) -> Result<Option<HashMap<Checksum, String>>, SyncError> {
+    let cancel = progress.cancel;
+    let result = tokio::select! {
+        result = client.find_existing(checksums) => result,
+        () = cancel.cancelled() => {
+            progress.summary.is_cancelled = true;
+            return Ok(None);
+        }
+    };
+    let reason = match result {
+        Err(error) if error.is_temporary() => error,
+        result => return Ok(Some(result?)),
+    };
+    progress.report(SyncEvent::ServerLost { reason }).await;
+    let waker = Notify::new();
+    let mut outage = pin!(wait_for_server(client, checksums, patience, &waker));
+    loop {
+        tokio::select! {
+            result = &mut outage => {
+                let existing = result?;
+                progress.report(SyncEvent::ServerBack).await;
+                return Ok(Some(existing));
+            }
+            () = cancel.cancelled() => {
+                progress.summary.is_cancelled = true;
+                return Ok(None);
+            }
+            Some(command) = commands.recv() => {
+                if command == Command::TryServer {
+                    waker.notify_one();
+                }
+            }
+        }
+    }
+}
+
+/// Asks a server that can't be reached which of these files it has, again and again until it answers. Each wait ends early
+/// if `waker` is notified.
+///
+/// Returns the last error if that takes too long, or if the server is there but refuses the request.
+async fn wait_for_server(
+    client: &Client,
+    checksums: &[Checksum],
+    patience: &Patience,
+    waker: &Notify,
+) -> Result<HashMap<Checksum, String>, ImmichError> {
+    let start = Instant::now();
+    let mut delays = patience.outage_delays.iter();
+    let mut delay = Duration::ZERO;
+    loop {
+        delay = delays.next().copied().unwrap_or(delay);
+        tokio::select! {
+            () = sleep(delay) => {}
+            () = waker.notified() => {}
+        }
+        match client.find_existing(checksums).await {
+            Err(error) if error.is_temporary() && start.elapsed() < patience.longest_outage => {}
+            result => return result,
+        }
+    }
 }
 
 /// Uploads these files, a few at once.
@@ -416,35 +506,44 @@ async fn upload_all(
     client: &Client,
     files: Vec<(MediaFile, Checksum)>,
     concurrency: NonZeroUsize,
-    retry_delays: &[Duration],
+    patience: &Patience,
     mut commands: UnboundedReceiver<Command>,
     progress: &mut Progress<'_>,
 ) -> Result<(), SyncError> {
     let cancel = progress.cancel;
     let events = progress.events.clone();
     let (paused_sender, paused) = watch::channel(false);
-    let mut waiting = VecDeque::from(files);
+    let mut queue = Queue {
+        waiting: files.into(),
+        ..Queue::default()
+    };
     // Wakes up each upload in progress, in case it waits for another attempt.
     let mut wakers: HashMap<PathBuf, Arc<Notify>> = HashMap::new();
-    let mut failed: HashMap<PathBuf, (MediaFile, Checksum)> = HashMap::new();
     // Holds the uploads in progress, which only move on while this is awaited. Dropping it ends them.
     let mut uploads = FuturesUnordered::new();
+    let mut outage = Outage {
+        client,
+        patience,
+        waker: Arc::default(),
+        wait: None,
+    };
     loop {
         while uploads.len() < concurrency.get()
+            && !outage.is_on()
             && !*paused.borrow()
             && !cancel.is_cancelled()
-            && let Some((file, checksum)) = waiting.pop_front()
+            && let Some((file, checksum)) = queue.waiting.pop_front()
         {
             let waker = Arc::new(Notify::new());
             wakers.insert(file.path.clone(), Arc::clone(&waker));
             let attempts = Attempts {
-                retry_delays,
+                retry_delays: patience.retry_delays,
                 waker,
                 paused: paused.clone(),
             };
             uploads.push(sync_file(client, file, checksum, attempts, &events));
         }
-        if uploads.is_empty() && waiting.is_empty() {
+        if uploads.is_empty() && queue.waiting.is_empty() {
             return Ok(());
         }
         let (file, checksum, outcome) = tokio::select! {
@@ -455,6 +554,15 @@ async fn upload_all(
                 progress.summary.is_cancelled = true;
                 return Ok(());
             }
+            // Nobody waits for the server during a pause.
+            result = outage.end(), if !*paused.borrow() => {
+                if let Err(source) = result {
+                    let uploaded = progress.summary.uploaded;
+                    return Err(SyncError::Lost { uploaded, source });
+                }
+                progress.report(SyncEvent::ServerBack).await;
+                continue;
+            }
             Some(command) = commands.recv() => {
                 match command {
                     Command::Pause => {
@@ -464,13 +572,18 @@ async fn upload_all(
                     Command::Resume => {
                         paused_sender.send_replace(false);
                         progress.recorder.resume();
+                        // The pause may have lasted longer than an outage can.
+                        if outage.is_on()
+                            && let Some((_, checksum)) = queue.waiting.front()
+                        {
+                            outage.begin(*checksum);
+                        }
                     }
+                    Command::TryServer => outage.ask_now(),
                     Command::Retry(path) => {
                         if let Some(waker) = wakers.get(&path) {
                             waker.notify_waiters();
-                        } else if let Some((file, checksum)) = failed.remove(&path) {
-                            let size = file.size;
-                            waiting.push_front((file, checksum));
+                        } else if let Some(size) = queue.requeue(&path) {
                             progress.report(SyncEvent::Requeued { path, size }).await;
                         }
                     }
@@ -479,31 +592,126 @@ async fn upload_all(
             }
         };
         wakers.remove(&file.path);
-        let path = file.path.clone();
         let event = match outcome {
             Outcome::Done(upload) => {
-                let Records { database, server } = &progress.records;
-                database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
-                match upload.status {
-                    UploadStatus::Created => SyncEvent::Uploaded { path },
-                    // Happens when the folder holds two copies of the same new file.
-                    UploadStatus::Duplicate => SyncEvent::Skipped {
-                        path,
-                        reason: SkipReason::AlreadyInImmich,
-                    },
-                }
+                record_upload(&progress.records, file.path, checksum, &upload)?
             }
-            Outcome::Failed(error) => {
-                failed.insert(path, (file, checksum));
-                SyncEvent::Failed { error }
-            }
-            Outcome::Lost(source) => {
+            Outcome::Failed(error) => queue.fail(file, checksum, error),
+            Outcome::Lost { source, .. } if !source.is_temporary() => {
                 let uploaded = progress.summary.uploaded;
                 return Err(SyncError::Lost { uploaded, source });
+            }
+            Outcome::Lost { error, source } => {
+                if !outage.is_on() {
+                    outage.begin(checksum);
+                    let reason = source;
+                    progress.report(SyncEvent::ServerLost { reason }).await;
+                }
+                queue.interrupt(file, checksum, error)
             }
         };
         progress.report(event).await;
         progress.recorder.save_if_due(&progress.records.database)?;
+    }
+}
+
+/// Saves that the server has this file now.
+fn record_upload(
+    records: &Records,
+    path: PathBuf,
+    checksum: Checksum,
+    upload: &Upload,
+) -> Result<SyncEvent, DatabaseError> {
+    let Records { database, server } = records;
+    database.record_upload(server, &checksum, &upload.asset_id, Timestamp::now())?;
+    Ok(match upload.status {
+        UploadStatus::Created => SyncEvent::Uploaded { path },
+        // Happens when the folder holds two copies of the same new file.
+        UploadStatus::Duplicate => SyncEvent::Skipped {
+            path,
+            reason: SkipReason::AlreadyInImmich,
+        },
+    })
+}
+
+/// The files that aren't being uploaded at the moment.
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<(MediaFile, Checksum)>,
+    failed: HashMap<PathBuf, (MediaFile, Checksum)>,
+    /// How often the server went away during the upload of a file.
+    interruptions: HashMap<PathBuf, usize>,
+}
+
+impl Queue {
+    fn fail(&mut self, file: MediaFile, checksum: Checksum, error: FileError) -> SyncEvent {
+        self.failed.insert(file.path.clone(), (file, checksum));
+        SyncEvent::Failed { error }
+    }
+
+    /// Puts back a file whose upload ended because the server went away, unless that happened too often.
+    fn interrupt(&mut self, file: MediaFile, checksum: Checksum, error: FileError) -> SyncEvent {
+        let path = file.path.clone();
+        let count = self.interruptions.entry(path.clone()).or_default();
+        *count += 1;
+        if *count >= MAX_INTERRUPTIONS {
+            return self.fail(file, checksum, error);
+        }
+        self.waiting.push_front((file, checksum));
+        SyncEvent::Interrupted { path }
+    }
+
+    /// Puts a file that failed first in line, and returns its size.
+    fn requeue(&mut self, path: &Path) -> Option<u64> {
+        let (file, checksum) = self.failed.remove(path)?;
+        self.interruptions.remove(path);
+        let size = file.size;
+        self.waiting.push_front((file, checksum));
+        Some(size)
+    }
+}
+
+/// Keeps track of whether the server can be reached during the uploads.
+struct Outage<'a> {
+    client: &'a Client,
+    patience: &'a Patience,
+    /// Ends the current wait early.
+    waker: Arc<Notify>,
+    /// Waits for the server while it can't be reached.
+    wait: Option<BoxFuture<'a, Result<(), ImmichError>>>,
+}
+
+impl Outage<'_> {
+    fn is_on(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    /// Starts to wait for the server, or starts again. It will be asked about this file, but any other would do.
+    fn begin(&mut self, checksum: Checksum) {
+        let (client, patience) = (self.client, self.patience);
+        let waker = Arc::clone(&self.waker);
+        let wait = async move {
+            wait_for_server(client, &[checksum], patience, &waker).await?;
+            Ok(())
+        };
+        self.wait = Some(wait.boxed());
+    }
+
+    fn ask_now(&self) {
+        // Otherwise the next outage would begin with it.
+        if self.is_on() {
+            self.waker.notify_one();
+        }
+    }
+
+    /// Waits until the outage is over, or has lasted too long. Never ends if there is none.
+    async fn end(&mut self) -> Result<(), ImmichError> {
+        let Some(wait) = &mut self.wait else {
+            return pending().await;
+        };
+        let result = wait.await;
+        self.wait = None;
+        result
     }
 }
 
@@ -540,7 +748,10 @@ impl Progress<'_> {
             | SyncEvent::Checked { .. }
             | SyncEvent::Uploading { .. }
             | SyncEvent::Sending { .. }
-            | SyncEvent::Retrying { .. } => {}
+            | SyncEvent::Retrying { .. }
+            | SyncEvent::Interrupted { .. }
+            | SyncEvent::ServerLost { .. }
+            | SyncEvent::ServerBack => {}
         }
         self.record(&event);
         // Fails only if nobody is listening any more, which is no reason to stop uploading.
@@ -686,7 +897,12 @@ enum Outcome {
     Done(Upload),
     Failed(FileError),
     /// The server can't be reached any more, so there is no point in going on to the next file.
-    Lost(ImmichError),
+    Lost {
+        /// What went wrong with this file.
+        error: FileError,
+        /// What the server's absence looks like.
+        source: ImmichError,
+    },
 }
 
 /// How to try again if an upload fails.
@@ -707,41 +923,35 @@ async fn sync_file(
     attempts: Attempts<'_>,
     events: &Sender<SyncEvent>,
 ) -> (MediaFile, Checksum, Outcome) {
-    let outcome = match upload_with_retries(client, &file, checksum, attempts, events).await {
-        Ok(upload) => Outcome::Done(upload),
-        Err(error) if error.is_temporary() => {
-            // Any request will do, to tell a problem with this file from one that every other file would have too.
-            match client.find_existing(&[checksum]).await {
-                Ok(_) => Outcome::Failed(error),
-                Err(source) => Outcome::Lost(source),
-            }
-        }
-        Err(error) => Outcome::Failed(error),
-    };
+    let outcome = upload_with_retries(client, &file, checksum, attempts, events).await;
     (file, checksum, outcome)
 }
 
-/// Uploads a file. If that fails for a reason that may pass, tries again a few times.
+/// Uploads a file. If that fails for a reason that may pass, tries again a few times, unless the server is gone.
 async fn upload_with_retries(
     client: &Client,
     file: &MediaFile,
     checksum: Checksum,
     mut attempts: Attempts<'_>,
     events: &Sender<SyncEvent>,
-) -> Result<Upload, FileError> {
+) -> Outcome {
     // Fails only if nobody is listening any more, which is no reason to stop uploading.
     let report = async |event| _ = events.send(event).await;
     let mut retry_delays = attempts.retry_delays.iter();
     loop {
         let (path, size) = (file.path.clone(), file.size);
         report(SyncEvent::Uploading { path, size }).await;
-        let result = upload(client, file, checksum, events).await;
-
-        let Some(&wait) = retry_delays.next() else {
-            return result;
+        let error = match upload(client, file, checksum, events).await {
+            Ok(upload) => return Outcome::Done(upload),
+            Err(error) if error.is_temporary() => error,
+            Err(error) => return Outcome::Failed(error),
         };
-        match result {
-            Err(FileError::Upload { path, source }) if source.is_temporary() => {
+        // Any request will do, to tell a problem with this file from one that every other file would have too.
+        if let Err(source) = client.find_existing(&[checksum]).await {
+            return Outcome::Lost { error, source };
+        }
+        match (error, retry_delays.next()) {
+            (FileError::Upload { path, source }, Some(&wait)) => {
                 let reason = source;
                 report(SyncEvent::Retrying { path, wait, reason }).await;
                 tokio::select! {
@@ -751,7 +961,7 @@ async fn upload_with_retries(
                 // Only fails if the sync is gone, and this with it.
                 let _ = attempts.paused.wait_for(|is_paused| !is_paused).await;
             }
-            result => return result,
+            (error, _) => return Outcome::Failed(error),
         }
     }
 }
@@ -845,6 +1055,24 @@ mod tests {
         }
     }
 
+    const SHORT: [Duration; 2] = [Duration::from_millis(1); 2];
+
+    /// Waits this long before each new attempt at an upload, and doesn't wait long for a server that is gone.
+    const fn patience(retry_delays: &'static [Duration]) -> Patience {
+        Patience {
+            retry_delays,
+            outage_delays: &SHORT,
+            longest_outage: Duration::from_millis(50),
+        }
+    }
+
+    /// Only asks a server that is gone again if told to.
+    const ON_REQUEST: Patience = Patience {
+        retry_delays: &[Duration::from_hours(1)],
+        outage_delays: &[Duration::from_hours(1)],
+        longest_outage: Duration::from_hours(1),
+    };
+
     /// Keeps the events in a fixed order.
     fn one_at_a_time(unlocated: Unlocated) -> Options {
         Options {
@@ -904,14 +1132,14 @@ mod tests {
         folder: &TempDir,
     ) -> (Result<Summary, SyncError>, Vec<String>) {
         let (sender, mut receiver) = mpsc::channel(100);
-        let result = sync_with_retry_delays(
+        let result = sync_with_patience(
             &client(&server.uri()),
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
             Controls::none(),
             sender,
-            &[Duration::from_millis(1); 2],
+            &patience(&SHORT),
         )
         .await;
         let mut events = Vec::new();
@@ -942,6 +1170,9 @@ mod tests {
             }
             SyncEvent::Sending { path, sent } => format!("sent {sent} of {}", name(path)),
             SyncEvent::Requeued { path, .. } => format!("requeued {}", name(path)),
+            SyncEvent::Interrupted { path } => format!("interrupted {}", name(path)),
+            SyncEvent::ServerLost { .. } => "server lost".to_owned(),
+            SyncEvent::ServerBack => "server back".to_owned(),
             SyncEvent::Uploaded { path } => format!("uploaded {}", name(path)),
             SyncEvent::Skipped { path, reason } => format!("skipped {}: {reason:?}", name(path)),
             SyncEvent::Failed {
@@ -1119,6 +1350,183 @@ mod tests {
         assert!(!events.contains(&"uploading c.jpg".to_owned()));
     }
 
+    /// Makes the fake server refuse this many requests to a path, as a proxy does while Immich isn't there.
+    async fn go_away(server: &MockServer, from: &str, requests: u64) {
+        Mock::given(path(from))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(requests)
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    const CHECK: &str = "/api/assets/bulk-upload-check";
+    const UPLOAD: &str = "/api/assets";
+
+    #[tokio::test]
+    async fn waits_for_the_server_before_the_uploads() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        go_away(&server, CHECK, 3).await;
+
+        let (summary, events) = run(&server, &folder).await;
+
+        assert_eq!(
+            events[2..],
+            [
+                "server lost",
+                "server back",
+                "1 to upload, 1 bytes",
+                "uploading a.jpg",
+                "uploaded a.jpg"
+            ]
+        );
+        assert_eq!(summary.uploaded, 1);
+    }
+
+    #[tokio::test]
+    async fn carries_on_with_the_uploads_once_the_server_is_back() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, ".jpg", uploaded_as("created")).await;
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut events = Vec::new();
+        let interrupt = async {
+            while let Some(event) = receiver.recv().await {
+                if matches!(event, SyncEvent::Checked { .. }) {
+                    go_away(&server, UPLOAD, 1).await;
+                    go_away(&server, CHECK, 3).await;
+                } else if matches!(event, SyncEvent::Sending { .. }) {
+                    continue;
+                }
+                events.push(describe(&event));
+            }
+        };
+        let client = client(&server.uri());
+        let options = one_at_a_time(Unlocated::Upload);
+        // Without new attempts, a failure that counted would be final.
+        let patience = patience(&[]);
+        let (result, ()) = tokio::join!(
+            sync_with_patience(
+                &client,
+                new_records(),
+                folder.path(),
+                &options,
+                Controls::none(),
+                sender,
+                &patience
+            ),
+            interrupt
+        );
+
+        let summary = result.unwrap();
+        assert_eq!((summary.uploaded, summary.failed), (2, 0));
+        assert_eq!(
+            events[5..],
+            [
+                "uploading a.jpg",
+                "server lost",
+                "interrupted a.jpg",
+                "server back",
+                "uploading a.jpg",
+                "uploaded a.jpg",
+                "uploading b.jpg",
+                "uploaded b.jpg"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_file_that_keeps_taking_the_server_down() {
+        let folder = folder_with(&[("a.jpg", "a"), ("b.jpg", "b")]);
+        let server = MockServer::start().await;
+        answer_upload(&server, "a.jpg", ResponseTemplate::new(502)).await;
+        answer_upload(&server, "b.jpg", uploaded_as("created")).await;
+        // Gone after each upload of the first file, and back when asked again.
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(path(CHECK))
+            .respond_with(move |_: &wiremock::Request| {
+                let number = requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if number % 2 == 1 {
+                    ResponseTemplate::new(502)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({ "results": [] }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let (summary, events) = run(&server, &folder).await;
+
+        assert_eq!((summary.uploaded, summary.failed), (1, 1));
+        let attempts = events.iter().filter(|event| *event == "uploading a.jpg");
+        assert_eq!(attempts.count(), MAX_INTERRUPTIONS);
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_if_the_server_refuses_the_key() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let (result, events) = try_run(&server, &folder).await;
+
+        assert!(matches!(
+            result,
+            Err(SyncError::Server(ImmichError::Unauthorised))
+        ));
+        assert!(!events.contains(&"server lost".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn asks_the_server_again_on_request() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let server = server_with(&[]).await;
+        answer_upload(&server, "a.jpg", uploaded_as("created")).await;
+        go_away(&server, CHECK, 1).await;
+
+        let (summary, _) = run_steered(&server, &folder, 1, |event| {
+            (event == "server lost").then_some(Command::TryServer)
+        })
+        .await;
+
+        assert_eq!(summary.uploaded, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_the_wait_for_the_server() {
+        let folder = folder_with(&[("a.jpg", "a")]);
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let cancel_on_loss = async {
+            while let Some(event) = receiver.recv().await {
+                if matches!(event, SyncEvent::ServerLost { .. }) {
+                    cancel.cancel();
+                }
+            }
+        };
+        let client = client("http://127.0.0.1:1");
+        let options = one_at_a_time(Unlocated::Upload);
+        let (result, ()) = tokio::join!(
+            sync_with_patience(
+                &client,
+                new_records(),
+                folder.path(),
+                &options,
+                cancelled_by(&cancel),
+                sender,
+                &ON_REQUEST
+            ),
+            cancel_on_loss
+        );
+        assert!(result.unwrap().is_cancelled);
+    }
+
     #[tokio::test]
     async fn records_what_happened_to_each_file() {
         let files = [
@@ -1134,14 +1542,14 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let database = state.path().join("state.db");
         let sync_once = async |server: &str| {
-            sync_with_retry_delays(
+            sync_with_patience(
                 &client(server),
                 records_at(&database),
                 folder.path(),
                 &one_at_a_time(Unlocated::Upload),
                 Controls::none(),
                 mpsc::channel(100).0,
-                &[],
+                &patience(&[]),
             )
             .await
         };
@@ -1186,16 +1594,15 @@ mod tests {
         };
         let client = client(&server.uri());
         let options = one_at_a_time(Unlocated::Upload);
-        let delays = [Duration::from_hours(1)];
         let (result, ()) = tokio::join!(
-            sync_with_retry_delays(
+            sync_with_patience(
                 &client,
                 new_records(),
                 folder.path(),
                 &options,
                 cancelled_by(&cancel),
                 sender,
-                &delays
+                &ON_REQUEST
             ),
             cancel_on_retry
         );
@@ -1339,13 +1746,14 @@ mod tests {
     async fn stops_if_the_server_is_unreachable() {
         let folder = folder_with(&[("a.jpg", "a")]);
         let (sender, _receiver) = mpsc::channel(100);
-        let result = sync(
+        let result = sync_with_patience(
             &client("http://127.0.0.1:1"),
             new_records(),
             folder.path(),
             &one_at_a_time(Unlocated::Upload),
             Controls::none(),
             sender,
+            &patience(&[]),
         )
         .await;
         assert!(matches!(
@@ -1511,17 +1919,16 @@ mod tests {
                 events.push(event);
             }
         };
-        let delays = [Duration::from_hours(1)];
         let client = client(&server.uri());
         let (result, ()) = tokio::join!(
-            sync_with_retry_delays(
+            sync_with_patience(
                 &client,
                 new_records(),
                 folder.path(),
                 &options,
                 controls,
                 sender,
-                &delays,
+                &ON_REQUEST,
             ),
             steer
         );

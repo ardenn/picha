@@ -110,6 +110,16 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                 ));
                 output.progress("Retrying");
             }
+            SyncEvent::ServerLost { reason } => {
+                output.line(format_args!(
+                    "Waiting for the server: {:#}",
+                    anyhow::Error::from(reason)
+                ));
+            }
+            SyncEvent::ServerBack => output.line(format_args!("The server is back")),
+            SyncEvent::Interrupted { path } => {
+                output.detail(format_args!("Interrupted {}", path.display()));
+            }
             // The second only happens on request.
             SyncEvent::Recorded { .. } | SyncEvent::Requeued { .. } => {}
             SyncEvent::Uploaded { path } => {

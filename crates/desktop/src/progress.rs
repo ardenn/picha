@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditEvent, Working},
     import::{self, FileReading, ImportEvent, Reading, ReadingPace, Step},
@@ -50,6 +51,8 @@ pub struct Progress {
     made: Option<f64>,
     /// Files that will be uploaded once more after a wait.
     pub waiting: Vec<Waiting>,
+    /// Set while an upload waits for a server that can't be reached.
+    pub outage: Option<Outage>,
     is_paused: bool,
     /// Whether an import only reads files that the user doesn't want. Those are then its results.
     pub is_declining: bool,
@@ -149,6 +152,14 @@ impl From<Working> for FileProgress {
     }
 }
 
+/// A time during which the server can't be reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outage {
+    pub reason: String,
+    /// The time of day it began.
+    pub since: String,
+}
+
 /// A file that waits for another attempt at uploading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiting {
@@ -204,7 +215,7 @@ impl Progress {
             SyncEvent::Found { files } => self.found(files, SYNC_CHECK_SHARE),
             SyncEvent::Hashing { path } => {
                 self.checked += 1;
-                self.status = format!("Checking {} of {}", self.checked, self.files);
+                self.status = self.checking();
                 self.file = name(&path);
             }
             SyncEvent::Checked { to_upload, .. } => {
@@ -214,7 +225,7 @@ impl Progress {
                 self.is_total_known = true;
             }
             // Counted by `transfer`.
-            SyncEvent::Sending { .. } => {}
+            SyncEvent::Sending { .. } | SyncEvent::Interrupted { .. } => {}
             SyncEvent::Uploading { path, .. } => {
                 self.file = name(&path);
             }
@@ -223,6 +234,16 @@ impl Progress {
                 reason: capitalised(&reason.to_string()),
                 until: Instant::now() + wait,
             }),
+            SyncEvent::ServerLost { reason } => {
+                self.outage = Some(Outage {
+                    reason: capitalised(&reason.to_string()),
+                    since: ZonedDateTime::now().strftime("%H:%M").to_string(),
+                });
+            }
+            SyncEvent::ServerBack => {
+                self.outage = None;
+                self.status = self.checking();
+            }
             SyncEvent::Requeued { path, .. } => self.remove_failure(&path),
             SyncEvent::Uploaded { .. } => {
                 self.succeeded += 1;
@@ -264,8 +285,16 @@ impl Progress {
         self.update_sync_status();
     }
 
-    /// Says what the uploads are doing, once they have started.
+    fn checking(&self) -> String {
+        format!("Checking {} of {}", self.checked, self.files)
+    }
+
+    /// Says what the uploads are doing, once they have started, or that the server is gone.
     fn update_sync_status(&mut self) {
+        if self.outage.is_some() && !self.is_paused {
+            "Waiting for the server…".clone_into(&mut self.status);
+            return;
+        }
         let Some(transfer) = &self.transfer else {
             return;
         };
@@ -531,6 +560,7 @@ fn ratio(done: u64, total: u64) -> f64 {
 fn attempted(event: &SyncEvent) -> Option<&Path> {
     match event {
         SyncEvent::Uploading { path, .. }
+        | SyncEvent::Interrupted { path }
         | SyncEvent::Uploaded { path }
         | SyncEvent::Skipped { path, .. } => Some(path),
         SyncEvent::Failed { error } => error.path(),
@@ -722,6 +752,32 @@ mod tests {
         assert!(progress.waiting.is_empty());
         assert_eq!(progress.status, "Uploading 1 of 2");
         assert_eq!(progress.sending().count(), 1);
+    }
+
+    #[test]
+    fn waits_for_a_server_that_is_gone() {
+        let mut progress = uploading();
+        progress.apply_sync(SyncEvent::ServerLost {
+            reason: ImmichError::Stalled,
+        });
+        progress.apply_sync(SyncEvent::Interrupted { path: path() });
+        assert_eq!(progress.status, "Waiting for the server…");
+        assert_eq!(progress.sending().count(), 0);
+
+        // It doesn't wait during a pause.
+        progress.set_paused(true);
+        assert_eq!(progress.status, "Paused");
+        progress.set_paused(false);
+        assert_eq!(progress.status, "Waiting for the server…");
+
+        progress.apply_sync(SyncEvent::ServerBack);
+        assert_eq!(progress.outage, None);
+        progress.apply_sync(SyncEvent::Uploading {
+            path: path(),
+            size: 100,
+        });
+        assert_eq!(progress.status, "Uploading 1 of 2");
+        assert!(progress.failures.is_empty());
     }
 
     #[test]
