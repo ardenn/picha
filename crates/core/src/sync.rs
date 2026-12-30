@@ -38,7 +38,7 @@ use crate::{
     scan::{MediaFile, ScanError, scan},
 };
 
-const RETRY_DELAYS: [Duration; 3] = [
+pub(crate) const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(4),
     Duration::from_secs(15),
@@ -1299,7 +1299,7 @@ mod tests {
 
         let (summary, events) = run(&server, &folder).await;
 
-        let retrying = "retrying a.jpg: the server refused the request (503 Service Unavailable): no reason given";
+        let retrying = "retrying a.jpg: Immich isn't ready. It may be starting";
         assert_eq!(
             events[3..],
             [
@@ -1758,7 +1758,7 @@ mod tests {
         .await;
         assert!(matches!(
             result,
-            Err(SyncError::Server(ImmichError::Network(_)))
+            Err(SyncError::Server(ImmichError::Unreachable))
         ));
     }
 

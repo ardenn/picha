@@ -11,6 +11,8 @@ use picha_core::{
 };
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
+use crate::progress::capitalised;
+
 pub struct ServerForm {
     name: String,
     address: String,
@@ -190,7 +192,9 @@ impl Component for ServerForm {
                 // Only fails if the window has been closed.
                 let _ = sender.output(Output::Connected(connection));
             }
-            CommandOutput::Checked(Err(error)) => self.error = format!("{error:#}"),
+            CommandOutput::Checked(Err(error)) => {
+                self.error = capitalised(&format!("{error:#}"));
+            }
         }
     }
 }

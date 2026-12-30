@@ -32,7 +32,7 @@ async fn identifies_the_test_user() {
 #[ignore = "needs the test server"]
 async fn rejects_a_wrong_key() {
     let error = client("wrong").current_user().await.unwrap_err();
-    assert_eq!(error.to_string(), "the server did not accept the API key");
+    assert_eq!(error.to_string(), "the server doesn't accept the API key");
 }
 
 #[tokio::test]

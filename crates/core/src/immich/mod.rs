@@ -37,6 +37,9 @@ const SEARCH_PAGE: u32 = 1000;
 /// How much of a file is read at a time during an upload: 64 KiB.
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
+/// How Immich begins the message about an API key that may not do something. The permission comes after it.
+const MISSING_PERMISSION: &str = "Missing required permission: ";
+
 /// A connection to one Immich server as one user. Cloning is cheap: clones share the same connections.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -281,10 +284,21 @@ async fn send(request: RequestBuilder) -> Result<Response, ImmichError> {
     if status == StatusCode::UNAUTHORIZED {
         return Err(ImmichError::Unauthorised);
     }
+    if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return Err(ImmichError::NotReady);
+    }
     let message = match response.json::<ErrorReply>().await {
         Ok(reply) => reply.message,
         Err(_) => "no reason given".to_owned(),
     };
+    if status == StatusCode::FORBIDDEN {
+        let permission = message.strip_prefix(MISSING_PERMISSION);
+        let permission = permission.map(str::to_owned);
+        return Err(ImmichError::Forbidden { permission });
+    }
     Err(ImmichError::Refused { status, message })
 }
 
@@ -611,14 +625,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passes_on_the_reason_for_a_refusal() {
+    async fn names_the_permission_that_is_missing() {
         let reply = json!({ "message": "Missing required permission: user.read" });
         let server = server_answering(ResponseTemplate::new(403).set_body_json(reply)).await;
         let error = client(&server.uri()).current_user().await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the server refused the request (403 Forbidden): Missing required permission: user.read"
+            "the API key isn't allowed to do this; it needs the permission user.read"
         );
+        assert!(!error.is_temporary());
+    }
+
+    #[tokio::test]
+    async fn passes_on_the_reason_for_a_refusal() {
+        let reply = json!({ "message": "No space left" });
+        let server = server_answering(ResponseTemplate::new(400).set_body_json(reply)).await;
+        let error = client(&server.uri()).current_user().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the server refused the request (400 Bad Request): No space left"
+        );
+    }
+
+    #[tokio::test]
+    async fn tells_a_proxy_without_immich() {
+        let server = server_answering(ResponseTemplate::new(502)).await;
+        let error = client(&server.uri()).current_user().await.unwrap_err();
+        assert!(matches!(error, ImmichError::NotReady));
+    }
+
+    #[tokio::test]
+    async fn tells_a_name_that_does_not_exist() {
+        // Reserved for names that never do.
+        let client = client("http://immich.invalid");
+        let error = client.current_user().await.unwrap_err();
+        assert!(matches!(error, ImmichError::UnknownHost), "{error:?}");
     }
 
     #[tokio::test]
@@ -626,7 +667,7 @@ mod tests {
         let page = ResponseTemplate::new(200).set_body_string("<html>Welcome</html>");
         let server = server_answering(page).await;
         let error = client(&server.uri()).current_user().await.unwrap_err();
-        assert!(matches!(error, ImmichError::UnexpectedReply(_)));
+        assert!(matches!(error, ImmichError::UnexpectedReply));
     }
 
     #[tokio::test]
@@ -647,7 +688,7 @@ mod tests {
             .current_user()
             .await
             .unwrap_err();
-        assert!(matches!(error, ImmichError::Network(_)));
+        assert!(matches!(error, ImmichError::Unreachable));
     }
 
     #[test]

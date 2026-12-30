@@ -20,7 +20,7 @@ use picha_core::{
 };
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, Sender, adw, gtk};
 
-use crate::{source_files::date, source_page::After};
+use crate::{progress::capitalised, source_files::date, source_page::After};
 
 /// How long to look before the dialog appears. Often there is nothing to ask by then.
 const PATIENCE: Duration = Duration::from_millis(700);
@@ -35,7 +35,7 @@ pub struct Compare {
     /// Whether the user asked for the comparison itself, and not for an import.
     is_asked_for: bool,
     window: adw::ApplicationWindow,
-    server: Option<ServerId>,
+    server: Option<(ServerId, Client)>,
     /// The files that it is about, if not all.
     only: Option<HashSet<PathBuf>>,
     state: State,
@@ -132,6 +132,8 @@ pub enum Input {
     CopyMatches(bool),
     ForPassedOver(Choice),
     ForNew(Choice),
+    /// Compare once more, after that failed.
+    TryAgain,
     Import,
 }
 
@@ -222,6 +224,16 @@ impl Component for Compare {
                         set_title: model.message().title,
                         #[watch]
                         set_description: Some(&model.message().text),
+
+                        #[wrap(Some)]
+                        set_child = &gtk::Button {
+                            set_label: "Try Again",
+                            set_halign: gtk::Align::Center,
+                            add_css_class: "pill",
+                            #[watch]
+                            set_visible: model.can_try_again(),
+                            connect_clicked => Input::TryAgain,
+                        },
                     },
 
                     // A scrolling page of `PreferencesGroup`s.
@@ -322,8 +334,8 @@ impl Component for Compare {
             after: init.after,
             is_asked_for: init.is_asked_for,
             window: init.window,
-            server: init.server.as_ref().map(|(id, _)| id.clone()),
-            only: init.only.clone(),
+            server: init.server,
+            only: init.only,
             state: State::Looking(0, 0),
             copies_matches: false,
             for_passed_over: Choice::LeaveOut,
@@ -338,19 +350,7 @@ impl Component for Compare {
                 CommandOutput::Waited
             });
         }
-        let folder = model.source.folder.clone();
-        let client = init.server.map(|(_, client)| client);
-        let with_known = model.is_asked_for;
-        let only = init.only;
-        sender.command(move |output, shutdown| {
-            shutdown
-                .register(async move {
-                    let result = look(client, folder, only, with_known, &output).await;
-                    // Only fails if the dialog is gone.
-                    let _ = output.send(CommandOutput::Compared(result));
-                })
-                .drop_on_shutdown()
-        });
+        model.start(&sender);
         ComponentParts { model, widgets }
     }
 
@@ -359,6 +359,10 @@ impl Component for Compare {
             Input::CopyMatches(copies_matches) => self.copies_matches = copies_matches,
             Input::ForPassedOver(choice) => self.for_passed_over = choice,
             Input::ForNew(choice) => self.for_new = choice,
+            Input::TryAgain => {
+                self.state = State::Looking(0, 0);
+                self.start(&sender);
+            }
             Input::Import => self.import(&sender, root),
         }
     }
@@ -378,7 +382,7 @@ impl Component for Compare {
             }
             CommandOutput::Read(done, all) => self.state = State::Looking(done, all),
             CommandOutput::Compared(Err(error)) => {
-                self.state = State::Failed(format!("{error:#}"));
+                self.state = State::Failed(capitalised(&format!("{error:#}")));
                 root.present(Some(&self.window));
             }
             CommandOutput::Compared(Ok(found)) => {
@@ -400,6 +404,27 @@ impl Component for Compare {
 }
 
 impl Compare {
+    /// Starts to look for the files in Immich.
+    fn start(&self, sender: &ComponentSender<Self>) {
+        let folder = self.source.folder.clone();
+        let client = self.server.as_ref().map(|(_, client)| client.clone());
+        let with_known = self.is_asked_for;
+        let only = self.only.clone();
+        sender.command(move |output, shutdown| {
+            shutdown
+                .register(async move {
+                    let result = look(client, folder, only, with_known, &output).await;
+                    // Only fails if the dialog is gone.
+                    let _ = output.send(CommandOutput::Compared(result));
+                })
+                .drop_on_shutdown()
+        });
+    }
+
+    fn can_try_again(&self) -> bool {
+        matches!(self.state, State::Failed(_)) && self.server.is_some()
+    }
+
     /// What was found, or nothing until then.
     fn found(&self) -> &Found {
         static NOTHING: Found = Found {
@@ -434,7 +459,10 @@ impl Compare {
         let asset_ids = matches.map(|one| (path(&one.file), one.asset_id.clone()));
         let copies = found.matches().filter(|_| self.copies_matches);
         let mut compared = Compared {
-            matches: self.server.clone().map(|id| (id, asset_ids.collect())),
+            matches: self
+                .server
+                .as_ref()
+                .map(|(id, _)| (id.clone(), asset_ids.collect())),
             copies: copies.map(path).collect(),
             only: self.only.clone(),
             ..Compared::default()

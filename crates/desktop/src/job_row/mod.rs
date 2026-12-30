@@ -136,7 +136,7 @@ impl Outcome {
     }
 
     fn failed(error: impl Into<anyhow::Error>) -> Self {
-        Self::Failed(format!("{:#}", error.into()))
+        Self::Failed(progress::capitalised(&format!("{:#}", error.into())))
     }
 }
 

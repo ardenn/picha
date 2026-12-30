@@ -3,19 +3,28 @@
 //! Immich only recognises a file with exactly the same contents, so not one that was changed before its upload, such as
 //! by adding a location. The name and the time that the camera gave it usually stay the same, so those are compared.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use jiff::{Timestamp, ToSpan, civil::DateTime, tz::Offset};
+use tokio::time::sleep;
 
 use crate::{
     immich::{Asset, Client, ImmichError},
     local_time::Recorded,
     scan::MediaFile,
+    sync::RETRY_DELAYS,
 };
 
 /// How many seconds two times can be apart. Some videos by a GoPro have two times that are a second apart, and Immich may
 /// go by the other one.
 const TOLERANCE: u64 = 2;
+
+/// How long to keep asking a server that can't be reached.
+const LONGEST_OUTAGE: Duration = Duration::from_secs(20);
 
 /// A file that is in Immich, probably with other contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +46,8 @@ pub struct Comparison {
     pub new: Vec<MediaFile>,
 }
 
-/// Looks up `files` in Immich, given what each records about when it was taken.
+/// Looks up `files` in Immich, given what each records about when it was taken. If the server can't be reached, tries
+/// again for about 20 seconds.
 ///
 /// # Errors
 ///
@@ -45,6 +55,14 @@ pub struct Comparison {
 pub async fn compare(
     client: &Client,
     files: Vec<(MediaFile, Recorded)>,
+) -> Result<Comparison, ImmichError> {
+    compare_with_retries(client, files, &RETRY_DELAYS).await
+}
+
+async fn compare_with_retries(
+    client: &Client,
+    files: Vec<(MediaFile, Recorded)>,
+    retry_delays: &[Duration],
 ) -> Result<Comparison, ImmichError> {
     let taken = || files.iter().filter_map(|(_, recorded)| recorded.taken);
     let (Some(first), Some(last)) = (taken().min(), taken().max()) else {
@@ -57,8 +75,21 @@ pub async fn compare(
     let (Ok(after), Ok(before)) = (utc(after), utc(before)) else {
         return Ok(sort(files, &[]));
     };
-    let assets = client.find_taken_between(after, before).await?;
-    Ok(sort(files, &assets))
+    let start = Instant::now();
+    let mut retry_delays = retry_delays.iter();
+    loop {
+        let error = match client.find_taken_between(after, before).await {
+            Ok(assets) => return Ok(sort(files, &assets)),
+            Err(error) => error,
+        };
+        match retry_delays.next() {
+            // Each attempt can take long as well, if nothing answers at all.
+            Some(delay) if error.is_temporary() && start.elapsed() < LONGEST_OUTAGE => {
+                sleep(*delay).await;
+            }
+            _ => return Err(error),
+        }
+    }
 }
 
 fn sort(files: Vec<(MediaFile, Recorded)>, assets: &[Asset]) -> Comparison {
@@ -124,6 +155,9 @@ fn is_same_time(recorded: &Recorded, asset: &Asset) -> bool {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
     use super::*;
     use crate::media::MediaKind;
 
@@ -153,6 +187,35 @@ mod tests {
 
     fn names(files: &[MediaFile]) -> Vec<String> {
         files.iter().map(|file| name(&file.path)).collect()
+    }
+
+    /// Compares one file, with two new attempts, against a server that fails this often at first.
+    async fn compare_after(failures: u64, status: u16) -> Result<Comparison, ImmichError> {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(status))
+            .up_to_n_times(failures)
+            .mount(&server)
+            .await;
+        let reply = json!({ "assets": { "items": [], "nextPage": null } });
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        let client = Client::new(&server.uri().parse().unwrap(), "key").unwrap();
+        let files = vec![file("a.jpg", "2026-10-11T09:00:00")];
+        compare_with_retries(&client, files, &[Duration::from_millis(1); 2]).await
+    }
+
+    #[tokio::test]
+    async fn asks_again_if_the_server_is_away_for_a_moment() {
+        let comparison = compare_after(2, 503).await.unwrap();
+        assert_eq!(comparison.new.len(), 1);
+        let error = compare_after(3, 503).await.unwrap_err();
+        assert!(matches!(error, ImmichError::NotReady));
+        // A key that isn't accepted won't be a moment later either.
+        let error = compare_after(1, 401).await.unwrap_err();
+        assert!(matches!(error, ImmichError::Unauthorised));
     }
 
     #[test]
