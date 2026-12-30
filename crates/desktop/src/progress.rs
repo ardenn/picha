@@ -119,6 +119,7 @@ impl From<FileReading> for FileProgress {
         Self {
             step: match file.step {
                 Step::Checking => "Checking",
+                Step::Noting => "Already in Immich",
                 Step::Copying => "Copying",
                 Step::CheckingCopy => "Checking the copy",
             },
@@ -386,6 +387,14 @@ impl Progress {
     /// How much of an import has been read. `None` for other jobs, and until it is known what has to be read.
     pub fn reading(&self) -> Option<Reading> {
         self.reading.latest()
+    }
+
+    /// Whether an import has nothing left to copy, and only reads files to recognise them later.
+    pub fn is_noting(&self) -> bool {
+        self.reading().is_some_and(|reading| {
+            let is_noting = |file: FileReading| file.step == Step::Noting;
+            reading.copied == reading.to_copy && reading.file.is_some_and(is_noting)
+        })
     }
 
     /// How far it is with the current file, for an import or a change to metadata.
@@ -883,5 +892,19 @@ mod tests {
         assert_eq!(progress.percent(), 25);
         let file = progress.file_progress().unwrap();
         assert_eq!((file.step, file.fraction), ("Checking", Some(0.5)));
+        assert!(!progress.is_noting());
+
+        progress.apply_import(ImportEvent::Reading(Reading {
+            file: Some(FileReading {
+                step: Step::Noting,
+                done: 100,
+                size: 200,
+            }),
+            done: 1900,
+            total: 2000,
+            copied: 1000,
+            to_copy: 1000,
+        }));
+        assert!(progress.is_noting());
     }
 }

@@ -69,6 +69,7 @@ fn show(output: &mut Output<impl Write, impl Write>, pace: &mut ReadingPace, eve
             if let Some(file) = reading.file {
                 let action = match file.step {
                     Step::Checking => "Checking",
+                    Step::Noting => "Noting",
                     Step::Copying => "Importing",
                     Step::CheckingCopy => "Checking the copy of",
                 };

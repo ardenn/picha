@@ -43,6 +43,8 @@ impl FileReading {
 pub enum Step {
     /// Reading a file to recognise it.
     Checking,
+    /// Reading a file that Immich has already, only to recognise it later.
+    Noting,
     Copying,
     /// Reading a copy back. This isn't part of the total, as the copy is on another disk, which can be far faster.
     CheckingCopy,
@@ -159,7 +161,9 @@ impl Tally {
     /// Returns what to report at `now`.
     pub fn report(&mut self, now: Instant) -> Reading {
         self.reported = Some(now);
-        let is_copy = self.file.is_some_and(|file| file.step != Step::Checking);
+        let is_copy = self
+            .file
+            .is_some_and(|file| matches!(file.step, Step::Copying | Step::CheckingCopy));
         let copied = self.copied + if is_copy { self.read } else { 0 };
         Reading {
             file: self.file,

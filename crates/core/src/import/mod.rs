@@ -577,7 +577,8 @@ fn keep_new(
         let saved = database.saved_checksum(source, &file)?;
         let checked = match saved {
             Some(checksum) => Ok(ControlFlow::Continue(checksum)),
-            None => check(&file, progress),
+            None if compared.leaves(&path) => check(&file, Step::Noting, progress),
+            None => check(&file, Step::Checking, progress),
         };
         let checksum = match checked {
             Ok(ControlFlow::Continue(checksum)) => checksum,
@@ -634,11 +635,12 @@ fn keep_new(
 /// Reads a file to work out its checksum. Breaks if it was cancelled before the end.
 fn check(
     file: &MediaFile,
+    step: Step,
     progress: &mut Progress<'_, impl FnMut(ImportEvent)>,
 ) -> io::Result<ControlFlow<(), Checksum>> {
     let result = fs::File::open(&file.path).and_then(|opened| {
         copy_and_hash(opened, io::sink(), |done| {
-            progress.read(Step::Checking, done, file.size)
+            progress.read(step, done, file.size)
         })
     });
     progress.tally.end_check(file.size);

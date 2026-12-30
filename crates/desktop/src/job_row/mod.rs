@@ -756,8 +756,14 @@ impl JobRow {
             .filter(|reading| reading.to_copy > 0);
         let copied = copied.map(|reading| {
             let [copied, total] = [reading.copied, reading.to_copy].map(glib::format_size);
-            format!("{copied} of {total} copied")
+            if self.progress.is_noting() {
+                format!("{copied} copied")
+            } else {
+                format!("{copied} of {total} copied")
+            }
         });
+        let noting = (self.is_active() && self.progress.is_noting())
+            .then(|| "Noting files already in Immich".to_owned());
         let uploaded = self.progress.transfer.as_ref().map(|transfer| {
             let (done, total) = (transfer.done(), transfer.total());
             if self.is_active() {
@@ -771,7 +777,7 @@ impl JobRow {
         });
         let skipped = self.progress.skipped();
         let skipped = (skipped > 0).then(|| format!("{skipped} skipped"));
-        let parts = [copied, uploaded, self.speed.clone(), skipped];
+        let parts = [copied, noting, uploaded, self.speed.clone(), skipped];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 
