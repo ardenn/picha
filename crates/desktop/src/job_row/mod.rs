@@ -10,6 +10,7 @@ use std::{
 use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
 use picha_core::{
+    database::DatabaseError,
     edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
     overlay::OverlayError,
@@ -22,7 +23,10 @@ use relm4::{
 use tracing::{info, warn};
 
 use self::files::{FailureRow, Retries, Retry, SendingRow, WaitingRow, file_icon};
-use crate::progress::{self, Progress};
+use crate::{
+    progress::{self, Progress},
+    report::Report,
+};
 
 /// Every row is a set of widgets that stays in memory, and a card that is pulled out can fail thousands of files.
 const MAX_FAILURE_ROWS: usize = 100;
@@ -90,6 +94,10 @@ pub struct JobRow {
     /// Sends `Input::Tick` every second while an import or upload is running.
     clock: Option<glib::SourceId>,
     started: Instant,
+    /// What the history says about the job, once it has ended.
+    report: Option<Report>,
+    /// Holds the rows of `report`.
+    left_out: adw::PreferencesGroup,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,7 +211,7 @@ impl Component for JobRow {
     type Init = Kind;
     type Input = Input;
     type Output = Output;
-    type CommandOutput = ();
+    type CommandOutput = Result<Option<Report>, DatabaseError>;
 
     view! {
         #[root]
@@ -224,8 +232,10 @@ impl Component for JobRow {
                     set_spacing: 10,
 
                     gtk::Image {
-                        set_icon_name: Some("dialog-warning-symbolic"),
-                        add_css_class: "error",
+                        #[watch]
+                        set_icon_name: Some(model.ending_icon()),
+                        #[watch]
+                        set_css_classes: if model.needs_attention() { &["error"] } else { &["dim-label"] },
                         #[watch]
                         set_visible: !model.is_active(),
                     },
@@ -457,6 +467,13 @@ impl Component for JobRow {
                             },
                         },
 
+                        #[local_ref]
+                        left_out -> adw::PreferencesGroup {
+                            set_title: "Left Alone",
+                            #[watch]
+                            set_visible: model.has_left_out(),
+                        },
+
                         gtk::Box {
                             set_spacing: 8,
                             set_halign: gtk::Align::End,
@@ -500,7 +517,7 @@ impl Component for JobRow {
                                 // Each file has a button of its own if it can be tried again by itself.
                                 set_label: if matches!(model.kind, Kind::Sync(_)) { "Retry All" } else { "Retry" },
                                 #[watch]
-                                set_visible: !model.is_active() && model.kind.can_repeat(),
+                                set_visible: model.can_repeat(),
                                 #[watch]
                                 set_sensitive: model.can_retry,
                                 connect_clicked[sender] => move |_| {
@@ -547,11 +564,14 @@ impl Component for JobRow {
             time_left: None,
             clock,
             started: Instant::now(),
+            report: None,
+            left_out: adw::PreferencesGroup::default(),
         };
         info!("{}", model.title());
         let failures = model.failures.widget();
         let sending = model.sending.widget();
         let waiting = model.waiting.widget();
+        let left_out = &model.left_out;
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -602,6 +622,9 @@ impl Component for JobRow {
                 self.state = State::Ended {
                     outcome,
                     at: ZonedDateTime::now().strftime("%H:%M").to_string(),
+                };
+                if let Some(job) = self.progress.job {
+                    sender.spawn_oneshot_command(move || Report::load(job));
                 }
             }
             Input::CanRetry(can_retry) => self.can_retry = can_retry,
@@ -627,6 +650,24 @@ impl Component for JobRow {
         }
         self.update_retries();
         self.update_view(widgets, sender);
+    }
+
+    fn update_cmd(
+        &mut self,
+        loaded: Self::CommandOutput,
+        _sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match loaded {
+            Ok(report) => {
+                for row in report.iter().flat_map(Report::rows) {
+                    self.left_out.add(&row);
+                }
+                self.report = report;
+            }
+            // The rest of the details is still right.
+            Err(error) => warn!("{:#}", anyhow::Error::from(error)),
+        }
     }
 
     /// Runs when the row is removed, which also has to take its dialog away.
@@ -668,6 +709,39 @@ impl JobRow {
         self.kind.title(self.is_active())
     }
 
+    /// Whether something went wrong that the user may want to do something about.
+    fn needs_attention(&self) -> bool {
+        self.error().is_some() || !self.progress.failures.is_empty()
+    }
+
+    fn ending_icon(&self) -> &'static str {
+        match &self.state {
+            _ if self.needs_attention() => "dialog-warning-symbolic",
+            State::Ended {
+                outcome: Outcome::Cancelled,
+                ..
+            } => "process-stop-symbolic",
+            _ => "object-select-symbolic",
+        }
+    }
+
+    /// Whether to offer to do the job again, as it didn't deal with every file.
+    fn can_repeat(&self) -> bool {
+        let is_complete = matches!(
+            self.state,
+            State::Ended {
+                outcome: Outcome::Completed,
+                ..
+            }
+        );
+        !self.is_active() && self.kind.can_repeat() && (!is_complete || self.needs_attention())
+    }
+
+    fn has_left_out(&self) -> bool {
+        let job = self.report.as_ref().map(|report| &report.job);
+        job.is_some_and(|job| job.left_out + job.known + job.not_reached > 0)
+    }
+
     fn short_status(&self) -> String {
         match &self.state {
             State::Running | State::Stopping
@@ -679,6 +753,13 @@ impl JobRow {
                 outcome: Outcome::Failed(_),
                 ..
             } => "Stopped".to_owned(),
+            State::Ended { outcome, .. } if !self.needs_attention() => {
+                let result = self.progress.outcome(self.kind.verb());
+                match outcome {
+                    Outcome::Cancelled => format!("Cancelled · {result}"),
+                    _ => result,
+                }
+            }
             _ => self.progress.done_of_total(),
         }
     }
@@ -750,6 +831,9 @@ impl JobRow {
 
     /// How much was copied, or is left to upload, how fast that goes, and how many files were skipped.
     fn numbers(&self) -> String {
+        if let Some(report) = &self.report {
+            return report.numbers();
+        }
         let copied = self
             .progress
             .reading()

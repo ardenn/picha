@@ -80,6 +80,11 @@ impl Recorder {
         }
     }
 
+    /// The ID of the job in the history. `None` if nothing is recorded.
+    pub fn job(&self) -> Option<i64> {
+        self.job
+    }
+
     /// Takes in a file that the job has to deal with.
     pub fn found(&mut self, path: &Path, size: u64) {
         let found = Found {

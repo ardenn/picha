@@ -50,6 +50,10 @@ const SENDING_INTERVAL: Duration = Duration::from_millis(100);
 /// Something that happened during a sync, for showing progress.
 #[derive(Debug)]
 pub enum SyncEvent {
+    /// The job was added to the history with this ID.
+    Recorded {
+        job: i64,
+    },
     /// The scan finished, having found this many files to consider.
     Found {
         files: usize,
@@ -299,6 +303,9 @@ async fn sync_with_retry_delays(
         summary: Summary::default(),
         recorder,
     };
+    if let Some(job) = progress.recorder.job() {
+        progress.report(SyncEvent::Recorded { job }).await;
+    }
     let result = check_and_upload(
         client,
         folder,
@@ -527,7 +534,8 @@ impl Progress<'_> {
             }
             SyncEvent::Failed { .. } => self.summary.failed += 1,
             SyncEvent::Requeued { .. } => self.summary.failed -= 1,
-            SyncEvent::Found { .. }
+            SyncEvent::Recorded { .. }
+            | SyncEvent::Found { .. }
             | SyncEvent::Hashing { .. }
             | SyncEvent::Checked { .. }
             | SyncEvent::Uploading { .. }
@@ -907,8 +915,11 @@ mod tests {
         .await;
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
-            // How many of these there are depends on the speed of the computer.
-            if !matches!(event, SyncEvent::Sending { .. }) {
+            // How many `Sending` there are depends on the speed of the computer.
+            if !matches!(
+                event,
+                SyncEvent::Sending { .. } | SyncEvent::Recorded { .. }
+            ) {
                 events.push(describe(&event));
             }
         }
@@ -918,6 +929,7 @@ mod tests {
     fn describe(event: &SyncEvent) -> String {
         let name = |path: &Path| path.file_name().unwrap().display().to_string();
         match event {
+            SyncEvent::Recorded { job } => format!("recorded as {job}"),
             SyncEvent::Found { files } => format!("found {files}"),
             SyncEvent::Checked { to_upload, bytes } => {
                 format!("{to_upload} to upload, {bytes} bytes")

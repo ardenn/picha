@@ -32,6 +32,10 @@ pub use tally::{FileReading, Reading, ReadingPace, Step};
 /// Something that happened during an import, for showing progress.
 #[derive(Debug)]
 pub enum ImportEvent {
+    /// The job was added to the history with this ID.
+    Recorded {
+        job: i64,
+    },
     /// The scan finished, having found this many files. Each one ends up imported, skipped or failed.
     Found {
         files: usize,
@@ -295,6 +299,9 @@ fn run(
         tally: Tally::default(),
         recorder,
     };
+    if let Some(job) = progress.recorder.job() {
+        progress.report(ImportEvent::Recorded { job });
+    }
     let result = import_sets(mode, database, &source, import_folder, now, &mut progress);
     let result = result.map(|()| progress.summary);
     progress
@@ -456,7 +463,8 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             }
             ImportEvent::Skipped { .. } => self.summary.skipped += 1,
             ImportEvent::Failed { .. } => self.summary.failed += 1,
-            ImportEvent::Found { .. }
+            ImportEvent::Recorded { .. }
+            | ImportEvent::Found { .. }
             | ImportEvent::Remaining { .. }
             | ImportEvent::Hashing { .. }
             | ImportEvent::Importing { .. }
@@ -758,7 +766,10 @@ mod tests {
                 &now,
                 &CancellationToken::new(),
                 |event| {
-                    if !matches!(event, ImportEvent::Reading(_)) {
+                    if !matches!(
+                        event,
+                        ImportEvent::Reading(_) | ImportEvent::Recorded { .. }
+                    ) {
                         events.push(self.describe(&event));
                     }
                 },
@@ -773,6 +784,7 @@ mod tests {
                 path.to_str().unwrap().to_owned()
             };
             match event {
+                ImportEvent::Recorded { job } => format!("recorded as {job}"),
                 ImportEvent::Found { files } => format!("found {files}"),
                 ImportEvent::Remaining { files } => format!("{files} remaining"),
                 ImportEvent::Hashing { path } => format!("hashing {}", name(path)),

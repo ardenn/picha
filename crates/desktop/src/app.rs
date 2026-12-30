@@ -221,6 +221,30 @@ struct JobEntry {
     row: Controller<JobRow>,
     /// What the row was last told.
     can_retry: bool,
+    /// What to do with the row, once the job has ended.
+    afterwards: Option<Afterwards>,
+}
+
+/// What happens to the row of a job that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Afterwards {
+    /// There is nothing to say about it.
+    Remove,
+    KeepUntilNext,
+    /// The next job is an upload of what was imported, so it stays until that has ended too.
+    KeepForUpload,
+    /// Something in it needs attention.
+    KeepUntilDismissed,
+}
+
+impl Afterwards {
+    fn keep(has_failures: bool) -> Self {
+        if has_failures {
+            Self::KeepUntilDismissed
+        } else {
+            Self::KeepUntilNext
+        }
+    }
 }
 
 /// Whether the welcome screen still has to ask for a source, once there is a server.
@@ -963,7 +987,7 @@ impl Component for App {
             CommandOutput::Sources(Err(error)) => self.show_sources_error(error),
             CommandOutput::NeedsFirstSource => self.first_source = FirstSource::Needed,
             CommandOutput::NothingToSync => {
-                self.end_job(Outcome::Completed, false);
+                self.end_job(Outcome::Completed, Afterwards::Remove);
                 toast::show("Nothing has been imported yet");
             }
             CommandOutput::ImportEvent(event) => self.follow_import(event),
@@ -1010,7 +1034,7 @@ impl Component for App {
                     toast::show(format!("Saved {}", progress::name(&copy)));
                 }
                 let has_failed = !matches!(result, Ok(()) | Err(OverlayError::Cancelled));
-                self.end_job(Outcome::from(result), has_failed);
+                self.end_job(Outcome::from(result), Afterwards::keep(has_failed));
             }
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
             CommandOutput::EditEnded {
@@ -1443,6 +1467,7 @@ impl App {
 
     /// Records what is running, and adds a row for it.
     fn start_job(&mut self, job: Job, kind: job_row::Kind, sender: &ComponentSender<Self>) {
+        self.remove_jobs(|entry| entry.afterwards == Some(Afterwards::KeepUntilNext));
         let id = self.next_job;
         self.next_job += 1;
         let row = JobRow::builder()
@@ -1456,6 +1481,7 @@ impl App {
             job: job.clone(),
             row,
             can_retry: false,
+            afterwards: None,
         });
         self.set_job(Some(job));
         self.cancel = CancellationToken::new();
@@ -1584,7 +1610,12 @@ impl App {
                 toast::show(text);
             }
         }
-        self.end_job(outcome, has_failures);
+        let afterwards = if uploads_next {
+            Afterwards::KeepForUpload
+        } else {
+            Afterwards::keep(has_failures)
+        };
+        self.end_job(outcome, afterwards);
         if uploads_next {
             self.library.emit(library::Input::UploadWhenLocated);
         }
@@ -1604,7 +1635,7 @@ impl App {
         {
             toast::show(upload_message(summary));
         }
-        self.end_job(Outcome::from(result), has_failures);
+        self.end_job(Outcome::from(result), Afterwards::keep(has_failures));
     }
 
     fn edit_ended(
@@ -1630,11 +1661,11 @@ impl App {
                 _ => toast::show(text),
             }
         }
-        self.end_job(Outcome::from(result), has_failures);
+        self.end_job(Outcome::from(result), Afterwards::keep(has_failures));
     }
 
-    /// Keeps the row of the job that was running only if something in it needs attention.
-    fn end_job(&mut self, outcome: Outcome, has_failures: bool) {
+    /// Ends the job that was running. Its row stays, along with its details.
+    fn end_job(&mut self, outcome: Outcome, afterwards: Afterwards) {
         let is_cancelled = outcome == Outcome::Cancelled;
         self.tell_running_job(job_row::Input::Ended(outcome));
         self.set_job(None);
@@ -1644,12 +1675,19 @@ impl App {
         let (id, job) = (ended.id, ended.job.clone());
         self.remove_jobs(|entry| {
             if entry.id == id {
-                !has_failures
+                afterwards == Afterwards::Remove
             } else {
                 // The new one went over the same files again, unless it was cancelled.
                 job.covers(&entry.job) && !is_cancelled
             }
         });
+        for entry in &mut self.jobs {
+            if entry.id == id {
+                entry.afterwards = Some(afterwards);
+            } else if entry.afterwards == Some(Afterwards::KeepForUpload) {
+                entry.afterwards = Some(Afterwards::KeepUntilNext);
+            }
+        }
     }
 
     fn remove_jobs(&mut self, should_remove: impl Fn(&JobEntry) -> bool) {

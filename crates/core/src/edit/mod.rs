@@ -51,6 +51,10 @@ pub struct PlannedEdit {
 /// Something that happened while changing files, for showing progress.
 #[derive(Debug)]
 pub enum EditEvent {
+    /// The job was added to the history with this ID.
+    Recorded {
+        job: i64,
+    },
     /// How many files there are to change. Each one ends up written or failed.
     Found {
         files: usize,
@@ -396,6 +400,10 @@ async fn run(
     let mut recorder = Recorder::start(&database, kind, description, import_folder, Some(batch))?;
     for rewrite in &rewrites {
         recorder.found(&rewrite.path, rewrite.size);
+    }
+    if let Some(job) = recorder.job() {
+        // Fails only if nobody is listening any more, which is no reason to stop.
+        let _ = events.send(EditEvent::Recorded { job }).await;
     }
     let mut writer = Writer {
         exiftool,

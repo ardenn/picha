@@ -193,17 +193,31 @@ impl Database {
     ///
     /// Returns an error if the database can't be read.
     pub fn jobs(&self, limit: u32) -> Result<Vec<Job>, DatabaseError> {
-        let mut statement = self.connection.prepare(
+        self.select_jobs("ORDER BY id DESC LIMIT ?1", limit.into())
+    }
+
+    /// Returns the job with this ID, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn job(&self, id: i64) -> Result<Option<Job>, DatabaseError> {
+        Ok(self.select_jobs("WHERE id = ?1", id)?.pop())
+    }
+
+    /// Returns the jobs that `which` selects, a piece of SQL with one parameter, newest first.
+    fn select_jobs(&self, which: &str, parameter: i64) -> Result<Vec<Job>, DatabaseError> {
+        let mut statement = self.connection.prepare(&format!(
             "SELECT jobs.*,
                count(*) FILTER (WHERE result = 'done') AS done,
                coalesce(sum(size) FILTER (WHERE result = 'done'), 0) AS bytes,
                count(*) FILTER (WHERE result = 'left_out') AS left_out,
                count(*) FILTER (WHERE result = 'failed') AS failed
-             FROM (SELECT * FROM jobs ORDER BY id DESC LIMIT ?1) AS jobs
+             FROM (SELECT * FROM jobs {which}) AS jobs
              LEFT JOIN job_files ON job_files.job = jobs.id
              GROUP BY jobs.id ORDER BY jobs.id DESC",
-        )?;
-        let jobs = statement.query_map([limit], read_job)?;
+        ))?;
+        let jobs = statement.query_map([parameter], read_job)?;
         Ok(jobs.collect::<Result<_, _>>()?)
     }
 
@@ -413,5 +427,7 @@ mod tests {
         let names: Vec<_> = jobs.iter().map(|job| job.name.as_str()).collect();
         assert_eq!(names, ["c", "b"]);
         assert_eq!((jobs[0].outcome, jobs[0].done), (None, 0));
+        assert_eq!(database.job(jobs[1].id).unwrap().unwrap().name, "b");
+        assert_eq!(database.job(100).unwrap(), None);
     }
 }

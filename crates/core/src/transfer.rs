@@ -74,7 +74,10 @@ impl Transfer {
             SyncEvent::Requeued { size, .. } => {
                 self.finished = self.finished.saturating_sub(*size);
             }
-            SyncEvent::Found { .. } | SyncEvent::Hashing { .. } | SyncEvent::Retrying { .. } => {}
+            SyncEvent::Recorded { .. }
+            | SyncEvent::Found { .. }
+            | SyncEvent::Hashing { .. }
+            | SyncEvent::Retrying { .. } => {}
         }
     }
 

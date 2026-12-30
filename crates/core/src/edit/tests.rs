@@ -93,7 +93,7 @@ impl Fixture {
         .unwrap();
         let mut events = Vec::new();
         while let Some(event) = receiver.recv().await {
-            if !matches!(event, EditEvent::Working(_)) {
+            if !matches!(event, EditEvent::Working(_) | EditEvent::Recorded { .. }) {
                 events.push(event);
             }
         }

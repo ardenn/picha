@@ -51,6 +51,8 @@ pub struct Progress {
     /// Files that will be uploaded once more after a wait.
     pub waiting: Vec<Waiting>,
     is_paused: bool,
+    /// Its ID in the history, once it is there. An export of a video isn't recorded.
+    pub job: Option<i64>,
     pub status: String,
     /// The name of the file the job is busy with.
     pub file: String,
@@ -195,6 +197,7 @@ impl Progress {
             self.waiting.retain(|waiting| waiting.path != path);
         }
         match event {
+            SyncEvent::Recorded { job } => self.job = Some(job),
             SyncEvent::Found { files } => self.found(files, SYNC_CHECK_SHARE),
             SyncEvent::Hashing { path } => {
                 self.checked += 1;
@@ -317,6 +320,7 @@ impl Progress {
 
     pub fn apply_import(&mut self, event: ImportEvent) {
         match event {
+            ImportEvent::Recorded { job } => self.job = Some(job),
             // Both checking and copying are counted by `reading`.
             ImportEvent::Found { files } => self.found(files, 0.0),
             ImportEvent::Remaining { files } => {
@@ -347,6 +351,7 @@ impl Progress {
 
     pub fn apply_edit(&mut self, event: EditEvent) {
         match event {
+            EditEvent::Recorded { job } => self.job = Some(job),
             // Nothing is checked first.
             EditEvent::Found { files } => self.found(files, 0.0),
             EditEvent::Writing { path } => {
