@@ -44,8 +44,10 @@ pub enum LeftOut {
     Deleted,
     /// Another program changed it after its upload.
     Changed,
-    /// The user had left it out of Immich before importing it.
+    /// The user had probably left it out of Immich before importing it.
     PassedOver,
+    /// The user left it out by hand.
+    ByUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +305,7 @@ const LEFT_OUT: Names<LeftOut> = &[
     (LeftOut::Deleted, "deleted"),
     (LeftOut::Changed, "changed"),
     (LeftOut::PassedOver, "passed_over"),
+    (LeftOut::ByUser, "by_user"),
 ];
 
 fn name_of<T: Copy + PartialEq>(names: Names<T>, value: T) -> &'static str {

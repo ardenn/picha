@@ -387,22 +387,27 @@ async fn a_changed_file_stays_deleted_from_the_server() {
 
 #[tokio::test]
 async fn a_changed_file_stays_passed_over() {
-    let fixture = Fixture::new(&["a.jpg"]);
-    let old = hash_file(&fixture.files()[0].path).unwrap();
+    let fixture = Fixture::new(&["a.jpg", "b.jpg"]);
     let database = fixture.database();
-    database.record_passed_over(&old).unwrap();
+    let before = fixture.files();
+    let [a, b] = [0, 1].map(|index| hash_file(&before[index].path).unwrap());
+    database.record_passed_over(&a).unwrap();
+    database.leave_out(&b).unwrap();
 
     let planned = fixture.plan(FORWARD).await;
     let (summary, _) = fixture.apply(planned).await;
-    assert_eq!(summary.changed, 1);
+    assert_eq!(summary.changed, 2);
 
-    let file = &fixture.files()[0];
-    let new = hash_file(&file.path).unwrap();
-    assert_ne!(new, old);
-    let folder = file.path.parent().unwrap();
     let server = "work".parse().unwrap();
-    let withheld = database.withheld(&server, folder, file, &new).unwrap();
-    assert_eq!(withheld, Some(Withheld::PassedOver));
+    let withheld = |index: usize| {
+        let file = &fixture.files()[index];
+        let new = hash_file(&file.path).unwrap();
+        assert!(new != a && new != b);
+        let folder = file.path.parent().unwrap();
+        database.withheld(&server, folder, file, &new).unwrap()
+    };
+    assert_eq!(withheld(0), Some(Withheld::PassedOver));
+    assert_eq!(withheld(1), Some(Withheld::ByUser));
 }
 
 #[tokio::test]

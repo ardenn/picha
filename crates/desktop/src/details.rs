@@ -87,8 +87,10 @@ pub struct Locked {
     pub withheld: Option<Withheld>,
     /// How many of them are matched with another version in Immich.
     pub matched: usize,
-    /// How many of them were passed over before they were imported.
-    pub passed_over: usize,
+    /// How many of them are left out of uploads, by the user or because they were probably passed over before.
+    pub left_out: usize,
+    /// How many of them could be left out.
+    pub can_leave_out: usize,
     /// Whether a job is running.
     pub is_busy: bool,
     /// Whether all of them were saved from videos, and so can be moved to the trash.
@@ -139,6 +141,8 @@ pub enum Output {
     Upload,
     /// What the selected files were matched with in Immich are other photos.
     RejectMatch,
+    /// Don't upload the selected files with the rest.
+    LeaveOut,
     /// Upload the selected files with the rest from now on.
     IncludeInUploads,
     /// Move the selected files to the trash.
@@ -334,11 +338,24 @@ impl Component for Details {
                 },
 
                 gtk::Button {
+                    set_label: "Leave Out of Uploads",
+                    set_tooltip_text: Some("Keep it here, but don’t upload it with the rest"),
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.locked.can_leave_out > 0,
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::LeaveOut);
+                    },
+                },
+
+                gtk::Button {
                     set_label: "Include in Uploads",
                     set_tooltip_text: Some("Upload with the rest from now on"),
                     set_halign: gtk::Align::Start,
                     #[watch]
-                    set_visible: model.locked.passed_over > 0,
+                    set_visible: model.locked.left_out > 0,
                     #[watch]
                     set_sensitive: !model.locked.is_busy,
                     connect_clicked[sender] => move |_| {
@@ -566,7 +583,7 @@ impl Details {
         match self.locked.withheld {
             Some(Withheld::Deleted) => format!("Upload {files} Again"),
             Some(Withheld::Changed) => format!("Upload {files} as a Second Copy"),
-            Some(Withheld::PassedOver) | None => format!("Upload {files}"),
+            Some(Withheld::PassedOver | Withheld::ByUser) | None => format!("Upload {files}"),
         }
     }
 

@@ -526,7 +526,7 @@ impl Progress<'_> {
                     SkipReason::NoLocation => self.summary.held_back += 1,
                     SkipReason::Withheld(Withheld::Deleted) => self.summary.deleted += 1,
                     SkipReason::Withheld(Withheld::Changed) => self.summary.changed += 1,
-                    SkipReason::Withheld(Withheld::PassedOver)
+                    SkipReason::Withheld(Withheld::PassedOver | Withheld::ByUser)
                     | SkipReason::AlreadyInImmich
                     | SkipReason::Matched
                     | SkipReason::Sidecar => {}
@@ -561,6 +561,7 @@ impl Progress<'_> {
                     SkipReason::Withheld(Withheld::Deleted) => LeftOut::Deleted,
                     SkipReason::Withheld(Withheld::Changed) => LeftOut::Changed,
                     SkipReason::Withheld(Withheld::PassedOver) => LeftOut::PassedOver,
+                    SkipReason::Withheld(Withheld::ByUser) => LeftOut::ByUser,
                 };
                 (path, FileResult::LeftOut(reason))
             }
@@ -1324,9 +1325,12 @@ mod tests {
         database.record_match(&server, &matched, "1").unwrap();
         database.record_passed_over(&passed).unwrap();
         assert_eq!(run().await, 1);
+        database.include(&passed).unwrap();
+        database.leave_out(&passed).unwrap();
+        assert_eq!(run().await, 0);
 
         database.reject_match(&matched).unwrap();
-        database.forget_passed_over(&passed).unwrap();
+        database.include(&passed).unwrap();
         // This server has nothing, so the new photo counts as deleted there.
         assert_eq!(run().await, 2);
     }

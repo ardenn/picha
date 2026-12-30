@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
+use anyhow::Context;
 use picha_core::{
     database::{Database, DatabaseError, Source},
-    hash::Checksum,
+    hash::{Checksum, hash_file},
     scan::MediaFile,
     source,
 };
@@ -109,6 +110,24 @@ pub fn override_records(
         if let Some(checksum) = database.saved_checksum(folder, file)? {
             change(&database, &checksum)?;
         }
+    }
+    Ok(())
+}
+
+/// Remembers that these files, which are in `folder`, aren't to be uploaded with the rest. One that was never read is read
+/// now, as that is how it is recognised later.
+pub fn leave_out(folder: &Path, files: &[MediaFile]) -> anyhow::Result<()> {
+    let database = Database::open_default()?;
+    for file in files {
+        let checksum = if let Some(checksum) = database.saved_checksum(folder, file)? {
+            checksum
+        } else {
+            let checksum = hash_file(&file.path)
+                .with_context(|| format!("could not read {}", file.path.display()))?;
+            database.save_checksum(folder, file, &checksum)?;
+            checksum
+        };
+        database.leave_out(&checksum)?;
     }
     Ok(())
 }

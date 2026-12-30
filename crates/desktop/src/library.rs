@@ -151,6 +151,8 @@ pub enum Input {
     UploadSelected,
     /// What the selected files were matched with in Immich are other photos.
     RejectMatches,
+    /// Don't upload the selected files with the rest.
+    LeaveOut,
     /// Upload the selected files with the rest from now on.
     IncludeInUploads,
     /// Upload what is new once the folder has been read, or ask for a review if that includes photos without a location.
@@ -224,7 +226,7 @@ pub enum CommandOutput {
     /// All files that say when they were taken have been read.
     AllTimed,
     /// The records about some files were changed, or not.
-    Overridden(Result<(), DatabaseError>),
+    Overridden(anyhow::Result<()>),
     /// There are no more photos to look at for now.
     Located(Result<(), LocationError>),
 }
@@ -508,6 +510,7 @@ impl Component for Library {
                 details::Output::ViewMap => Input::ViewMap,
                 details::Output::Upload => Input::UploadSelected,
                 details::Output::RejectMatch => Input::RejectMatches,
+                details::Output::LeaveOut => Input::LeaveOut,
                 details::Output::IncludeInUploads => Input::IncludeInUploads,
                 details::Output::Trash => Input::Trash,
             });
@@ -624,8 +627,9 @@ impl Component for Library {
             }
             Input::UploadSelected => self.upload_selected(&sender, root),
             Input::RejectMatches => self.override_selected(Database::reject_match, &sender),
+            Input::LeaveOut => self.leave_out(&sender),
             Input::IncludeInUploads => {
-                self.override_selected(Database::forget_passed_over, &sender);
+                self.override_selected(Database::include, &sender);
             }
             Input::UploadWhenLocated => self.after_locating = After::Upload,
             // Some may not have been looked at yet, and the sync then holds back those without a location.
@@ -913,6 +917,32 @@ impl Library {
         let files = self.shown.clone();
         sender.spawn_oneshot_command(move || {
             let result = sources::override_records(&folder, &files, change);
+            CommandOutput::Overridden(result.map_err(Into::into))
+        });
+    }
+
+    /// The selected files that are neither uploaded nor left out.
+    fn selected_new(&self) -> impl Iterator<Item = &MediaFile> {
+        let selected: HashSet<&PathBuf> = self.shown.iter().map(|file| &file.path).collect();
+        let new = self
+            .files
+            .iter()
+            .filter(|(_, marks)| !marks.is_done.value() && !marks.is_withheld());
+        new.map(|(file, _)| file)
+            .filter(move |file| selected.contains(&file.path))
+    }
+
+    /// Leaves the selected files out of uploads from now on.
+    fn leave_out(&self, sender: &ComponentSender<Self>) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let files: Vec<_> = self.selected_new().cloned().collect();
+        sender.spawn_oneshot_command(move || {
+            let result = sources::leave_out(&folder, &files);
+            if result.is_ok() {
+                toast::show(format!("{} left out of uploads", items(files.len())));
+            }
             CommandOutput::Overridden(result)
         });
     }
@@ -1017,7 +1047,10 @@ impl Library {
             let files = self.files.iter();
             files.filter_map(|(file, marks)| selected.contains(&file.path).then_some(marks))
         };
-        let is_passed_over = |marks: &&Marks| marks.reason.get() == Some(Withheld::PassedOver);
+        let is_left_out = |marks: &&Marks| {
+            let reason = marks.reason.get();
+            matches!(reason, Some(Withheld::PassedOver | Withheld::ByUser))
+        };
         let to_upload = self.selected_to_upload();
         let first_reason = to_upload.first().and_then(|(_, marks)| marks.reason.get());
         let is_same = to_upload
@@ -1028,7 +1061,12 @@ impl Library {
             can_upload: if self.can_sync { to_upload.len() } else { 0 },
             withheld: first_reason.filter(|_| is_same),
             matched: marks().filter(|marks| marks.is_matched.value()).count(),
-            passed_over: marks().filter(is_passed_over).count(),
+            left_out: marks().filter(is_left_out).count(),
+            // Without a server, there are no uploads to leave it out of.
+            can_leave_out: self
+                .server
+                .as_ref()
+                .map_or(0, |_| self.selected_new().count()),
             is_busy: self.activity != Activity::Idle,
             are_frames: self.are_frames_selected(),
         }));

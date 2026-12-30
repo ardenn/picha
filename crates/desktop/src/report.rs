@@ -242,6 +242,7 @@ fn words(reason: LeftOut) -> (&'static str, &'static str) {
             "Changed After Upload",
             "Immich would keep both versions, so they weren't uploaded again",
         ),
+        LeftOut::ByUser => ("Left Out by You", "Only uploaded if you choose them"),
         LeftOut::PassedOver => (
             "Passed Over",
             "You had left them out of Immich before importing them",

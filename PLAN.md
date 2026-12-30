@@ -132,6 +132,7 @@ card. Cards are mixed: old photos stay on them, and not every photo was worth up
   wouldn't reach Immich.
 - A file that isn't in Immich, although one taken at the same time or later is, was probably passed over on purpose. It
   is imported, but left out of uploads (`passed_over`), unless a switch in the dialog is turned off.
+- The user can leave out files too, which `passed_over` records with `by_user`, so that the library can say who did.
 - The library has a filter for all that is left out, which says why under each file. Each group has its own way out, for
   one file or all that are selected:
 

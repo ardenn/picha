@@ -17,7 +17,12 @@ use crate::{
 /// The name of the group of actions, which starts the names that the menu's items give.
 pub const GROUP: &str = "filter";
 
-const REASONS: [Withheld; 3] = [Withheld::PassedOver, Withheld::Deleted, Withheld::Changed];
+const REASONS: [Withheld; 4] = [
+    Withheld::ByUser,
+    Withheld::PassedOver,
+    Withheld::Deleted,
+    Withheld::Changed,
+];
 
 #[derive(Debug)]
 pub struct FilterMenu {
@@ -142,6 +147,7 @@ fn part_title(part: Filter) -> &'static str {
     match part {
         Filter::NoLocation => "No Location",
         Filter::Matched => "Matched",
+        Filter::Withheld(Withheld::ByUser) => "Left Out by You",
         Filter::Withheld(Withheld::PassedOver) => "Passed Over",
         Filter::Withheld(Withheld::Deleted) => "Deleted from Immich",
         Filter::Withheld(Withheld::Changed) => "Changed after Upload",

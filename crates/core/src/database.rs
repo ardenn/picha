@@ -39,6 +39,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/6-deleted-uploads.sql")),
     M::up(include_str!("migrations/7-comparisons.sql")),
     M::up(include_str!("migrations/8-jobs.sql")),
+    M::up(include_str!("migrations/9-left-out.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -76,8 +77,10 @@ pub enum Withheld {
     Deleted,
     /// An earlier version of it was uploaded, and another program has changed it since. Immich would keep both.
     Changed,
-    /// The user had left it out of Immich before importing it.
+    /// The user had probably left it out of Immich before importing it.
     PassedOver,
+    /// The user left it out by hand.
+    ByUser,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -357,12 +360,25 @@ impl Database {
         Ok(())
     }
 
-    /// Lets a file be uploaded with the rest after all.
+    /// Remembers that the user doesn't want a file to be uploaded with the rest.
     ///
     /// # Errors
     ///
     /// Returns an error if the database can't be changed.
-    pub fn forget_passed_over(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+    pub fn leave_out(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO passed_over (sha1, by_user) VALUES (?1, 1) ON CONFLICT DO UPDATE SET by_user = 1",
+            [checksum],
+        )?;
+        Ok(())
+    }
+
+    /// Lets a file be uploaded with the rest after all, whoever had left it out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn include(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
         self.connection
             .execute("DELETE FROM passed_over WHERE sha1 = ?1", [checksum])?;
         Ok(())
@@ -671,12 +687,15 @@ impl Database {
         if is_deleted {
             return Ok(Some(Withheld::Deleted));
         }
-        let is_passed_over = self
+        let is_by_user = self
             .connection
-            .prepare_cached("SELECT 1 FROM passed_over WHERE sha1 = ?1")?
-            .exists([checksum])?;
-        if is_passed_over {
-            return Ok(Some(Withheld::PassedOver));
+            .prepare_cached("SELECT by_user FROM passed_over WHERE sha1 = ?1")?
+            .query_row([checksum], |row| row.get(0))
+            .optional()?;
+        match is_by_user {
+            Some(true) => return Ok(Some(Withheld::ByUser)),
+            Some(false) => return Ok(Some(Withheld::PassedOver)),
+            None => {}
         }
         let Some(look) = Look::new(folder, file) else {
             return Ok(None);
@@ -819,7 +838,8 @@ impl Database {
             (edit.old_checksum, edit.new_checksum),
         )?;
         self.connection.execute(
-            "INSERT INTO passed_over (sha1) SELECT ?2 FROM passed_over WHERE sha1 = ?1 ON CONFLICT DO NOTHING",
+            "INSERT INTO passed_over (sha1, by_user) SELECT ?2, by_user FROM passed_over WHERE sha1 = ?1
+             ON CONFLICT DO NOTHING",
             (edit.old_checksum, edit.new_checksum),
         )?;
         self.save_checksum(import_folder, edit.new_file, &edit.new_checksum)?;
@@ -1301,6 +1321,29 @@ mod tests {
             // With a fraction of a second, which must not be lost.
             modified: SystemTime::UNIX_EPOCH + Duration::from_millis(1_500),
         }
+    }
+
+    #[test]
+    fn a_choice_of_the_user_outranks_a_guess() {
+        let (_folder, database) = new_database();
+        let checksum = hash_reader(&b"photo"[..]).unwrap();
+        let server = "home".parse().unwrap();
+        let withheld = || {
+            let file = photo("/photos/a.jpg");
+            let folder = Path::new("/photos");
+            database
+                .withheld(&server, folder, &file, &checksum)
+                .unwrap()
+        };
+        database.record_passed_over(&checksum).unwrap();
+        assert_eq!(withheld(), Some(Withheld::PassedOver));
+        database.leave_out(&checksum).unwrap();
+        assert_eq!(withheld(), Some(Withheld::ByUser));
+        // A later comparison may take it as passed over again.
+        database.record_passed_over(&checksum).unwrap();
+        assert_eq!(withheld(), Some(Withheld::ByUser));
+        database.include(&checksum).unwrap();
+        assert_eq!(withheld(), None);
     }
 
     #[test]
