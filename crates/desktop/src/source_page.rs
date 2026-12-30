@@ -1,12 +1,16 @@
 //! The page of a folder to import from.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use adw::{gio, glib, prelude::*};
 use picha_core::{
     CancellationToken,
     database::{Database, DatabaseError, Source},
     exiftool::Exiftool,
+    scan::MediaFile,
     source::{self, SourceFile},
 };
 use relm4::{
@@ -15,7 +19,7 @@ use relm4::{
 };
 
 use crate::{
-    details::{self, Details, Labels},
+    details::{self, Details, Labels, Locked, Selected},
     file_set::Filter,
     progress::Activity,
     source_files::SourceFiles,
@@ -35,7 +39,9 @@ pub struct SourcePage {
     compare: gio::SimpleAction,
     activity: Activity,
     files: SourceFiles,
-    /// The panel about the selected file.
+    /// The selected files, as the panel was last told.
+    shown: Vec<MediaFile>,
+    /// The panel about the selected files.
     details: Controller<Details>,
     /// Stops the search for special videos that was started last.
     labelling: CancellationToken,
@@ -62,7 +68,7 @@ pub enum Input {
     Imported(PathBuf),
     /// An import from this source has ended, and brought in this many files.
     Ended(usize),
-    /// Another file was selected, or none.
+    /// Other files may have been selected, or none.
     Selected,
     /// Open the file at this position in the list in the viewer.
     View(u32),
@@ -82,6 +88,10 @@ pub enum Input {
     Compare,
     /// What the selected file was matched with in Immich is another photo.
     RejectMatch,
+    /// Don't import the selected files, now or later.
+    Decline,
+    /// Import those of the selected files that weren't to be imported.
+    ImportDeclined,
 }
 
 /// What to do once an import has ended.
@@ -100,6 +110,10 @@ pub enum Output {
     Compare(Source),
     /// Import this file of a source, which was matched with another photo by mistake.
     ImportRejected(Source, PathBuf),
+    /// Don't import these files of a source, now or later.
+    Decline(Source, HashSet<PathBuf>),
+    /// Import these files of a source after all.
+    ImportDeclined(Source, HashSet<PathBuf>),
     /// Stop the import that is running.
     Cancel,
     /// Show the new files in the library.
@@ -143,6 +157,7 @@ impl Component for SourcePage {
                 },
 
                 // A row of buttons of which one is always chosen.
+                #[name = "filters"]
                 pack_start = &adw::ToggleGroup {
                     add_css_class: "filters",
                     #[watch]
@@ -288,6 +303,8 @@ impl Component for SourcePage {
                                     #[local_ref]
                                     list -> gtk::ListView {
                                         set_show_separators: true,
+                                        // Drag from the empty part of a row to select those in a rectangle.
+                                        set_enable_rubberband: true,
                                     },
                                 },
                             },
@@ -306,6 +323,22 @@ impl Component for SourcePage {
     fn post_view() {
         let can_compare = model.can_import() || model.can_copy_matches();
         model.compare.set_enabled(can_compare);
+
+        // The last filter is only there while it is of use.
+        let name = Filter::LeftOut.name();
+        let is_needed = model.files.filter() == Filter::LeftOut || model.files.declined_files() > 0;
+        match widgets.filters.toggle_by_name(name) {
+            Some(toggle) if !is_needed => widgets.filters.remove(&toggle),
+            None if is_needed => {
+                let toggle = adw::Toggle::builder()
+                    .name(name)
+                    .label("Not Imported")
+                    .tooltip("Files that you chose not to import")
+                    .build();
+                widgets.filters.add(toggle);
+            }
+            _ => {}
+        }
     }
 
     fn init(
@@ -333,6 +366,8 @@ impl Component for SourcePage {
             sender.input_sender(),
             |output| match output {
                 details::Output::RejectMatch => Input::RejectMatch,
+                details::Output::Decline => Input::Decline,
+                details::Output::ImportDeclined => Input::ImportDeclined,
                 details::Output::View => Input::ViewSelected,
                 details::Output::ViewMap => Input::ViewMap,
                 // It has no buttons for the others.
@@ -371,6 +406,7 @@ impl Component for SourcePage {
             import_folder: None,
             activity: Activity::Idle,
             files,
+            shown: Vec::new(),
             details,
             labelling: CancellationToken::new(),
             is_loaded: false,
@@ -408,15 +444,14 @@ impl Component for SourcePage {
                 if !was_available {
                     self.load(&sender);
                 }
+                self.update_locked();
             }
             Input::Reload => self.load(&sender),
             Input::Imported(path) => {
                 self.files.mark_imported(&path);
                 self.details.emit(details::Input::Refresh);
             }
-            Input::Selected => self
-                .details
-                .emit(details::Input::Show(self.files.selected())),
+            Input::Selected => self.show_selected(),
             Input::View(position) => view(self.files.to_view(position), &sender),
             Input::ViewSelected => view(self.files.selected_to_view(), &sender),
             Input::ViewMap => {
@@ -434,6 +469,20 @@ impl Component for SourcePage {
                 }
             }
             Input::RejectMatch => self.reject_match(&sender),
+            Input::Decline => {
+                if let Some(row) = &self.row {
+                    let files = self.selected_new().collect();
+                    // Only fails if the window has been closed.
+                    let _ = sender.output(Output::Decline(row.source.clone(), files));
+                }
+            }
+            Input::ImportDeclined => {
+                if let Some(row) = &self.row {
+                    let files = self.selected_declined().collect();
+                    // Only fails if the window has been closed.
+                    let _ = sender.output(Output::ImportDeclined(row.source.clone(), files));
+                }
+            }
             Input::Compare => {
                 if let Some(row) = &self.row {
                     // Only fails if the window has been closed.
@@ -484,6 +533,7 @@ impl Component for SourcePage {
             Err(error) => toast::show_error(error),
         }
         self.details.emit(details::Input::Refresh);
+        self.update_locked();
         if !self.is_loaded {
             self.is_loaded = true;
             self.files.reset_filter();
@@ -492,13 +542,54 @@ impl Component for SourcePage {
 }
 
 impl SourcePage {
+    /// Tells the panel which files are selected, if that has changed.
+    fn show_selected(&mut self) {
+        let mut selected = self.files.selected();
+        let files: Vec<_> = selected.iter().map(|one| one.file.clone()).collect();
+        if files == self.shown {
+            return;
+        }
+        self.details.emit(if selected.len() > 1 {
+            let size = files.iter().map(|file| file.size).sum();
+            details::Input::ShowSeveral(files.len(), size)
+        } else {
+            details::Input::Show(selected.pop())
+        });
+        self.shown = files;
+        self.update_locked();
+    }
+
+    /// Tells the panel what can be done with the selected files.
+    fn update_locked(&self) {
+        self.details.emit(details::Input::Locked(Locked {
+            can_decline: self.selected_new().count(),
+            declined: self.selected_declined().count(),
+            is_busy: !self.is_ready(),
+            ..Locked::default()
+        }));
+    }
+
+    /// The selected files that count as new.
+    fn selected_new(&self) -> impl Iterator<Item = PathBuf> {
+        let selected = self.files.selected().into_iter();
+        let is_new = |one: &Selected| !one.is_done.value() && one.withheld.value().is_empty();
+        selected.filter(is_new).map(|one| one.file.path)
+    }
+
+    /// The selected files that the user chose not to import.
+    fn selected_declined(&self) -> impl Iterator<Item = PathBuf> {
+        let selected = self.files.selected().into_iter();
+        let is_declined = |one: &Selected| !one.withheld.value().is_empty();
+        selected.filter(is_declined).map(|one| one.file.path)
+    }
+
     fn reject_match(&self, sender: &ComponentSender<Self>) {
-        let (Some(row), Some(selected)) = (&self.row, self.files.selected()) else {
+        let (Some(row), [file]) = (&self.row, self.shown.as_slice()) else {
             return;
         };
         let source = row.source.clone();
+        let files = [file.clone()];
         sender.spawn_oneshot_command(move || {
-            let files = [selected.file];
             let result = sources::override_records(&source.folder, &files, Database::reject_match);
             let [file] = files;
             CommandOutput::Rejected(source, file.path, result)
@@ -614,6 +705,16 @@ impl SourcePage {
                 icon: "folder-download-symbolic",
                 title: "Nothing Imported Yet",
                 text: "Files get here once you import them.",
+            },
+            Filter::LeftOut => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing Left Out",
+                text: "Files get here if you choose not to import them.",
+            },
+            _ if self.files.declined_files() > 0 => Message {
+                icon: "object-select-symbolic",
+                title: "Nothing New to Import",
+                text: "Some files are here that you chose not to import. They are under Not Imported.",
             },
             _ => Message {
                 icon: "object-select-symbolic",

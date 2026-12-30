@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -158,6 +159,8 @@ struct PageState {
 pub enum Job {
     /// Importing from the source with this folder.
     Import(PathBuf),
+    /// Importing only some files from the source with this folder, or leaving them there for good.
+    ImportOnly(PathBuf, Box<Compared>),
     /// Uploading to this server.
     Sync {
         server: ServerId,
@@ -172,6 +175,14 @@ pub enum Job {
 }
 
 impl Job {
+    /// The folder of the source that this imports from.
+    fn source(&self) -> Option<&Path> {
+        match self {
+            Self::Import(folder) | Self::ImportOnly(folder, _) => Some(folder),
+            Self::Sync { .. } | Self::Edit | Self::Overlay(_) => None,
+        }
+    }
+
     /// Whether this deals with every file that `other` did, and maybe more.
     fn covers(&self, other: &Self) -> bool {
         match (self, other) {
@@ -354,10 +365,8 @@ pub enum Input {
     SourceChosen(PathBuf),
     SourceNamed(Source),
     Import(Source, After),
-    /// Show which of the new files in this source are in Immich already.
-    Compare(Source),
-    /// Import a file of a source that was matched with another photo by mistake.
-    ImportRejected(Source, PathBuf),
+    /// What the page of a source asks for.
+    SourcePage(source_page::Output),
     /// The comparison is over, and an import may follow.
     Compared(compare::Output),
     /// Sent by the row of the job with this ID.
@@ -781,19 +790,9 @@ impl Component for App {
                     library::Output::NotUploaded(count) => Input::NotUploaded(count),
                 },
             ),
-            source_page: SourcePage::builder().launch(exiftool.clone()).forward(
-                sender.input_sender(),
-                |output| match output {
-                    source_page::Output::Import(source, after) => Input::Import(source, after),
-                    source_page::Output::Compare(source) => Input::Compare(source),
-                    source_page::Output::ImportRejected(source, path) => {
-                        Input::ImportRejected(source, path)
-                    }
-                    source_page::Output::Cancel => Input::Cancel,
-                    source_page::Output::Review => Input::Review,
-                    source_page::Output::View(files) => Input::View(files),
-                },
-            ),
+            source_page: SourcePage::builder()
+                .launch(exiftool.clone())
+                .forward(sender.input_sender(), Input::SourcePage),
             geotag: None,
             viewer: None,
             is_fullscreen: false,
@@ -918,9 +917,10 @@ impl Component for App {
                 }
                 self.update_server_menu();
             }
-            Input::Import(source, after) => self.compare(source, after, false, &sender, root),
-            Input::Compare(source) => self.compare(source, After::Nothing, true, &sender, root),
-            Input::ImportRejected(source, path) => self.import_rejected(source, path, &sender),
+            Input::Import(source, after) => {
+                self.compare(source, after, false, None, &sender, root);
+            }
+            Input::SourcePage(output) => self.follow_source_page(output, &sender, root),
             Input::Compared(output) => self.compared(output, &sender),
             Input::Sync { unlocated, only } => self.start_sync(unlocated, only, &sender),
             Input::Edit { description, edits } => {
@@ -1190,7 +1190,7 @@ impl App {
             library_activity: self.activity(|job| matches!(job, Job::Sync { .. } | Job::Edit)),
             source: self.open_source().cloned(),
             source_activity: self.activity(|job| {
-                matches!((job, &self.page), (Job::Import(from), Page::Source(open)) if from == open)
+                matches!((job.source(), &self.page), (Some(from), Page::Source(open)) if from == open)
             }),
             import_folder: self.import_folder.clone(),
             is_busy: self.job.is_some(),
@@ -1506,7 +1506,7 @@ impl App {
         self.stop_job();
         self.closes_after_job = match self.job {
             // They finish the file they are at, and an export deletes its unfinished copy, which can be huge.
-            Some(Job::Import(_) | Job::Edit | Job::Overlay(_)) => true,
+            Some(Job::Import(_) | Job::ImportOnly(..) | Job::Edit | Job::Overlay(_)) => true,
             Some(Job::Sync { .. }) | None => false,
         };
         if !self.closes_after_job {
@@ -1582,11 +1582,14 @@ impl App {
         self.source_page.emit(source_page::Input::Reload);
         self.count_new_files(sender);
         let is_open = matches!(
-            (&self.job, &self.page),
-            (Some(Job::Import(from)), Page::Source(open)) if from == open
+            (self.job.as_ref().and_then(Job::source), &self.page),
+            (Some(from), Page::Source(open)) if from == open
         );
         let has_failures = !matches!(&result, Ok(summary) if summary.failed == 0);
         let imported = result.as_ref().map_or(0, |summary| summary.imported);
+        let declined = result.as_ref().map_or(0, |summary| summary.declined);
+        let is_decline =
+            matches!(&self.job, Some(Job::ImportOnly(_, compared)) if compared.only_declines());
         if is_open {
             self.source_page.emit(source_page::Input::Ended(imported));
         }
@@ -1595,6 +1598,10 @@ impl App {
         let outcome = Outcome::from(result);
         if !has_failures {
             let text = match (&outcome, imported) {
+                (Outcome::Cancelled, _) if is_decline => {
+                    format!("Cancelled · {declined} won’t be imported")
+                }
+                (_, 0) if declined > 0 => format!("{} won’t be imported", items(declined)),
                 (Outcome::Cancelled, _) => {
                     format!("Import cancelled · {imported} imported")
                 }
@@ -1712,7 +1719,7 @@ impl App {
 
     fn can_start(&self, job: &Job) -> bool {
         match job {
-            Job::Import(folder) => {
+            Job::Import(folder) | Job::ImportOnly(folder, _) => {
                 self.job.is_none()
                     && self.import_folder.is_some()
                     && self
@@ -1742,6 +1749,12 @@ impl App {
                     sender.input(Input::Import(source, After::Nothing));
                 }
             }
+            Job::ImportOnly(folder, compared) => {
+                let row = self.sources.iter().find(|row| row.source.folder == folder);
+                if let Some(source) = row.map(|row| row.source.clone()) {
+                    self.start_import(source, After::Nothing, *compared, sender);
+                }
+            }
             Job::Sync {
                 unlocated, only, ..
             } => self.start_sync(unlocated, only, sender),
@@ -1761,12 +1774,47 @@ impl App {
         }
     }
 
+    /// Does what the page of a source asks for.
+    fn follow_source_page(
+        &mut self,
+        output: source_page::Output,
+        sender: &ComponentSender<Self>,
+        window: &adw::ApplicationWindow,
+    ) {
+        match output {
+            source_page::Output::Import(source, after) => {
+                self.compare(source, after, false, None, sender, window);
+            }
+            source_page::Output::Compare(source) => {
+                self.compare(source, After::Nothing, true, None, sender, window);
+            }
+            source_page::Output::ImportRejected(source, path) => {
+                self.import_rejected(source, path, sender);
+            }
+            source_page::Output::Decline(source, files) => {
+                let compared = Compared {
+                    declined: files.clone(),
+                    only: Some(files),
+                    ..Compared::default()
+                };
+                self.start_import(source, After::Nothing, compared, sender);
+            }
+            source_page::Output::ImportDeclined(source, files) => {
+                self.compare(source, After::Nothing, false, Some(files), sender, window);
+            }
+            source_page::Output::Cancel => self.stop_job(),
+            source_page::Output::Review => sender.input(Input::Review),
+            source_page::Output::View(files) => self.open_viewer(files, sender),
+        }
+    }
+
     /// Finds out which files of a source are in Immich already. Unless there is something to ask, an import follows.
     fn compare(
         &mut self,
         source: Source,
         after: After,
         is_asked_for: bool,
+        only: Option<HashSet<PathBuf>>,
         sender: &ComponentSender<Self>,
         window: &adw::ApplicationWindow,
     ) {
@@ -1783,6 +1831,7 @@ impl App {
                 source,
                 after,
                 is_asked_for,
+                only,
                 server,
                 window: window.clone(),
             })
@@ -1804,7 +1853,7 @@ impl App {
             return;
         }
         let compared = Compared {
-            only: Some(path),
+            only: Some(HashSet::from([path])),
             ..Compared::default()
         };
         self.start_import(source, After::Nothing, compared, sender);
@@ -1826,11 +1875,18 @@ impl App {
             return;
         };
         self.after_import = after;
-        self.start_job(
-            Job::Import(source.folder.clone()),
-            job_row::Kind::Import(source.name.clone()),
-            sender,
-        );
+        let (folder, name) = (source.folder.clone(), source.name.clone());
+        let job = if compared.only.is_some() {
+            Job::ImportOnly(folder, Box::new(compared.clone()))
+        } else {
+            Job::Import(folder)
+        };
+        let kind = if compared.only_declines() {
+            job_row::Kind::Decline(name)
+        } else {
+            job_row::Kind::Import(name)
+        };
+        self.start_job(job, kind, sender);
 
         let cancel = self.cancel.clone();
         sender.spawn_command(move |output| {
@@ -2058,7 +2114,12 @@ fn hold_closing(
 /// Asks whether to close the window while this job is running.
 fn ask_to_close(job: &Job, sender: &ComponentSender<App>, window: &adw::ApplicationWindow) {
     let (title, text, stay) = match job {
-        Job::Import(_) => (
+        Job::ImportOnly(_, compared) if compared.only_declines() => (
+            "Stop Leaving Files Out?",
+            "Picha hasn’t read all of them yet. The rest still count as new.",
+            "Keep Going",
+        ),
+        Job::Import(_) | Job::ImportOnly(..) => (
             "Stop Importing?",
             "Picha closes after the file it is copying. The rest can be imported next time.",
             "Keep Importing",

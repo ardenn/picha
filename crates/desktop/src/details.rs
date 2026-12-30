@@ -91,6 +91,10 @@ pub struct Locked {
     pub left_out: usize,
     /// How many of them could be left out.
     pub can_leave_out: usize,
+    /// How many of them could be marked as not to be imported.
+    pub can_decline: usize,
+    /// How many of them are marked like that.
+    pub declined: usize,
     /// Whether a job is running.
     pub is_busy: bool,
     /// Whether all of them were saved from videos, and so can be moved to the trash.
@@ -145,6 +149,10 @@ pub enum Output {
     LeaveOut,
     /// Upload the selected files with the rest from now on.
     IncludeInUploads,
+    /// Don't import the selected files, now or later.
+    Decline,
+    /// Import those of the selected files that weren't to be imported.
+    ImportDeclined,
     /// Move the selected files to the trash.
     Trash,
 }
@@ -376,6 +384,34 @@ impl Component for Details {
                 },
 
                 gtk::Button {
+                    set_label: "Don’t Import",
+                    set_tooltip_text: Some(
+                        "Leave it where it is, and don’t count it as new. Picha reads it once, to recognise it from now on.",
+                    ),
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_visible: model.locked.can_decline > 0,
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::Decline);
+                    },
+                },
+
+                gtk::Button {
+                    set_halign: gtk::Align::Start,
+                    #[watch]
+                    set_label: &format!("Import {}", model.these_files(model.locked.declined)),
+                    #[watch]
+                    set_visible: model.locked.declined > 0,
+                    #[watch]
+                    set_sensitive: !model.locked.is_busy,
+                    connect_clicked[sender] => move |_| {
+                        let _ = sender.output(Output::ImportDeclined);
+                    },
+                },
+
+                gtk::Button {
                     set_label: "Move to Trash",
                     set_halign: gtk::Align::Start,
                     #[watch]
@@ -574,12 +610,17 @@ impl Details {
         !self.locked.is_busy && self.locked.uploaded < self.count()
     }
 
-    fn upload_label(&self) -> String {
-        let files = if self.count() > 1 {
-            items(self.locked.can_upload)
+    /// What a button calls the selected files that it is about.
+    fn these_files(&self, count: usize) -> String {
+        if self.count() > 1 {
+            items(count)
         } else {
             "This File".to_owned()
-        };
+        }
+    }
+
+    fn upload_label(&self) -> String {
+        let files = self.these_files(self.locked.can_upload);
         match self.locked.withheld {
             Some(Withheld::Deleted) => format!("Upload {files} Again"),
             Some(Withheld::Changed) => format!("Upload {files} as a Second Copy"),

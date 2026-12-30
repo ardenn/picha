@@ -83,6 +83,10 @@ pub enum SkipReason {
     SidecarAlone,
     /// A comparison found it there.
     InImmich,
+    /// The user doesn't want it, as this import was told.
+    Declined,
+    /// The user didn't want it in an earlier import.
+    DeclinedBefore,
 }
 
 /// Why one file could not be imported.
@@ -128,22 +132,36 @@ pub struct Compared {
     pub copies: HashSet<PathBuf>,
     /// To be imported, but not uploaded by themselves.
     pub passed_over: HashSet<PathBuf>,
-    /// Import just this file and its sidecars, if given.
-    pub only: Option<PathBuf>,
+    /// Not to be imported, now or later. They are read to recognise them, but aren't copied.
+    pub declined: HashSet<PathBuf>,
+    /// Look at just these files and their sidecars, if given. That includes those that were declined before.
+    pub only: Option<HashSet<PathBuf>>,
 }
 
 impl Compared {
     /// Whether the import looks at a file at all.
     fn considers(&self, file: &MediaFile) -> bool {
         self.only.as_ref().is_none_or(|only| {
-            let is_its_sidecar = file.kind == MediaKind::Sidecar
-                && split_extension(&file.path).0 == split_extension(only).0;
-            file.path == *only || is_its_sidecar
+            let stem = split_extension(&file.path).0;
+            let is_sidecar_of = |path: &PathBuf| split_extension(path).0 == stem;
+            only.contains(&file.path)
+                || file.kind == MediaKind::Sidecar && only.iter().any(is_sidecar_of)
         })
     }
 
-    /// Whether a file isn't copied, as Immich has it.
+    /// Whether nothing is to be imported, and it is only about files that the user doesn't want.
+    #[must_use]
+    pub fn only_declines(&self) -> bool {
+        self.only.as_ref() == Some(&self.declined)
+    }
+
+    /// Whether a file isn't copied, as Immich has it or the user doesn't want it.
     fn leaves(&self, path: &Path) -> bool {
+        self.declined.contains(path) || self.has_match(path)
+    }
+
+    /// Whether a file isn't copied, as Immich has it.
+    fn has_match(&self, path: &Path) -> bool {
         let is_match = |(_, asset_ids): &(_, HashMap<PathBuf, _>)| asset_ids.contains_key(path);
         self.matches.as_ref().is_some_and(is_match) && !self.copies.contains(path)
     }
@@ -155,6 +173,8 @@ pub struct Summary {
     /// In a preview, how many would be.
     pub imported: usize,
     pub skipped: usize,
+    /// How many of those that were skipped the user didn't want, as this import was told.
+    pub declined: usize,
     pub failed: usize,
     /// Whether it was cancelled before every file was dealt with.
     pub is_cancelled: bool,
@@ -461,7 +481,10 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             ImportEvent::Imported { .. } | ImportEvent::Planned { .. } => {
                 self.summary.imported += 1;
             }
-            ImportEvent::Skipped { .. } => self.summary.skipped += 1,
+            ImportEvent::Skipped { reason, .. } => {
+                self.summary.skipped += 1;
+                self.summary.declined += usize::from(reason == SkipReason::Declined);
+            }
             ImportEvent::Failed { .. } => self.summary.failed += 1,
             ImportEvent::Recorded { .. }
             | ImportEvent::Found { .. }
@@ -480,7 +503,10 @@ impl<F: FnMut(ImportEvent)> Progress<'_, F> {
             ImportEvent::Imported { from, .. } => (from, FileResult::Done),
             ImportEvent::Skipped { path, reason } => {
                 let reason = match reason {
-                    SkipReason::AlreadyImported => return self.recorder.known(path),
+                    SkipReason::AlreadyImported | SkipReason::DeclinedBefore => {
+                        return self.recorder.known(path);
+                    }
+                    SkipReason::Declined => LeftOut::Declined,
                     SkipReason::Duplicate => LeftOut::Duplicate,
                     SkipReason::SidecarAlone => LeftOut::SidecarAlone,
                     SkipReason::InImmich => LeftOut::InImmich,
@@ -548,7 +574,7 @@ fn find_files(
     files
 }
 
-/// Leaves out the files that are known to have been imported before, without reading any. The rest may still turn out to
+/// Leaves out the files that are known to have been imported or declined before, without reading any. The rest may still turn out to
 /// have been imported, such as from another card.
 ///
 /// Sidecars are left out if no photo or video of their set remains.
@@ -565,19 +591,19 @@ fn skip_known(
         let mut unknown = Vec::new();
         let (mut to_check, mut to_copy) = (0, 0);
         for file in set {
-            let mut is_known = false;
+            let mut known = None;
             if file.kind != MediaKind::Sidecar {
                 match database.saved_checksum(source, &file)? {
                     Some(checksum) => {
-                        is_known = is_done(database, compared, &file.path, &checksum)?;
+                        known = known_reason(database, compared, &file.path, &checksum)?;
                     }
                     None => to_check += file.size,
                 }
             }
-            if is_known {
+            if let Some(reason) = known {
                 progress.report(ImportEvent::Skipped {
                     path: file.path,
-                    reason: SkipReason::AlreadyImported,
+                    reason,
                 });
             } else {
                 to_copy += mode.copy_size(&file);
@@ -602,18 +628,26 @@ fn skip_known(
     Ok(remaining)
 }
 
-/// Whether nothing is left to do for a file, as it was imported before.
-fn is_done(
+/// Why nothing is left to do for a file, if an earlier import dealt with it.
+fn known_reason(
     database: &Database,
     compared: &Compared,
     path: &Path,
     checksum: &Checksum,
-) -> Result<bool, DatabaseError> {
-    let is_to_be_copied = compared.copies.contains(path) && database.is_uncopied(checksum)?;
-    Ok(!is_to_be_copied && database.is_imported(checksum)?)
+) -> Result<Option<SkipReason>, DatabaseError> {
+    if database.is_imported(checksum)? {
+        let is_to_be_copied = compared.copies.contains(path) && database.is_uncopied(checksum)?;
+        return Ok((!is_to_be_copied).then_some(SkipReason::AlreadyImported));
+    }
+    let is_asked_for = compared
+        .only
+        .as_ref()
+        .is_some_and(|only| only.contains(path));
+    let is_declined = !is_asked_for && database.is_declined(checksum)?;
+    Ok(is_declined.then_some(SkipReason::DeclinedBefore))
 }
 
-/// Leaves out the files of a set that were imported before, or that are the same as one checked earlier in this import.
+/// Leaves out the files of a set that were imported or declined before, or that are the same as one checked earlier in this import.
 /// `checksums` holds those of every file checked so far.
 ///
 /// Sidecars are kept if any other file in the set is. Their own contents don't matter, because the sidecars of two
@@ -640,6 +674,7 @@ fn keep_new(
         let saved = database.saved_checksum(source, &file)?;
         let checked = match saved {
             Some(checksum) => Ok(ControlFlow::Continue(checksum)),
+            None if compared.declined.contains(&path) => check(&file, Step::Declining, progress),
             None if compared.leaves(&path) => check(&file, Step::Noting, progress),
             None => check(&file, Step::Checking, progress),
         };
@@ -662,9 +697,12 @@ fn keep_new(
             progress.tally.forgo_copy(mode.copy_size(&file));
             let reason = SkipReason::Duplicate;
             progress.report(ImportEvent::Skipped { path, reason });
-        } else if is_done(database, compared, &path, &checksum)? {
+        } else if let Some(reason) = known_reason(database, compared, &path, &checksum)? {
             progress.tally.forgo_copy(mode.copy_size(&file));
-            let reason = SkipReason::AlreadyImported;
+            progress.report(ImportEvent::Skipped { path, reason });
+        } else if compared.declined.contains(&path) {
+            database.record_declined(&checksum)?;
+            let reason = SkipReason::Declined;
             progress.report(ImportEvent::Skipped { path, reason });
         } else {
             if let Some((server, asset_ids)) = &compared.matches
@@ -806,6 +844,7 @@ mod tests {
         Summary {
             imported,
             skipped,
+            declined: 0,
             failed,
             is_cancelled: false,
         }
@@ -1205,7 +1244,7 @@ mod tests {
             ("b.jpg", "b"),
         ]);
         let compared = Compared {
-            only: Some(setup.card().join("a.jpg")),
+            only: Some(HashSet::from([setup.card().join("a.jpg")])),
             ..Compared::default()
         };
         let result = import_compared(
@@ -1221,6 +1260,63 @@ mod tests {
         let day = setup.photos().join("2026-10-11");
         assert!(day.join("a.jpg").exists() && day.join("a.xmp").exists());
         assert!(!day.join("a.raf").exists());
+    }
+
+    #[test]
+    fn declined_files_are_left_alone_until_they_are_asked_for() {
+        let setup = Setup::new(&[
+            ("a.jpg", "a"),
+            ("a.xmp", "about a"),
+            ("b.jpg", "b"),
+            ("c.jpg", "c"),
+        ]);
+        let run = |compared: &Compared| {
+            let mut skipped = Vec::new();
+            let summary = import_compared(
+                compared,
+                &setup.database,
+                &setup.card(),
+                &setup.photos(),
+                &"2026-10-11T23:30[Africa/Nairobi]".parse().unwrap(),
+                &CancellationToken::new(),
+                |event| {
+                    if let ImportEvent::Skipped { reason, .. } = event {
+                        skipped.push(reason);
+                    }
+                },
+            );
+            (summary.unwrap(), skipped)
+        };
+        let paths = |names: &[&str]| -> HashSet<_> {
+            names.iter().map(|name| setup.card().join(name)).collect()
+        };
+        let decline = Compared {
+            declined: paths(&["a.jpg", "b.jpg"]),
+            only: Some(paths(&["a.jpg", "b.jpg"])),
+            ..Compared::default()
+        };
+        assert!(decline.only_declines());
+        let (result, skipped) = run(&decline);
+        assert_eq!((result.imported, result.declined), (0, 2));
+        let alone = SkipReason::SidecarAlone;
+        assert_eq!(skipped, [SkipReason::Declined, alone, SkipReason::Declined]);
+        let job = &setup.database.jobs(None, 1).unwrap()[0];
+        assert_eq!((job.done, job.left_out, job.declined), (0, 3, 2));
+
+        // One with another name is recognised too, as it would be on another card.
+        fs::rename(setup.card().join("b.jpg"), setup.card().join("d.jpg")).unwrap();
+        let (result, skipped) = run(&Compared::default());
+        assert_eq!(result.imported, 1);
+        let before = SkipReason::DeclinedBefore;
+        assert_eq!(skipped, [before, alone, before]);
+
+        let import = Compared {
+            only: Some(paths(&["a.jpg"])),
+            ..Compared::default()
+        };
+        assert_eq!(run(&import).0.imported, 2);
+        let a = hash_file(&setup.card().join("a.jpg")).unwrap();
+        assert!(!setup.database.is_declined(&a).unwrap());
     }
 
     #[test]

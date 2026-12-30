@@ -40,6 +40,7 @@ const STEPS: &[M] = &[
     M::up(include_str!("migrations/7-comparisons.sql")),
     M::up(include_str!("migrations/8-jobs.sql")),
     M::up(include_str!("migrations/9-left-out.sql")),
+    M::up(include_str!("migrations/10-declined.sql")),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
@@ -274,6 +275,31 @@ impl Database {
         let mut statement = self
             .connection
             .prepare_cached("SELECT 1 FROM imports WHERE sha1 = ?1 AND import_path = ''")?;
+        Ok(statement.exists([checksum])?)
+    }
+
+    /// Remembers that the user doesn't want to import a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_declined(&self, checksum: &Checksum) -> Result<(), DatabaseError> {
+        self.connection.execute(
+            "INSERT INTO declined (sha1) VALUES (?1) ON CONFLICT DO NOTHING",
+            [checksum],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the user chose not to import a file with these contents, and hasn't imported it since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn is_declined(&self, checksum: &Checksum) -> Result<bool, DatabaseError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT 1 FROM declined WHERE sha1 = ?1 AND NOT EXISTS (SELECT 1 FROM imports WHERE sha1 = ?1)",
+        )?;
         Ok(statement.exists([checksum])?)
     }
 

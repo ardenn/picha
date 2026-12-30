@@ -7,7 +7,7 @@ use std::{
 
 use picha_core::{
     edit::{self, EditEvent, Working},
-    import::{FileReading, ImportEvent, Reading, ReadingPace, Step},
+    import::{self, FileReading, ImportEvent, Reading, ReadingPace, Step},
     sync::{self, SyncEvent},
     transfer::{ActiveUpload, Transfer},
 };
@@ -51,6 +51,8 @@ pub struct Progress {
     /// Files that will be uploaded once more after a wait.
     pub waiting: Vec<Waiting>,
     is_paused: bool,
+    /// Whether an import only reads files that the user doesn't want. Those are then its results.
+    pub is_declining: bool,
     /// Its ID in the history, once it is there. An export of a video isn't recorded.
     pub job: Option<i64>,
     pub status: String,
@@ -122,6 +124,7 @@ impl From<FileReading> for FileProgress {
             step: match file.step {
                 Step::Checking => "Checking",
                 Step::Noting => "Already in Immich",
+                Step::Declining => "Noting",
                 Step::Copying => "Copying",
                 Step::CheckingCopy => "Checking the copy",
             },
@@ -329,12 +332,24 @@ impl Progress {
                 self.is_total_known = true;
             }
             ImportEvent::Hashing { path } | ImportEvent::Importing { path } => {
-                self.status = format!("Importing {} of {}", self.processed + 1, self.files);
+                let action = if self.is_declining {
+                    "Noting"
+                } else {
+                    "Importing"
+                };
+                self.status = format!("{action} {} of {}", self.processed + 1, self.files);
                 self.file = name(&path);
             }
             ImportEvent::Reading(reading) => self.reading.apply(reading, Instant::now()),
             // Before that, they aren't part of the total.
             ImportEvent::Skipped { .. } if !self.is_total_known => self.skipped += 1,
+            ImportEvent::Skipped {
+                reason: import::SkipReason::Declined,
+                ..
+            } if self.is_declining => {
+                self.succeeded += 1;
+                self.processed += 1;
+            }
             ImportEvent::Skipped { .. } => {
                 self.skipped += 1;
                 self.processed += 1;
@@ -394,12 +409,17 @@ impl Progress {
         self.reading.latest()
     }
 
-    /// Whether an import has nothing left to copy, and only reads files to recognise them later.
-    pub fn is_noting(&self) -> bool {
-        self.reading().is_some_and(|reading| {
-            let is_noting = |file: FileReading| file.step == Step::Noting;
-            reading.copied == reading.to_copy && reading.file.is_some_and(is_noting)
-        })
+    /// Which files an import is reading only to recognise them later, in words. `None` while there is more to copy.
+    pub fn noting(&self) -> Option<&'static str> {
+        let reading = self.reading()?;
+        if reading.copied < reading.to_copy {
+            return None;
+        }
+        match reading.file?.step {
+            Step::Noting => Some("Noting files already in Immich"),
+            Step::Declining => Some("Noting files you don’t want"),
+            Step::Checking | Step::Copying | Step::CheckingCopy => None,
+        }
     }
 
     /// How far it is with the current file, for an import or a change to metadata.
@@ -536,7 +556,7 @@ pub fn name(path: &Path) -> String {
 mod tests {
     use std::{io, time::Duration};
 
-    use picha_core::{edit::Original, immich::ImmichError, import, sync::FileError};
+    use picha_core::{edit::Original, immich::ImmichError, sync::FileError};
 
     use super::*;
 
@@ -847,6 +867,30 @@ mod tests {
     }
 
     #[test]
+    fn declined_files_are_the_result_if_nothing_else_is_asked() {
+        let skipped = |reason| ImportEvent::Skipped {
+            path: path(),
+            reason,
+        };
+        for (is_declining, outcome) in [(true, "1 not imported"), (false, "0 not imported")] {
+            let mut progress = Progress {
+                is_declining,
+                ..Progress::new()
+            };
+            for event in [
+                ImportEvent::Found { files: 2 },
+                ImportEvent::Remaining { files: 2 },
+                skipped(import::SkipReason::Declined),
+                skipped(import::SkipReason::SidecarAlone),
+            ] {
+                progress.apply_import(event);
+            }
+            assert_eq!(progress.outcome("not imported"), outcome);
+            assert_eq!(progress.percent(), 100);
+        }
+    }
+
+    #[test]
     fn a_metadata_change_goes_by_size() {
         let mut progress = Progress::default();
         progress.apply_edit(EditEvent::Found { files: 2 });
@@ -897,7 +941,7 @@ mod tests {
         assert_eq!(progress.percent(), 25);
         let file = progress.file_progress().unwrap();
         assert_eq!((file.step, file.fraction), ("Checking", Some(0.5)));
-        assert!(!progress.is_noting());
+        assert_eq!(progress.noting(), None);
 
         progress.apply_import(ImportEvent::Reading(Reading {
             file: Some(FileReading {
@@ -910,6 +954,6 @@ mod tests {
             copied: 1000,
             to_copy: 1000,
         }));
-        assert!(progress.is_noting());
+        assert_eq!(progress.noting(), Some("Noting files already in Immich"));
     }
 }

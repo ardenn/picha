@@ -33,6 +33,8 @@ pub enum JobOutcome {
 pub enum LeftOut {
     /// Immich has another version of it.
     InImmich,
+    /// The user chose not to import it.
+    Declined,
     /// Another file in the same job has the same contents.
     Duplicate,
     /// A sidecar whose photo or video wasn't imported.
@@ -91,6 +93,8 @@ pub struct Job {
     /// The size of those files, in bytes.
     pub bytes: u64,
     pub left_out: u64,
+    /// How many of those the user chose not to import.
+    pub declined: u64,
     pub failed: u64,
     /// How many files earlier jobs had dealt with. They aren't among its files.
     pub known: u64,
@@ -217,6 +221,7 @@ impl Database {
                count(*) FILTER (WHERE result = 'done') AS done,
                coalesce(sum(size) FILTER (WHERE result = 'done'), 0) AS bytes,
                count(*) FILTER (WHERE result = 'left_out') AS left_out,
+               count(*) FILTER (WHERE result = 'left_out' AND reason = 'declined') AS declined,
                count(*) FILTER (WHERE result = 'failed') AS failed
              FROM (SELECT * FROM jobs {which}) AS jobs
              LEFT JOIN job_files ON job_files.job = jobs.id
@@ -274,6 +279,7 @@ fn read_job(row: &Row) -> rusqlite::Result<Job> {
         done: count("done")?,
         bytes: count("bytes")?,
         left_out: count("left_out")?,
+        declined: count("declined")?,
         failed: count("failed")?,
         known: count("known")?,
         not_reached: count("not_reached")?,
@@ -298,6 +304,7 @@ const OUTCOMES: Names<JobOutcome> = &[
 
 const LEFT_OUT: Names<LeftOut> = &[
     (LeftOut::InImmich, "in_immich"),
+    (LeftOut::Declined, "declined"),
     (LeftOut::Duplicate, "duplicate"),
     (LeftOut::SidecarAlone, "sidecar_alone"),
     (LeftOut::Sidecar, "sidecar"),

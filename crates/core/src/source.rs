@@ -68,6 +68,8 @@ pub struct SourceFile {
     pub is_imported: bool,
     /// Whether it counts as imported although it wasn't copied, as Immich has another version of it.
     pub is_uncopied: bool,
+    /// Whether the user chose not to import it. It is then neither new nor imported.
+    pub is_declined: bool,
 }
 
 /// Lists the photos and videos in `source`, newest first. It is empty if the folder isn't there.
@@ -84,17 +86,20 @@ pub fn list(database: &Database, source: &Path) -> Result<Vec<SourceFile>, Datab
     library::list(source)
         .into_iter()
         .map(|file| {
-            let (is_imported, is_uncopied) = match database.saved_checksum(source, &file)? {
-                Some(checksum) => (
-                    database.is_imported(&checksum)?,
-                    database.is_uncopied(&checksum)?,
-                ),
-                None => (false, false),
-            };
+            let (is_imported, is_uncopied, is_declined) =
+                match database.saved_checksum(source, &file)? {
+                    Some(checksum) => (
+                        database.is_imported(&checksum)?,
+                        database.is_uncopied(&checksum)?,
+                        database.is_declined(&checksum)?,
+                    ),
+                    None => (false, false, false),
+                };
             Ok(SourceFile {
                 file,
                 is_imported,
                 is_uncopied,
+                is_declined,
             })
         })
         .collect()

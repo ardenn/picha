@@ -36,6 +36,8 @@ const MAX_FAILURE_ROWS: usize = 100;
 pub enum Kind {
     /// From the source with this name.
     Import(String),
+    /// Files that stay on the source with this name, as the user doesn't want to import them.
+    Decline(String),
     /// To the server with this name.
     Sync(String),
     /// A change to metadata, with this description.
@@ -49,6 +51,8 @@ impl Kind {
         match (self, is_active) {
             (Self::Import(source), true) => format!("Importing from {source}"),
             (Self::Import(source), false) => format!("Import from {source}"),
+            (Self::Decline(source), true) => format!("Leaving files on {source}"),
+            (Self::Decline(source), false) => format!("Files left on {source}"),
             (Self::Sync(server), true) => format!("Uploading to {server}"),
             (Self::Sync(server), false) => format!("Upload to {server}"),
             (Self::Edit(description), _) => description.clone(),
@@ -61,6 +65,7 @@ impl Kind {
     fn verb(&self) -> &'static str {
         match self {
             Self::Import(_) => "imported",
+            Self::Decline(_) => "not imported",
             Self::Sync(_) => "uploaded",
             Self::Edit(_) => "changed",
             Self::Overlay(_) => "saved",
@@ -536,7 +541,7 @@ impl Component for JobRow {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let has_speed = matches!(kind, Kind::Import(_) | Kind::Sync(_));
+        let has_speed = matches!(kind, Kind::Import(_) | Kind::Decline(_) | Kind::Sync(_));
         let clock = has_speed.then(|| {
             let sender = sender.input_sender().clone();
             glib::timeout_add_seconds_local(1, move || {
@@ -545,9 +550,11 @@ impl Component for JobRow {
             })
         });
         let retry_file = |Retry(path)| Input::RetryFile(path);
+        let mut progress = Progress::new();
+        progress.is_declining = matches!(kind, Kind::Decline(_));
         let model = JobRow {
             kind,
-            progress: Progress::new(),
+            progress,
             state: State::Running,
             can_retry: false,
             failures: FactoryVecDeque::builder()
@@ -840,14 +847,14 @@ impl JobRow {
             .filter(|reading| reading.to_copy > 0);
         let copied = copied.map(|reading| {
             let [copied, total] = [reading.copied, reading.to_copy].map(glib::format_size);
-            if self.progress.is_noting() {
+            if self.progress.noting().is_some() {
                 format!("{copied} copied")
             } else {
                 format!("{copied} of {total} copied")
             }
         });
-        let noting = (self.is_active() && self.progress.is_noting())
-            .then(|| "Noting files already in Immich".to_owned());
+        let noting = self.progress.noting().filter(|_| self.is_active());
+        let noting = noting.map(str::to_owned);
         let uploaded = self.progress.transfer.as_ref().map(|transfer| {
             let (done, total) = (transfer.done(), transfer.total());
             if self.is_active() {

@@ -1,7 +1,7 @@
 //! The dialog that comes before an import: which files are in Immich already, and what to do with them.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -36,6 +36,8 @@ pub struct Compare {
     is_asked_for: bool,
     window: adw::ApplicationWindow,
     server: Option<ServerId>,
+    /// The files that it is about, if not all.
+    only: Option<HashSet<PathBuf>>,
     state: State,
     /// Copies what is in Immich as well.
     copies_matches: bool,
@@ -74,6 +76,8 @@ pub struct Init {
     pub source: Source,
     pub after: After,
     pub is_asked_for: bool,
+    /// Import just these files, if given, even if the user chose not to before.
+    pub only: Option<HashSet<PathBuf>>,
     /// `None` if there is no connection to a server.
     pub server: Option<(ServerId, Client)>,
     pub window: adw::ApplicationWindow,
@@ -253,6 +257,7 @@ impl Component for Compare {
             is_asked_for: init.is_asked_for,
             window: init.window,
             server: init.server.as_ref().map(|(id, _)| id.clone()),
+            only: init.only.clone(),
             state: State::Looking(0, 0),
             copies_matches: false,
             leaves_out: true,
@@ -269,10 +274,11 @@ impl Component for Compare {
         let folder = model.source.folder.clone();
         let client = init.server.map(|(_, client)| client);
         let with_known = model.is_asked_for;
+        let only = init.only;
         sender.command(move |output, shutdown| {
             shutdown
                 .register(async move {
-                    let result = look(client, folder, with_known, &output).await;
+                    let result = look(client, folder, only, with_known, &output).await;
                     // Only fails if the dialog is gone.
                     let _ = output.send(CommandOutput::Compared(result));
                 })
@@ -363,7 +369,8 @@ impl Compare {
             matches: self.server.clone().map(|id| (id, asset_ids.collect())),
             copies: copies.map(path).collect(),
             passed_over: passed_over.filter(|_| self.leaves_out).map(path).collect(),
-            only: None,
+            declined: HashSet::new(),
+            only: self.only.clone(),
         }
     }
 
@@ -449,12 +456,14 @@ struct Message {
 async fn look(
     client: Option<Client>,
     folder: PathBuf,
+    only: Option<HashSet<PathBuf>>,
     with_known: bool,
     output: &Sender<CommandOutput>,
 ) -> anyhow::Result<Found> {
     let client = client.context("There is no connection to Immich.")?;
     let output = output.clone();
-    let files = relm4::spawn_blocking(move || read_files(&folder, &output)).await??;
+    let files =
+        relm4::spawn_blocking(move || read_files(&folder, only.as_ref(), &output)).await??;
     let mut comparison = match compare::compare(&client, files.new).await {
         Err(error) if error.is_forbidden() => {
             anyhow::bail!("The API key needs the permission asset.read.")
@@ -475,11 +484,19 @@ struct Files {
     known: Vec<MediaFile>,
 }
 
-/// Reads when each new file in `folder` was taken. Stops early once nobody listens to `output`.
-fn read_files(folder: &Path, output: &Sender<CommandOutput>) -> anyhow::Result<Files> {
+/// Reads when each new file in `folder` was taken, or each that is in `only`. Stops early once nobody listens to `output`.
+fn read_files(
+    folder: &Path,
+    only: Option<&HashSet<PathBuf>>,
+    output: &Sender<CommandOutput>,
+) -> anyhow::Result<Files> {
     let database = Database::open_default()?;
     let (mut new, mut rejected, mut known) = (Vec::new(), Vec::new(), Vec::new());
     for listed in source::list(&database, folder)? {
+        let is_wanted = only.map_or(!listed.is_declined, |only| only.contains(&listed.file.path));
+        if !is_wanted {
+            continue;
+        }
         let checksum = database.saved_checksum(folder, &listed.file)?;
         if listed.is_imported {
             known.extend(listed.is_uncopied.then_some(listed.file));

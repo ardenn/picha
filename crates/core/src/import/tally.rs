@@ -45,6 +45,8 @@ pub enum Step {
     Checking,
     /// Reading a file that Immich has already, only to recognise it later.
     Noting,
+    /// Reading a file that the user doesn't want to import, only to recognise it later.
+    Declining,
     Copying,
     /// Reading a copy back. This isn't part of the total, as the copy is on another disk, which can be far faster.
     CheckingCopy,

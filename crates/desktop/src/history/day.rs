@@ -24,6 +24,7 @@ impl Entry {
     pub fn new(job: Job, server: Option<&str>, edit: Option<EditState>) -> Self {
         let name = server.unwrap_or(&job.name).to_owned();
         let title = match job.kind {
+            JobKind::Import if is_decline(&job) => job_row::Kind::Decline(name),
             JobKind::Import => job_row::Kind::Import(name),
             JobKind::Upload => job_row::Kind::Sync(name),
             JobKind::Edit => job_row::Kind::Edit(name),
@@ -38,14 +39,15 @@ impl Entry {
 
     /// What came of it, such as `385 imported, 1 failed`.
     pub fn result(&self) -> String {
-        let verb = match self.job.kind {
-            JobKind::Import => "imported",
-            JobKind::Upload => "uploaded",
-            JobKind::Edit => "changed",
+        let (count, verb) = match self.job.kind {
+            JobKind::Import if is_decline(&self.job) => (self.job.declined, "not imported"),
+            JobKind::Import => (self.job.done, "imported"),
+            JobKind::Upload => (self.job.done, "uploaded"),
+            JobKind::Edit => (self.job.done, "changed"),
         };
         match self.job.failed {
-            0 => format!("{} {verb}", self.job.done),
-            failed => format!("{} {verb}, {failed} failed", self.job.done),
+            0 => format!("{count} {verb}"),
+            failed => format!("{count} {verb}, {failed} failed"),
         }
     }
 
@@ -80,6 +82,11 @@ impl Entry {
         ];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
+}
+
+/// Whether all that came of an import was to leave files where they are, as the user chose.
+fn is_decline(job: &Job) -> bool {
+    job.done == 0 && job.declined > 0
 }
 
 /// A day with a row for each job that started on it.
@@ -220,6 +227,7 @@ pub mod tests {
             done: 7,
             bytes: 0,
             left_out: 0,
+            declined: 0,
             failed: 0,
             known: 0,
             not_reached: 0,

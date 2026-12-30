@@ -147,7 +147,10 @@ pub fn count_new(
     let database = Database::open_default()?;
     for folder in folders {
         let files = source::list(&database, folder)?;
-        let new = files.iter().filter(|file| !file.is_imported).count();
+        let new = files
+            .iter()
+            .filter(|file| !file.is_imported && !file.is_declined)
+            .count();
         report(folder.clone(), new);
     }
     Ok(())

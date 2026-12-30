@@ -189,7 +189,7 @@ impl Report {
             rows.push(expander(title, subtitle, files).upcast());
         }
         let known = match self.job.kind {
-            JobKind::Import => "Imported Before",
+            JobKind::Import => "Dealt With Before",
             JobKind::Upload => "Already in Immich",
             JobKind::Edit => "Changed Before",
         };
@@ -224,6 +224,7 @@ fn words(reason: LeftOut) -> (&'static str, &'static str) {
             "Already in Immich",
             "Not copied, as Immich has a version of them",
         ),
+        LeftOut::Declined => ("Not Imported", "You chose to leave them where they are"),
         LeftOut::Duplicate => ("Duplicates", "The same as another file in this import"),
         LeftOut::SidecarAlone => (
             "Sidecars on Their Own",
@@ -323,6 +324,7 @@ mod tests {
             done: 517,
             bytes: 7_300_000_000,
             left_out: 0,
+            declined: 0,
             failed: 0,
             known: 0,
             not_reached: 0,

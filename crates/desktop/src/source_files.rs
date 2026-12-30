@@ -4,7 +4,7 @@ use std::{path::Path, time::SystemTime};
 
 use adw::{glib, prelude::*};
 use jiff::ZonedDateTime;
-use picha_core::{media::MediaKind, scan::MediaFile, source::SourceFile};
+use picha_core::{database::Withheld, media::MediaKind, scan::MediaFile, source::SourceFile};
 use relm4::{
     adw, gtk,
     typed_view::list::{RelmListItem, TypedListView},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub struct SourceFiles {
-    list: TypedListView<FileRow, gtk::SingleSelection>,
+    list: TypedListView<FileRow, gtk::MultiSelection>,
     /// The files, where done means imported.
     files: FileSet,
 }
@@ -25,12 +25,9 @@ pub struct SourceFiles {
 impl SourceFiles {
     pub fn new() -> Self {
         let files = FileSet::new();
-        let mut list = TypedListView::<FileRow, gtk::SingleSelection>::new();
+        let mut list = TypedListView::<FileRow, gtk::MultiSelection>::new();
         let shows = files.predicate();
         list.add_filter(move |row| shows(&row.marks));
-        // Otherwise the first file would be selected from the start.
-        list.selection_model.set_autoselect(false);
-        list.selection_model.set_can_unselect(true);
         Self { list, files }
     }
 
@@ -38,11 +35,15 @@ impl SourceFiles {
         &self.list.view
     }
 
-    /// Calls `on_change` whenever another file is selected, or none.
-    pub fn connect_selected(&self, on_change: impl Fn() + 'static) {
-        self.list
-            .selection_model
-            .connect_selected_item_notify(move |_| on_change());
+    /// Calls `on_change` whenever other files are selected, or none. It can also be called without a change.
+    pub fn connect_selected(&self, on_change: impl Fn() + Clone + 'static) {
+        let model = &self.list.selection_model;
+        model.connect_selection_changed({
+            let on_change = on_change.clone();
+            move |_, _, _| on_change()
+        });
+        // A selected file can also go away, which doesn't count as a change of the selection.
+        model.connect_items_changed(move |_, _, _, _| on_change());
     }
 
     /// Calls `on_open` with the position of a file that is double-clicked, or when Enter is pressed on it.
@@ -63,7 +64,8 @@ impl SourceFiles {
 
     /// As with `to_view`, for the file that is selected.
     pub fn selected_to_view(&self) -> Option<viewer::Init> {
-        self.to_view(self.list.selection_model.selected())
+        let positions = self.list.selection_model.selection();
+        self.to_view((!positions.is_empty()).then(|| positions.minimum())?)
     }
 
     /// Selects the file with this path, if it is there, and scrolls to it.
@@ -73,7 +75,7 @@ impl SourceFiles {
             row.is_some_and(|row| row.borrow().file.path == path)
         });
         if let Some(position) = position {
-            self.list.selection_model.set_selected(position);
+            self.list.selection_model.select_item(position, true);
             self.list
                 .view
                 .scroll_to(position, gtk::ListScrollFlags::NONE, None);
@@ -82,26 +84,29 @@ impl SourceFiles {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.list.selection_model.selected_item().is_some()
+        !self.list.selection_model.selection().is_empty()
     }
 
-    pub fn selected(&self) -> Option<Selected> {
-        let row = self
-            .list
-            .get_visible(self.list.selection_model.selected())?;
-        let row = row.borrow();
-        Some(Selected {
-            file: row.file.clone(),
-            is_done: row.marks.is_done.clone(),
-            is_matched: row.marks.is_matched.clone(),
-            withheld: row.marks.withheld.clone(),
-        })
+    pub fn selected(&self) -> Vec<Selected> {
+        let positions = self.list.selection_model.selection();
+        // The number of positions, which always fits as each is a `u32`.
+        let count = u32::try_from(positions.size()).unwrap_or(u32::MAX);
+        (0..count)
+            .filter_map(|index| {
+                let row = self.list.get_visible(positions.nth(index))?;
+                let row = row.borrow();
+                Some(Selected {
+                    file: row.file.clone(),
+                    is_done: row.marks.is_done.clone(),
+                    is_matched: row.marks.is_matched.clone(),
+                    withheld: row.marks.withheld.clone(),
+                })
+            })
+            .collect()
     }
 
     pub fn unselect(&self) {
-        self.list
-            .selection_model
-            .set_selected(gtk::INVALID_LIST_POSITION);
+        self.list.selection_model.unselect_all();
     }
 
     pub fn len(&self) -> usize {
@@ -120,6 +125,11 @@ impl SourceFiles {
     /// How many files weren't copied, as Immich has another version of them.
     pub fn uncopied_files(&self) -> usize {
         self.files.matched_files()
+    }
+
+    /// How many files the user chose not to import.
+    pub fn declined_files(&self) -> usize {
+        self.files.withheld_files()
     }
 
     pub fn filter(&self) -> Filter {
@@ -154,7 +164,7 @@ impl SourceFiles {
             is_matched: listed.is_uncopied,
             // Only matters once it is in the library.
             is_unlocated: false,
-            withheld: None,
+            withheld: listed.is_declined.then_some(Withheld::ByUser),
             // The list shows when each was modified.
             taken: None,
         });
@@ -204,7 +214,9 @@ struct FileRowWidgets {
     special: gtk::Label,
     /// Says that the file is imported.
     mark: gtk::Image,
-    /// Make `special` and `mark` follow the file.
+    /// Says that the user chose not to import it.
+    declined: gtk::Image,
+    /// Make `special` and the marks follow the file.
     bindings: Vec<glib::Binding>,
     modified: gtk::Label,
     size: gtk::Label,
@@ -258,6 +270,15 @@ impl RelmListItem for FileRow {
                     add_css_class: "done",
                 },
 
+                #[name = "declined"]
+                gtk::Image {
+                    set_icon_name: Some("media-playback-pause-symbolic"),
+                    set_tooltip_text: Some("Not imported, as you chose"),
+                    // Both are in `style.css`.
+                    add_css_class: "mark",
+                    add_css_class: "warning",
+                },
+
                 #[name = "modified"]
                 gtk::Label {
                     // Lines the dates up, and with that the marks beside them, as each row is laid out by itself.
@@ -284,6 +305,7 @@ impl RelmListItem for FileRow {
             name,
             special,
             mark,
+            declined,
             bindings: Vec::new(),
             modified,
             size,
@@ -308,6 +330,12 @@ impl RelmListItem for FileRow {
             .marks
             .is_done
             .bind_property("value", &widgets.mark, "visible");
+        widgets.bindings.push(binding.sync_create().build());
+        let binding = self
+            .marks
+            .withheld
+            .bind_property("value", &widgets.declined, "visible")
+            .transform_to(|_, reason: &str| Some(!reason.is_empty()));
         widgets.bindings.push(binding.sync_create().build());
         let label = &self.marks.label;
         let binding = label.bind_property("value", &widgets.special, "label");

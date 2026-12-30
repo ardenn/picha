@@ -70,7 +70,7 @@ fn show(output: &mut Output<impl Write, impl Write>, pace: &mut ReadingPace, eve
             if let Some(file) = reading.file {
                 let action = match file.step {
                     Step::Checking => "Checking",
-                    Step::Noting => "Noting",
+                    Step::Noting | Step::Declining => "Noting",
                     Step::Copying => "Importing",
                     Step::CheckingCopy => "Checking the copy of",
                 };
@@ -99,6 +99,7 @@ fn show(output: &mut Output<impl Write, impl Write>, pace: &mut ReadingPace, eve
                 SkipReason::Duplicate => "the same as another file",
                 SkipReason::SidecarAlone => "its photo or video isn't being imported",
                 SkipReason::InImmich => "already in Immich",
+                SkipReason::Declined | SkipReason::DeclinedBefore => "you chose not to import it",
             };
             output.detail(format_args!("Skipped {}: {reason}", path.display()));
             output.file_finished();

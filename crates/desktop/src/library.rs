@@ -503,7 +503,10 @@ impl Component for Library {
         let details = Details::builder()
             .launch((labels, exiftool.clone()))
             .forward(sender.input_sender(), |output| match output {
-                details::Output::Close => Input::Unselect,
+                // It has no buttons for the last two.
+                details::Output::Close
+                | details::Output::Decline
+                | details::Output::ImportDeclined => Input::Unselect,
                 details::Output::ShiftTime => Input::ShiftTime,
                 details::Output::Geotag => Input::LocateSelected,
                 details::Output::View => Input::ViewSelected,
@@ -1067,6 +1070,8 @@ impl Library {
                 .server
                 .as_ref()
                 .map_or(0, |_| self.selected_new().count()),
+            can_decline: 0,
+            declined: 0,
             is_busy: self.activity != Activity::Idle,
             are_frames: self.are_frames_selected(),
         }));
