@@ -22,6 +22,10 @@ const SYNC_CHECK_SHARE: f64 = 0.1;
 /// next to the others.
 const ALMOST_DONE: f64 = 0.98;
 
+/// How much of the bar of a file that is imported is for copying it. The rest is for reading the copy back, which is
+/// usually faster, as cards are slow.
+const COPY_SHARE: f64 = 0.8;
+
 /// How far a job has got, built up from its events.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -125,6 +129,12 @@ pub struct FileProgress {
 
 impl From<FileReading> for FileProgress {
     fn from(file: FileReading) -> Self {
+        // One bar for both, as they belong together.
+        let fraction = match file.step {
+            Step::Copying => COPY_SHARE * file.fraction(),
+            Step::CheckingCopy => COPY_SHARE + (1.0 - COPY_SHARE) * file.fraction(),
+            Step::Checking | Step::Noting | Step::Declining => file.fraction(),
+        };
         Self {
             step: match file.step {
                 Step::Checking => "Checking",
@@ -134,7 +144,7 @@ impl From<FileReading> for FileProgress {
                 Step::CheckingCopy => "Checking the copy",
             },
             size: file.size,
-            fraction: Some(file.fraction()),
+            fraction: Some(fraction),
         }
     }
 }
@@ -849,6 +859,23 @@ mod tests {
         assert_fraction(&progress, 1.0);
         assert_eq!(progress.outcome("uploaded"), "0 uploaded");
         assert_eq!(progress.skipped(), 2);
+    }
+
+    #[test]
+    fn copying_and_checking_the_copy_share_a_bar() {
+        let fraction = |step, done| {
+            let file = FileReading {
+                step,
+                done,
+                size: 100,
+            };
+            (FileProgress::from(file).fraction.unwrap() * 100.0).round()
+        };
+        assert_eq!(fraction(Step::Checking, 100), 100.0);
+        assert_eq!(fraction(Step::Copying, 50), 40.0);
+        assert_eq!(fraction(Step::Copying, 100), 80.0);
+        assert_eq!(fraction(Step::CheckingCopy, 0), 80.0);
+        assert_eq!(fraction(Step::CheckingCopy, 100), 100.0);
     }
 
     #[test]
