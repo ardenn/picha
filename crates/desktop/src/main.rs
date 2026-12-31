@@ -29,6 +29,7 @@ mod thumbnails;
 mod time_zones;
 mod toast;
 mod viewer;
+mod window_size;
 
 use std::path::PathBuf;
 

@@ -69,6 +69,7 @@
           <li>Wait for a server that goes away during an upload, and go on by itself</li>
           <li>Change a server's address and key in the preferences</li>
           <li>Check that an API key has all the permissions Picha needs</li>
+          <li>Open the window at the size it had last time</li>
         </ul>
       </description>
     </release>

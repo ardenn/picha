@@ -48,6 +48,7 @@ use crate::{
     sources::{self, SourceRow},
     toast,
     viewer::{self, Viewer},
+    window_size,
 };
 
 /// The position of the library's row in `App::pages_list`.
@@ -855,6 +856,8 @@ impl Component for App {
         let pages_list = &model.pages_list;
         let jobs_box = &model.jobs_box;
         let widgets = view_output!();
+        // Not any earlier, as that sets the size it has at first.
+        window_size::restore(&root);
         model.select_page();
         ComponentParts { model, widgets }
     }
@@ -2119,19 +2122,20 @@ fn edit_message(summary: &edit::Summary) -> String {
     }
 }
 
-/// Sends `Input::AskToClose` instead of closing the window, while `asks_to_close` says so.
+/// Sends `Input::AskToClose` instead of closing the window, while `asks_to_close` says so. Saves its size when it closes.
 fn hold_closing(
     window: &adw::ApplicationWindow,
     sender: &ComponentSender<App>,
     asks_to_close: Rc<Cell<bool>>,
 ) {
     let sender = sender.clone();
-    window.connect_close_request(move |_| {
+    window.connect_close_request(move |window| {
         if asks_to_close.get() {
             sender.input(Input::AskToClose);
             // Leaves the window open.
             glib::Propagation::Stop
         } else {
+            window_size::save(window);
             glib::Propagation::Proceed
         }
     });
