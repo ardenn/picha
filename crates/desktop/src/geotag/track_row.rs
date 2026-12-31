@@ -16,6 +16,13 @@ use super::session::write_span;
 pub struct TrackRow {
     pub path: PathBuf,
     pub track: Track,
+    /// The time zone to show its times in.
+    pub zone: TimeZone,
+}
+
+#[derive(Debug, Clone)]
+pub enum Input {
+    ShowIn(TimeZone),
 }
 
 #[derive(Debug)]
@@ -25,8 +32,8 @@ pub enum Output {
 
 #[relm4::factory(pub)]
 impl FactoryComponent for TrackRow {
-    type Init = (PathBuf, Track);
-    type Input = ();
+    type Init = (PathBuf, Track, TimeZone);
+    type Input = Input;
     type Output = Output;
     type CommandOutput = ();
     type ParentWidget = adw::ExpanderRow;
@@ -38,6 +45,7 @@ impl FactoryComponent for TrackRow {
             set_use_markup: false,
             set_title: &self.name(),
             set_title_lines: 1,
+            #[watch]
             set_subtitle: &self.summary(),
             set_tooltip_text: self.path.to_str(),
 
@@ -55,11 +63,15 @@ impl FactoryComponent for TrackRow {
     }
 
     fn init_model(
-        (path, track): Self::Init,
+        (path, track, zone): Self::Init,
         _index: &DynamicIndex,
         _sender: FactorySender<Self>,
     ) -> Self {
-        Self { path, track }
+        Self { path, track, zone }
+    }
+
+    fn update(&mut self, Input::ShowIn(zone): Input, _sender: FactorySender<Self>) {
+        self.zone = zone;
     }
 }
 
@@ -69,13 +81,13 @@ impl TrackRow {
         name.to_string_lossy().into_owned()
     }
 
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         let points = match self.track.points().len() {
             1 => "1 point".to_owned(),
             count => format!("{count} points"),
         };
         match self.track.span() {
-            Some(span) => format!("{points} · {}", write_span(span, &TimeZone::system())),
+            Some(span) => format!("{points} · {}", write_span(span, &self.zone)),
             None => points,
         }
     }

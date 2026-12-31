@@ -580,6 +580,7 @@ impl Component for Geotag {
             }
         }
         self.show_wrong_zones(&sender);
+        self.show_track_zone();
         self.update_view(widgets, sender);
     }
 
@@ -602,8 +603,12 @@ impl Component for Geotag {
                     // One that was opened with Picha may be in those folders too.
                     let known: Vec<_> = self.tracks.iter().map(|row| row.path.clone()).collect();
                     let tracks = tracks.into_iter();
-                    self.tracks
-                        .extend(tracks.filter(|(path, _)| !known.contains(path)));
+                    let zone = self.zone();
+                    self.tracks.extend(
+                        tracks
+                            .filter(|(path, _)| !known.contains(path))
+                            .map(|(path, track)| (path, track, zone.clone())),
+                    );
                     self.tracks_changed();
                 }
                 Err(error) => {
@@ -612,10 +617,14 @@ impl Component for Geotag {
                 }
             },
             CommandOutput::Tracks(read) => {
+                let zone = self.zone();
                 for (path, track) in read {
                     let is_known = self.tracks.iter().any(|row| row.path == path);
                     match track {
-                        Ok(track) if !is_known => _ = self.tracks.guard().push_back((path, track)),
+                        Ok(track) if !is_known => {
+                            let row = (path, track, zone.clone());
+                            self.tracks.guard().push_back(row);
+                        }
                         Ok(_) => {}
                         Err(error) => toast::show_error(error),
                     }
@@ -624,6 +633,7 @@ impl Component for Geotag {
             }
         }
         self.show_wrong_zones(&sender);
+        self.show_track_zone();
         self.update_view(widgets, sender);
     }
 }
@@ -664,6 +674,20 @@ impl Geotag {
         }
     }
 
+    /// The time zone to show the times of tracks in, which is that of the photos.
+    fn zone(&self) -> TimeZone {
+        self.session
+            .as_ref()
+            .map_or_else(TimeZone::system, |session| session.first_zone().clone())
+    }
+
+    fn show_track_zone(&self) {
+        let zone = self.zone();
+        if self.tracks.iter().any(|row| row.zone != zone) {
+            self.tracks.broadcast(track_row::Input::ShowIn(zone));
+        }
+    }
+
     /// The time from the start of the first track to the end of the last one.
     fn tracks_summary(&self) -> String {
         let spans = || self.tracks.iter().filter_map(|row| row.track.span());
@@ -671,7 +695,7 @@ impl Geotag {
         let end = spans().map(|(_, end)| end).max();
         start
             .zip(end)
-            .map_or_else(String::new, |span| write_span(span, &TimeZone::system()))
+            .map_or_else(String::new, |span| write_span(span, &self.zone()))
     }
 
     fn counts(&self) -> String {
@@ -1244,6 +1268,10 @@ mod tests {
     /// Makes the page without opening it.
     #[test]
     #[ignore = "needs a desktop, and reads the settings and the database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each step goes on from the one before"
+    )]
     fn places_photos_from_a_track_and_by_hand() {
         adw::init().unwrap();
         let folder = tempfile::tempdir().unwrap();
@@ -1295,7 +1323,9 @@ mod tests {
         });
         page.emit(Input::TracksChosen(vec![track]));
         wait_for("matches the first", &|model, _| {
-            model.counts() == "1 interpolated · 1 unmatched" && model.tracks_title() == "walk.gpx"
+            model.counts() == "1 interpolated · 1 unmatched"
+                && model.tracks_title() == "walk.gpx"
+                && model.tracks_summary() == "11 Oct, 09:00 – 09:01"
         });
         let row = page.model().offset_rows[0].clone();
         row.set_value(-37.0);
@@ -1330,6 +1360,13 @@ mod tests {
             subtitle.is_some_and(|text| text.contains("UTC+03:00, but it was UTC+04:00"))
                 && model.zones_group.is_visible()
                 && widgets.zone_row.is_visible()
+                && model.tracks_summary() == "11 Oct, 10:00 – 10:01"
+                && model
+                    .tracks
+                    .get(0)
+                    .unwrap()
+                    .summary()
+                    .ends_with("10:00 – 10:01")
         });
         let zone_row = page.model().zone_rows[0].1.clone();
         zone_row.set_active(true);
