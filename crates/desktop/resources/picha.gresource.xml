@@ -2,6 +2,7 @@
 <gresources>
   <!-- GTK looks for icons here because `main.rs` sets it as the base path. -->
   <gresource prefix="/dev/makalila/Picha/icons/scalable/actions">
+    <file>chain-symbolic.svg</file>
     <file>cloud-tick-symbolic.svg</file>
   </gresource>
   <!-- For the About dialog when Picha isn't installed. -->

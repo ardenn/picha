@@ -17,6 +17,7 @@ mod log;
 mod menu;
 mod preferences;
 mod progress;
+mod relatives;
 mod report;
 mod review_changes;
 mod server_form;

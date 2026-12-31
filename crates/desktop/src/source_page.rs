@@ -386,6 +386,7 @@ impl Component for SourcePage {
                 | details::Output::ShiftTime
                 | details::Output::Geotag
                 | details::Output::Upload
+                | details::Output::GoTo(_)
                 | details::Output::LeaveOut
                 | details::Output::IncludeInUploads
                 | details::Output::Trash => Input::Unselect,

@@ -14,6 +14,7 @@ use picha_core::{
     local_time::{self, Clock, LocalTime, Recorded},
     media::MediaKind,
     metadata::{self, Metadata, Position},
+    related::Related,
     scan::MediaFile,
     special::Special,
     thumbnail,
@@ -26,7 +27,7 @@ use relm4::{
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use crate::{all_tags, specials};
+use crate::{all_tags, relatives, specials};
 
 /// The longest side of the preview, in pixels. Fills the panel on a screen that doubles everything.
 const PREVIEW_SIDE: u32 = 800;
@@ -47,6 +48,9 @@ pub struct Details {
     contents: Option<Result<Contents, Unreadable>>,
     /// The rows about what is special about a video.
     specials: gtk::ListBox,
+    /// The rows about files that belong together with this one, and whether there are any.
+    related: gtk::ListBox,
+    has_related: bool,
     /// Reads the file that is selected.
     reading: Option<glib::JoinHandle<()>>,
     /// Waits for its thumbnail.
@@ -121,6 +125,8 @@ pub enum Input {
     /// This many files were selected, with this size in all.
     ShowSeveral(usize, u64),
     Locked(Locked),
+    /// These files belong together with the selected one.
+    Related(Vec<Related>),
     /// Whether the file is done may have changed.
     Refresh,
     Contents(PathBuf, Result<Contents, Unreadable>),
@@ -137,6 +143,8 @@ pub enum Output {
     ShiftTime,
     /// Say where the selected files were taken.
     Geotag,
+    /// Select this file instead.
+    GoTo(PathBuf),
     /// Open the selected file in the viewer.
     View,
     /// The same, with the map and charts of a video.
@@ -299,6 +307,15 @@ impl Component for Details {
                     },
                 },
 
+                // Files that belong together with this one.
+                #[local_ref]
+                related -> gtk::ListBox {
+                    set_selection_mode: gtk::SelectionMode::None,
+                    add_css_class: "boxed-list",
+                    #[watch]
+                    set_visible: model.has_related,
+                },
+
                 gtk::Box {
                     set_spacing: 8,
 
@@ -452,10 +469,13 @@ impl Component for Details {
             preview: None,
             contents: None,
             specials: gtk::ListBox::new(),
+            related: gtk::ListBox::new(),
+            has_related: false,
             reading: None,
             waiting: None,
         };
         let specials = &model.specials;
+        let related = &model.related;
         let widgets = view_output!();
         ComponentParts { model, widgets }
     }
@@ -492,6 +512,7 @@ impl Component for Details {
                 self.several = Some((count, size));
             }
             Input::Locked(locked) => self.locked = locked,
+            Input::Related(related) => self.list_related(&related, &sender),
             // Another file can have been selected while these were on their way.
             Input::Contents(path, contents) if self.shows(&path) => {
                 self.contents = Some(contents);
@@ -571,6 +592,20 @@ impl Details {
         self.contents = None;
         self.several = None;
         self.specials.remove_all();
+        self.related.remove_all();
+        self.has_related = false;
+    }
+
+    fn list_related(&mut self, related: &[Related], sender: &ComponentSender<Self>) {
+        self.related.remove_all();
+        self.has_related = !related.is_empty();
+        for other in related {
+            let sender = sender.clone();
+            self.related.append(&relatives::row(other, move |path| {
+                // Only fails if the window has been closed.
+                let _ = sender.output(Output::GoTo(path));
+            }));
+        }
     }
 
     fn list_specials(&self, sender: &ComponentSender<Self>) {

@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -23,6 +23,7 @@ use picha_core::{
     local_time::{self, LocalTimeError},
     location::{self, LocationError},
     media::MediaKind,
+    related::{self, Relatives},
     scan::MediaFile,
     still,
     sync::Unlocated,
@@ -42,6 +43,7 @@ use crate::{
     filter_menu::{self, FilterMenu},
     kinds::Kinds,
     progress::Activity,
+    relatives,
     shift_time::{self, ShiftTime},
     source_page::After,
     sources,
@@ -81,6 +83,8 @@ pub struct Library {
     shown: Vec<MediaFile>,
     /// Files that any server has, and so can't be changed any more.
     uploaded: HashSet<PathBuf>,
+    /// What belongs to each file. Those that stand alone aren't in it.
+    relatives: HashMap<PathBuf, Relatives>,
     /// The dialog that was opened last. It stops working if this is dropped.
     shift_time: Option<Controller<ShiftTime>>,
     /// New photos of which it isn't known whether they have a location.
@@ -132,6 +136,8 @@ pub enum Input {
     ViewMap,
     /// Select this file and scroll to it, as the viewer showed it last.
     Reveal(PathBuf),
+    /// The same, but for a file that the filters may hide.
+    GoTo(PathBuf),
     /// Move the selected files to the trash, if they were all saved from videos.
     Trash,
     /// Close the details.
@@ -247,6 +253,7 @@ pub struct Contents {
     to_locate: Vec<MediaFile>,
     /// Those that any server has.
     uploaded: HashSet<PathBuf>,
+    relatives: HashMap<PathBuf, Relatives>,
 }
 
 #[relm4::component(pub)]
@@ -520,6 +527,7 @@ impl Component for Library {
                 details::Output::View => Input::ViewSelected,
                 details::Output::ViewMap => Input::ViewMap,
                 details::Output::Upload => Input::UploadSelected,
+                details::Output::GoTo(path) => Input::GoTo(path),
                 details::Output::RejectMatch => Input::RejectMatches,
                 details::Output::LeaveOut => Input::LeaveOut,
                 details::Output::IncludeInUploads => Input::IncludeInUploads,
@@ -539,6 +547,7 @@ impl Component for Library {
             details,
             shown: Vec::new(),
             uploaded: HashSet::new(),
+            relatives: HashMap::new(),
             shift_time: None,
             to_locate: Vec::new(),
             located: HashSet::new(),
@@ -672,6 +681,13 @@ impl Component for Library {
                 self.select(&HashSet::from([path]));
                 self.grid.view.grab_focus();
             }
+            Input::GoTo(path) => {
+                if !self.shows(&path) {
+                    self.set_kinds(Kinds::All);
+                    self.set_filter(Filter::All);
+                }
+                sender.input(Input::Reveal(path));
+            }
             Input::Trash if self.shown.is_empty() => {}
             Input::Trash if self.are_frames_selected() => {
                 let photos = self.shown.iter().map(|file| file.path.clone()).collect();
@@ -697,6 +713,12 @@ impl Component for Library {
             } if self.folder.as_ref() == Some(&folder) && self.server == server => {
                 self.uploaded = contents.uploaded;
                 self.show(&folder, contents.files);
+                self.relatives = contents.relatives;
+                self.files.set_relatives(|path| {
+                    let relatives = self.relatives.get(path)?;
+                    Some(relatives::summary(relatives))
+                });
+                self.show_related();
                 self.update_locked();
                 self.to_locate = contents.to_locate;
                 self.locate(&sender);
@@ -1068,7 +1090,27 @@ impl Library {
             self.details.emit(details::Input::AwaitThumbnail(thumbnail));
         }
         self.shown = files;
+        self.show_related();
         self.update_locked();
+    }
+
+    /// Tells the panel what belongs to the selected file. Several don't have a list, as it wouldn't say which of them
+    /// each belongs to.
+    fn show_related(&self) {
+        let related = match self.shown.as_slice() {
+            [file] => self.relatives.get(&file.path),
+            _ => None,
+        };
+        let others = related.map(|relatives| relatives.others.clone());
+        self.details
+            .emit(details::Input::Related(others.unwrap_or_default()));
+    }
+
+    /// Whether the filters let this file through.
+    fn shows(&self, path: &Path) -> bool {
+        let count = self.grid.selection_model.n_items();
+        let mut tiles = (0..count).filter_map(|position| self.grid.get_visible(position));
+        tiles.any(|tile| tile.borrow().file.path == path)
     }
 
     /// Tells the panel whether the selected files can be changed.
@@ -1518,7 +1560,17 @@ fn list(folder: &Path, server: Option<&ServerId>) -> Contents {
         })
         .collect();
     files.sort_by(|a, b| newest_first((&a.file, a.taken), (&b.file, b.taken)));
+    let all: Vec<_> = files.iter().map(|listed| listed.file.clone()).collect();
+    let relatives = database
+        .as_ref()
+        .map(|database| related::find(database, folder, &all));
+    let relatives = relatives.transpose().unwrap_or_else(|error| {
+        let error = anyhow::Error::from(error);
+        warn!("could not look for files that belong together: {error:#}");
+        None
+    });
     Contents {
+        relatives: relatives.unwrap_or_default(),
         files,
         to_locate,
         uploaded,
@@ -1565,6 +1617,8 @@ struct TileWidgets {
     withheld: gtk::Image,
     /// Says what stands out about a video.
     special: gtk::Label,
+    /// Says that the file belongs together with others.
+    related: gtk::Image,
     /// Make the marks follow the tile.
     bindings: Vec<glib::Binding>,
     name: gtk::Label,
@@ -1647,6 +1701,18 @@ impl RelmGridItem for Tile {
                         add_css_class: "warning",
                     },
 
+                    #[name = "related"]
+                    add_overlay = &gtk::Image {
+                        // In `resources`.
+                        set_icon_name: Some("chain-symbolic"),
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::End,
+                        set_margin_all: 6,
+                        // Both are in `style.css`.
+                        add_css_class: "mark",
+                        add_css_class: "related",
+                    },
+
                     #[name = "special"]
                     add_overlay = &gtk::Label {
                         set_halign: gtk::Align::End,
@@ -1684,6 +1750,7 @@ impl RelmGridItem for Tile {
             warning,
             withheld,
             special,
+            related,
             bindings: Vec::new(),
             name,
             reason,
@@ -1712,11 +1779,16 @@ impl RelmGridItem for Tile {
             .map(|(mark, widget)| mark.bind_property("value", widget, "visible"))
             .map(|binding| binding.sync_create().build())
             .into();
-        let texts: [(_, &gtk::Widget, _); 2] = [
+        let texts: [(_, &gtk::Widget, _); 3] = [
             (&self.marks.label, widgets.special.upcast_ref(), "label"),
             (
                 &self.marks.withheld,
                 widgets.withheld.upcast_ref(),
+                "tooltip-text",
+            ),
+            (
+                &self.marks.relatives,
+                widgets.related.upcast_ref(),
                 "tooltip-text",
             ),
         ];

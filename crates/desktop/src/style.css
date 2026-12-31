@@ -37,6 +37,12 @@
   color: #6b4700;
 }
 
+/* Belongs together with other files. */
+.mark.related {
+  background-color: #dcebea;
+  color: #265457;
+}
+
 /* What stands out about a video, such as its frame rate. */
 .special {
   border-radius: 5px;

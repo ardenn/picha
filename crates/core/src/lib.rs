@@ -24,6 +24,7 @@ pub mod pace;
 pub mod preview;
 pub mod recipe;
 mod recorder;
+pub mod related;
 pub mod scan;
 mod server_id;
 pub mod servers;

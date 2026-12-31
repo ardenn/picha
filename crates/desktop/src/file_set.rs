@@ -93,6 +93,8 @@ pub struct Marks {
     pub reason: Rc<Cell<Option<Withheld>>>,
     /// What stands out about a video, or nothing.
     pub label: StringBinding,
+    /// What it belongs to, such as the video it was made from, or nothing.
+    pub relatives: StringBinding,
     /// When it was taken, in local time. `None` if it isn't known, or not yet.
     pub taken: Rc<Cell<Option<DateTime>>>,
 }
@@ -262,6 +264,13 @@ impl FileSet {
     pub fn set_label(&self, path: &Path, label: String) {
         if let Some(marks) = self.marks.get(path) {
             marks.label.set_value(label);
+        }
+    }
+
+    /// Says what a file belongs to, for each that `summary` knows, and nothing for the others.
+    pub fn set_relatives(&self, summary: impl Fn(&Path) -> Option<String>) {
+        for (path, marks) in &self.marks {
+            marks.relatives.set_value(summary(path).unwrap_or_default());
         }
     }
 
