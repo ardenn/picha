@@ -7,7 +7,7 @@ use picha_core::{
     ServerId,
     config::{self, Config, ServerConfig},
     connection::{Connection, api_key_from_env, find_connection},
-    immich::{Client, Url, User, is_exposed, parse_address},
+    immich::{Client, PERMISSIONS, Url, User, is_exposed, parse_address},
     keyring::{ApiKey, check_keyring, load_api_key},
     servers::{ServerError, add_server, edit_server, remove_server, set_default_server},
 };
@@ -175,15 +175,22 @@ fn format_table<const N: usize>(rows: &[[String; N]]) -> String {
 pub async fn show_status(id: Option<&ServerId>) -> anyhow::Result<()> {
     let connection = find_connection(id).await?;
     println!("Server: {} ({})", connection.name, connection.address);
-    let user = test(&connection).await?;
+    let client = Client::new(&connection.address, connection.api_key.as_str())?;
+    let user = client.current_user().await;
+    let user = user.with_context(|| could_not_connect(&connection))?;
     println!("User: {}", describe(&user));
     Ok(())
 }
 
+/// Makes sure that a server can be used before it is saved.
 async fn test(connection: &Connection) -> anyhow::Result<User> {
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
-    let user = client.current_user().await;
-    user.with_context(|| format!("could not connect to {}", connection.address))
+    let user = client.check_key().await;
+    user.with_context(|| could_not_connect(connection))
+}
+
+fn could_not_connect(connection: &Connection) -> String {
+    format!("could not connect to {}", connection.address)
 }
 
 /// Called before asking for a key, so that nobody types one in for nothing.
@@ -204,7 +211,13 @@ fn ask(question: &str) -> io::Result<String> {
 }
 
 fn ask_for_key() -> anyhow::Result<ApiKey> {
-    println!("Create an API key in Immich, under Account Settings > API Keys.");
+    println!(
+        "Create an API key in Immich, under Account Settings > API Keys, with these permissions:"
+    );
+    print!(
+        "{}",
+        format_table(&PERMISSIONS.map(|(name, reason)| [format!("  {name}"), reason.to_owned()]))
+    );
     read_key("API key (hidden as you type): ")?.context("no API key was entered")
 }
 

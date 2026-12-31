@@ -26,6 +26,9 @@ pub enum ImmichError {
     /// The API key lacks this permission, if Immich says which one.
     #[error("the API key isn't allowed to do this{}", needed(permission.as_deref()))]
     Forbidden { permission: Option<String> },
+    /// The API key lacks these of the permissions Picha needs.
+    #[error("the API key lacks {}. Edit the key in Immich, or create another", list(.0))]
+    LacksPermissions(Vec<&'static str>),
     /// Something in front of Immich answers instead of it.
     #[error("Immich isn't ready. It may be starting")]
     NotReady,
@@ -51,7 +54,7 @@ impl ImmichError {
     /// Whether the API key lacks a permission.
     #[must_use]
     pub fn is_forbidden(&self) -> bool {
-        matches!(self, Self::Forbidden { .. })
+        matches!(self, Self::Forbidden { .. } | Self::LacksPermissions(_))
     }
 
     /// Whether the same request could work a little later.
@@ -72,6 +75,7 @@ impl ImmichError {
             | Self::ModifiedTime(_)
             | Self::Unauthorised
             | Self::Forbidden { .. }
+            | Self::LacksPermissions(_)
             | Self::UnexpectedReply => false,
         }
     }
@@ -125,6 +129,15 @@ fn is_silence(error: &(dyn Error + 'static)) -> bool {
 /// Whether the name of the server couldn't be looked up. The HTTP client has no type for that, only this text.
 fn is_unknown_name(error: &(dyn Error + 'static)) -> bool {
     error.to_string().starts_with("dns error")
+}
+
+/// Writes "the permission a", or "the permissions a, b and c".
+fn list(permissions: &[&str]) -> String {
+    match permissions {
+        [] => "no permission".to_owned(),
+        [one] => format!("the permission {one}"),
+        [first @ .., last] => format!("the permissions {} and {last}", first.join(", ")),
+    }
 }
 
 /// Completes the message about a missing permission.

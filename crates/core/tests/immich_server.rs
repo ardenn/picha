@@ -24,7 +24,7 @@ fn api_key() -> String {
 #[tokio::test]
 #[ignore = "needs the test server"]
 async fn identifies_the_test_user() {
-    let user = client(&api_key()).current_user().await.unwrap();
+    let user = client(&api_key()).check_key().await.unwrap();
     assert_eq!(user.email, "admin@picha.test");
 }
 

@@ -6,7 +6,7 @@ use picha_core::{
     ServerId,
     config::{self, Config, ServerConfig},
     connection::{Connection, api_key_from_env},
-    immich::{Client, Url, is_exposed, parse_address},
+    immich::{Client, PERMISSIONS, Url, is_exposed, parse_address},
     keyring::{ApiKey, load_api_key},
     servers::{add_server, edit_server},
 };
@@ -97,6 +97,14 @@ impl Component for ServerForm {
                     },
                 },
 
+                // A row that opens to show more rows.
+                #[name = "permissions_row"]
+                adw::ExpanderRow {
+                    set_title: "Permissions the Key Needs",
+                    set_subtitle: "Pick only these when you create it",
+                    set_expanded: matches!(model.purpose, Purpose::Add(_)),
+                },
+
                 // An `EntryRow` that hides what is typed.
                 #[name = "key_row"]
                 adw::PasswordEntryRow {
@@ -172,6 +180,11 @@ impl Component for ServerForm {
             error: String::new(),
         };
         let widgets = view_output!();
+        for (name, reason) in PERMISSIONS {
+            widgets
+                .permissions_row
+                .add_row(&permission_row(name, reason));
+        }
         ComponentParts { model, widgets }
     }
 
@@ -283,6 +296,28 @@ impl ServerForm {
     }
 }
 
+/// Shows a permission, with a button to copy its name.
+fn permission_row(name: &'static str, reason: &str) -> adw::ActionRow {
+    let button = gtk::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    button.connect_clicked(move |button| {
+        button.clipboard().set_text(name);
+        button.set_icon_name("object-select-symbolic");
+        button.set_tooltip_text(Some("Copied"));
+    });
+    // A list row with a title and subtitle, and room for widgets at either end.
+    let row = adw::ActionRow::builder()
+        .title(name)
+        .subtitle(reason)
+        .build();
+    row.add_suffix(&button);
+    row
+}
+
 /// Whether `new` isn't the address that the server has now.
 fn is_moved(server: &ServerConfig, new: &Url) -> bool {
     parse_address(&server.url).ok().as_ref() != Some(new)
@@ -325,7 +360,7 @@ async fn change(id: ServerId, old: &ServerConfig, details: Details) -> anyhow::R
     };
     if needs_check {
         let client = Client::new(&connection.address, connection.api_key.as_str())?;
-        client.current_user().await?;
+        client.check_key().await?;
     }
     edit_server(&connection).await?;
     Ok(connection)
@@ -344,7 +379,7 @@ async fn add(details: Details) -> anyhow::Result<Connection> {
         api_key: details.api_key,
     };
     let client = Client::new(&connection.address, connection.api_key.as_str())?;
-    client.current_user().await?;
+    client.check_key().await?;
     add_server(&connection).await?;
     Ok(connection)
 }

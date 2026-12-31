@@ -37,6 +37,20 @@ const SEARCH_PAGE: u32 = 1000;
 /// How much of a file is read at a time during an upload: 64 KiB.
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
+/// The permissions an API key needs, and what each is for.
+pub const PERMISSIONS: [(&str, &str); 3] = [
+    ("user.read", "Checking the key, and showing whose it is"),
+    (
+        "asset.upload",
+        "Asking which files Immich has, and uploading",
+    ),
+    (
+        "asset.read",
+        "Finding photos that were uploaded before you used Picha",
+    ),
+];
+/// The permission that includes all others.
+const EVERYTHING: &str = "all";
 /// How Immich begins the message about an API key that may not do something. The permission comes after it.
 const MISSING_PERMISSION: &str = "Missing required permission: ";
 
@@ -112,6 +126,30 @@ impl Client {
             api_url,
             upload_patience: UPLOAD_PATIENCE,
         })
+    }
+
+    /// Makes sure that the API key works and has all of [`PERMISSIONS`], and returns the user it belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server can't be reached or rejects the key, or if the key lacks a permission.
+    pub async fn check_key(&self) -> Result<User, ImmichError> {
+        // Needs no permission itself.
+        let request = self
+            .http
+            .get(format!("{}/api-keys/me", self.api_url))
+            .timeout(REQUEST_TIMEOUT);
+        let key: KeyReply = send(request).await?.json().await?;
+        let has = |name: &str| key.permissions.iter().any(|known| known == name);
+        let missing: Vec<_> = PERMISSIONS
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| !has(name) && !has(EVERYTHING))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ImmichError::LacksPermissions(missing));
+        }
+        self.current_user().await
     }
 
     /// Returns the user the API key belongs to, which also shows that the key works.
@@ -302,6 +340,11 @@ async fn send(request: RequestBuilder) -> Result<Response, ImmichError> {
     Err(ImmichError::Refused { status, message })
 }
 
+#[derive(Deserialize)]
+struct KeyReply {
+    permissions: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct CheckRequest {
     assets: Vec<CheckItem>,
@@ -428,6 +471,41 @@ mod tests {
         let user = client(&server.uri()).current_user().await.unwrap();
 
         assert_eq!(user.email, "admin@picha.test");
+    }
+
+    /// Checks a key with these permissions, on a server that knows its user.
+    async fn check_key_with(permissions: &[&str]) -> Result<User, ImmichError> {
+        let server = MockServer::start().await;
+        let user = json!({ "id": "u1", "name": "Admin", "email": "admin@picha.test" });
+        let key = json!({ "id": "k1", "name": "Picha", "permissions": permissions });
+        for (address, reply) in [("/api/users/me", user), ("/api/api-keys/me", key)] {
+            Mock::given(method("GET"))
+                .and(path(address))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+                .mount(&server)
+                .await;
+        }
+        client(&server.uri()).check_key().await
+    }
+
+    #[tokio::test]
+    async fn accepts_a_key_with_all_it_needs() {
+        let enough = ["asset.read", "asset.upload", "user.read", "album.read"];
+        assert!(check_key_with(&enough).await.is_ok());
+        assert!(check_key_with(&["all"]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn names_every_permission_a_key_lacks() {
+        let error = check_key_with(&["asset.upload"]).await.unwrap_err();
+        assert!(error.is_forbidden());
+        assert_eq!(
+            error.to_string(),
+            "the API key lacks the permissions user.read and asset.read. Edit the key in Immich, or create another"
+        );
+        let error = check_key_with(&["asset.upload", "user.read"]).await;
+        let message = error.unwrap_err().to_string();
+        assert!(message.starts_with("the API key lacks the permission asset.read."));
     }
 
     #[tokio::test]
