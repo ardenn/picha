@@ -10,6 +10,9 @@ preferences. Only the files there are changed and uploaded.
 2. Look at what is new. You can open photos and videos there without importing them.
 3. Press **Import**. When it is done, **Review** leads to the new files in your library.
 
+A row at the bottom of the sidebar shows the progress, and stays there afterwards with what happened to each file.
+**History** has the same for all earlier jobs.
+
 ## Where files go
 
 Copies go in a folder with the date of the import, and keep the folders they had on the card. If a name is taken by
@@ -29,14 +32,26 @@ too.
 Picha recognises files by their contents. It remembers everything it has imported, even if you delete the file from the
 import folder later.
 
+## Files you don't want
+
+Select them on the source's page and press **Don't Import**. They stay where they are and no longer count as new, on any
+card. Picha reads each of them once for this, so that it recognises them.
+
+They are under **Not Imported** on the source's page. To import some after all, select them there and press **Import**.
+
+To import files but not upload them, [leave them out of uploads](/guides/upload/#leave-files-out-yourself).
+
 ## Photos that are in Immich already
 
 If you uploaded photos some other way before, Picha looks for them by name and time before it copies anything. If it
 finds any, it asks what to do:
 
 - **Already in Immich:** they count as imported and aren't copied, unless you turn on **Import Them Too**.
-- **Probably passed over:** they aren't in Immich, but later photos are. They are imported and **left out of uploads**,
-  unless you turn that off.
+- **Probably passed over:** they aren't in Immich, but later photos are. Unless you choose something else, they are
+  imported and [left out of uploads](/guides/upload/#what-picha-leaves-out).
+- **New:** everything else.
+
+For the last two, you choose between **Import**, **Import, but Don't Upload** and **Don't Import**.
 
 **Compare with Immich…**, in the menu beside **Import**, always shows this. Photos that were renamed or whose time was
 corrected look new, as Picha goes by the name and time.

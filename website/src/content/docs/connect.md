@@ -15,7 +15,8 @@ In Immich, open **Account Settings**, then **API Keys**, and make a key with onl
 
 ## 2. Enter it in Picha
 
-Open Picha, and enter the address of your server and the key. Picha checks both with your server. The key is kept in
+Open Picha, and enter the address of your server and the key. Picha checks both with your server, and
+says which permissions are missing. The key is kept in
 your desktop's keyring, not in a file.
 
 :::caution
@@ -33,5 +34,5 @@ Nothing is copied until you [import](/guides/import/).
 **Preferences** → **Servers** lists them, and one is the default. Each has its own key, which is never sent to another
 server.
 
-To change the address or key of a server, use the [command line](/reference/command-line/#servers) for now:
-`picha server edit <ID>`.
+The pencil beside a server changes its name, address or key. Only do that for the same Immich, such as when it moves to
+another address. Add another Immich as a new server, as Picha remembers what it has uploaded to each.
