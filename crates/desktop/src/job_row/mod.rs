@@ -875,7 +875,12 @@ impl JobRow {
         } else if self.progress.is_paused() {
             let time_left = self.time_left.clone();
             let time_left = time_left.filter(|_| self.progress.is_pausing());
-            let parts = [Some(self.progress.status.clone()), time_left];
+            // The headline is the status until there are results.
+            let status = self
+                .progress
+                .has_results()
+                .then(|| self.progress.status.clone());
+            let parts = [status, time_left];
             parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
         } else {
             self.time_left.clone().unwrap_or_default()
