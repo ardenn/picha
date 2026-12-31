@@ -2209,6 +2209,8 @@ fn upload_message(summary: &sync::Summary) -> String {
     }
     let mut parts = vec![if uploaded == 0 && summary.held_back == 0 {
         "Nothing new to upload".to_owned()
+    } else if uploaded == 0 {
+        "Nothing uploaded".to_owned()
     } else {
         format!("{uploaded} uploaded")
     }];

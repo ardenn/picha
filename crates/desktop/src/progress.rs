@@ -37,6 +37,8 @@ pub struct Progress {
     /// Imported or uploaded.
     succeeded: usize,
     skipped: usize,
+    /// How many files weren't uploaded for having no location. They are among the skipped ones.
+    held_back: usize,
     /// Files of the total that failed. `failures` also has those from the scan.
     failed: usize,
     /// Whether the files that need nothing have been left out of the total.
@@ -251,13 +253,14 @@ impl Progress {
             }
             SyncEvent::Skipped {
                 reason:
-                    sync::SkipReason::AlreadyInImmich
+                    reason @ (sync::SkipReason::AlreadyInImmich
                     | sync::SkipReason::NoLocation
                     | sync::SkipReason::Matched
-                    | sync::SkipReason::Withheld(_),
+                    | sync::SkipReason::Withheld(_)),
                 ..
             } => {
                 self.skipped += 1;
+                self.held_back += usize::from(matches!(reason, sync::SkipReason::NoLocation));
                 // Before that, they aren't part of the total.
                 self.processed += usize::from(self.is_total_known);
             }
@@ -497,10 +500,21 @@ impl Progress {
 
     /// What came of it. `verb` is what happens to the files that work, such as "imported".
     pub fn outcome(&self, verb: &str) -> String {
-        match self.failures.len() {
+        let result = match self.failures.len() {
+            0 if self.did_nothing() => format!("Nothing {verb}"),
             0 => format!("{} {verb}", self.succeeded),
             failed => format!("{} {verb}, {failed} failed", self.succeeded),
+        };
+        match self.held_back {
+            0 => result,
+            1 => format!("{result} · 1 has no location"),
+            held_back => format!("{result} · {held_back} have no location"),
         }
+    }
+
+    /// Whether files without a location are all there was, so that none was uploaded.
+    pub fn did_nothing(&self) -> bool {
+        self.succeeded == 0 && self.held_back > 0
     }
 
     pub fn skipped(&self) -> usize {
@@ -835,6 +849,31 @@ mod tests {
         assert_fraction(&progress, 1.0);
         assert_eq!(progress.outcome("uploaded"), "0 uploaded");
         assert_eq!(progress.skipped(), 2);
+    }
+
+    #[test]
+    fn says_why_nothing_was_uploaded() {
+        let held_back = || SyncEvent::Skipped {
+            path: path(),
+            reason: sync::SkipReason::NoLocation,
+        };
+        let mut progress = after([SyncEvent::Found { files: 3 }, held_back()]);
+        assert!(progress.did_nothing());
+        assert_eq!(
+            progress.outcome("uploaded"),
+            "Nothing uploaded · 1 has no location"
+        );
+        progress.apply_sync(held_back());
+        progress.apply_sync(SyncEvent::Checked {
+            to_upload: 1,
+            bytes: 100,
+        });
+        progress.apply_sync(SyncEvent::Uploaded { path: path() });
+        assert!(!progress.did_nothing());
+        assert_eq!(
+            progress.outcome("uploaded"),
+            "1 uploaded · 2 have no location"
+        );
     }
 
     #[test]

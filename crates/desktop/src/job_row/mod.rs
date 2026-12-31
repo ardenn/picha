@@ -751,7 +751,7 @@ impl JobRow {
 
     fn ending_icon(&self) -> &'static str {
         match &self.state {
-            _ if self.needs_attention() => "dialog-warning-symbolic",
+            _ if self.needs_attention() || self.progress.did_nothing() => "dialog-warning-symbolic",
             State::Ended {
                 outcome: Outcome::Cancelled,
                 ..
