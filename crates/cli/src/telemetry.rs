@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use picha_core::{
     CancellationToken,
     exiftool::Exiftool,
-    overlay::{self, Colours, Overlay},
+    make_video::{self, Colours, NewVideo},
 };
 use picha_telemetry::{Recording, chapters::find_chapters, export::Format, track::totals};
 
@@ -50,11 +50,12 @@ pub fn run(
 pub async fn save_overlay(video: PathBuf, copy: PathBuf) -> anyhow::Result<()> {
     let (exiftool, task) = Exiftool::new();
     tokio::spawn(task);
-    let overlay = Overlay {
+    let new = NewVideo {
         video,
         copy: copy.clone(),
         replace: false,
-        colours: Colours::default(),
+        speed: 1,
+        telemetry: Some(Colours::default()),
     };
     let on_progress = |done: f64| {
         // Only for the user to see, so it doesn't matter if it fails.
@@ -72,7 +73,7 @@ pub async fn save_overlay(video: PathBuf, copy: PathBuf) -> anyhow::Result<()> {
             }
         }
     });
-    let result = overlay::save(&exiftool, overlay, on_progress, cancel).await;
+    let result = make_video::save(&exiftool, new, on_progress, cancel).await;
     eprintln!();
     result.context("could not save the video with its telemetry")?;
     println!("Saved {}", copy.display());

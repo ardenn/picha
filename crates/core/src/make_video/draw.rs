@@ -355,7 +355,7 @@ mod tests {
 
     /// How many pixels of a panel have about this colour, and are opaque.
     fn count(panel: Panel, time: f64, Colour(red, green, blue): Colour) -> usize {
-        let ride = Ride::new(&stretches()).unwrap();
+        let ride = Ride::new(&stretches(), 1).unwrap();
         let pixels = draw(panel, SIZE, &ride, &ride.at(time), Colours::default()).unwrap();
         let area = panel.area(SIZE.0, SIZE.1);
         assert_eq!(

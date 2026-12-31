@@ -2,7 +2,8 @@
 
 use picha_telemetry::{GpsPoint, track::distance};
 
-/// The speed is the average of what the GPS measured within this many seconds, as single values jump about.
+/// The speed is the average of what the GPS measured within this many seconds, as single values jump about. This and
+/// the two below are as seen by someone who watches, so they span more of a ride that is shown faster.
 const SMOOTHING: f64 = 0.5;
 /// The GPS counts as lost this many seconds after its last point. Shorter gaps aren't worth showing.
 const PATIENCE: f64 = 1.0;
@@ -24,6 +25,8 @@ pub(super) struct Ride {
     pub stretches: Vec<Vec<Node>>,
     /// The highest speed, in km/h.
     pub top: f64,
+    /// How many times as fast the ride is shown.
+    pace: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,8 +72,9 @@ pub(super) struct Texts {
 }
 
 impl Ride {
-    /// Returns `None` if there are no points.
-    pub fn new(stretches: &[Vec<GpsPoint>]) -> Option<Self> {
+    /// Prepares a ride that is shown `speed` times as fast. Returns `None` if there are no points.
+    pub fn new(stretches: &[Vec<GpsPoint>], speed: u32) -> Option<Self> {
+        let pace = f64::from(speed);
         let first = *stretches.iter().flatten().next()?;
         let mut gone = 0.0;
         let mut heading = None;
@@ -79,7 +83,7 @@ impl Ride {
             .filter(|stretch| !stretch.is_empty())
             .map(|stretch| {
                 let (mut counted, mut turned) = (stretch[0], stretch[0]);
-                let speeds = smooth_speeds(stretch);
+                let speeds = smooth_speeds(stretch, SMOOTHING * pace);
                 let nodes = stretch.iter().zip(speeds).map(|(point, speed)| {
                     let moved = distance(&counted, point);
                     if moved >= MIN_DISTANCE {
@@ -105,7 +109,11 @@ impl Ride {
             .collect();
         let speeds = stretches.iter().flatten().map(|node| node.speed);
         let top = speeds.fold(LEAST_TOP, f64::max);
-        Some(Self { stretches, top })
+        Some(Self {
+            stretches,
+            top,
+            pace,
+        })
     }
 
     /// The most southern and western place, and the most northern and eastern one. `None` if the camera hardly moved.
@@ -128,9 +136,11 @@ impl Ride {
         (extent >= MIN_EXTENT).then_some((low, high))
     }
 
+    /// What to show at `time`, in seconds from the start of the original.
     pub fn at(&self, time: f64) -> Moment {
         let now = self.find(time);
-        let steady = (time * CHANGES).floor() / CHANGES;
+        let step = self.pace / CHANGES;
+        let steady = (time / step).floor() * step;
         // The first number shouldn't wait for the next change.
         let read = self.find(steady).or(now);
         // Neither may show something that the other says is lost.
@@ -157,18 +167,19 @@ impl Ride {
 
     /// Where the camera was, and whether the GPS knew that. `None` before the first point.
     fn find(&self, time: f64) -> Option<(Node, bool)> {
+        let patience = PATIENCE * self.pace;
         let started = self
             .stretches
             .partition_point(|stretch| stretch[0].time <= time);
         let Some(stretch) = started.checked_sub(1).map(|last| &self.stretches[last]) else {
             let first = self.stretches[0][0];
-            return (first.time - time <= PATIENCE).then_some((first, true));
+            return (first.time - time <= patience).then_some((first, true));
         };
         let passed = stretch.partition_point(|node| node.time <= time);
         let last = stretch[passed - 1];
         Some(match stretch.get(passed) {
             Some(next) => (between(&last, next, time), true),
-            None => (last, time - last.time <= PATIENCE),
+            None => (last, time - last.time <= patience),
         })
     }
 }
@@ -189,17 +200,17 @@ fn between(last: &Node, next: &Node, time: f64) -> Node {
     }
 }
 
-/// The speeds in km/h, each averaged with those around it.
-fn smooth_speeds(stretch: &[GpsPoint]) -> Vec<f64> {
+/// The speeds in km/h, each averaged with those up to `reach` seconds away.
+fn smooth_speeds(stretch: &[GpsPoint], reach: f64) -> Vec<f64> {
     let time = |point: &GpsPoint| point.video_time.as_secs_f64();
     let (mut start, mut end, mut sum) = (0, 0, 0.0);
     let mut speeds = Vec::with_capacity(stretch.len());
     for point in stretch {
-        while end < stretch.len() && time(&stretch[end]) <= time(point) + SMOOTHING {
+        while end < stretch.len() && time(&stretch[end]) <= time(point) + reach {
             sum += stretch[end].speed;
             end += 1;
         }
-        while time(&stretch[start]) < time(point) - SMOOTHING {
+        while time(&stretch[start]) < time(point) - reach {
             sum -= stretch[start].speed;
             start += 1;
         }
@@ -276,7 +287,7 @@ pub(super) mod tests {
     }
 
     fn ride() -> Ride {
-        Ride::new(&stretches()).unwrap()
+        Ride::new(&stretches(), 1).unwrap()
     }
 
     #[test]
@@ -312,6 +323,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_faster_ride_changes_as_often_for_whoever_watches() {
+        // Goes back and forth between 0 and 20 m/s every second.
+        let mut stretch: Vec<_> = (0..=600).map(point).collect();
+        for (point, tenths) in stretch.iter_mut().zip(0..) {
+            point.speed = if tenths / 10 % 2 == 0 { 0.0 } else { 20.0 };
+        }
+        let spread = |speed| {
+            let ride = Ride::new(&[stretch.clone()], speed).unwrap();
+            let speeds: Vec<_> = (100..500)
+                .map(|tenths| ride.at(f64::from(tenths) / 10.0).speed.unwrap() * ride.top)
+                .collect();
+            speeds.iter().copied().fold(0.0, f64::max) - speeds.iter().copied().fold(99.0, f64::min)
+        };
+        assert!(
+            spread(1) > 50.0 && spread(8) < 10.0,
+            "{} {}",
+            spread(1),
+            spread(8)
+        );
+
+        let ride = Ride::new(&stretches(), 8).unwrap();
+        let distance = |time| ride.at(time).texts.distance;
+        assert_eq!(distance(4.0), distance(7.9));
+        assert_ne!(distance(4.0), distance(8.0));
+        // A gap of 4 seconds passes in half a second.
+        assert!(ride.at(10.0).speed.is_some());
+    }
+
+    #[test]
     fn knows_nothing_before_the_first_point() {
         let early = ride().at(1.0);
         assert_eq!((early.place, early.speed), (None, None));
@@ -330,9 +370,9 @@ pub(super) mod tests {
     #[test]
     fn has_no_outline_of_a_camera_that_stays() {
         assert!(ride().bounds().is_some());
-        let still = Ride::new(&[(0..=20).map(point).collect()]).unwrap();
+        let still = Ride::new(&[(0..=20).map(point).collect()], 1).unwrap();
         assert!(still.bounds().is_none());
-        assert!(Ride::new(&[]).is_none());
+        assert!(Ride::new(&[], 1).is_none());
     }
 
     #[test]

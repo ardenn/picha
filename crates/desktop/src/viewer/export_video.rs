@@ -7,7 +7,7 @@ use std::{
 };
 
 use adw::{gdk, gio, glib, prelude::*};
-use picha_core::overlay::{Colour, Colours, Overlay, OverlayError, Preview};
+use picha_core::make_video::{Colour, Colours, MakeError, NewVideo, Preview};
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 use tracing::warn;
 
@@ -44,16 +44,16 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum CommandOutput {
-    Read(Result<Preview, OverlayError>),
+    Read(Result<Preview, MakeError>),
     /// The preview with these colours.
-    Drawn(Colours, Result<Option<gdk::Texture>, OverlayError>),
+    Drawn(Colours, Result<Option<gdk::Texture>, MakeError>),
 }
 
 #[relm4::component(pub)]
 impl Component for ExportVideo {
     type Init = Init;
     type Input = Input;
-    type Output = Overlay;
+    type Output = NewVideo;
     type CommandOutput = CommandOutput;
 
     view! {
@@ -195,12 +195,13 @@ impl Component for ExportVideo {
             Input::Choose => choose_file(&self.video, &sender, root),
             Input::Chosen(copy) => {
                 // Only fails if the window has been closed.
-                let _ = sender.output(Overlay {
+                let _ = sender.output(NewVideo {
                     video: self.video.clone(),
                     copy,
                     // The dialog for the file has asked.
                     replace: true,
-                    colours: self.colours,
+                    speed: 1,
+                    telemetry: Some(self.colours),
                 });
                 root.close();
             }

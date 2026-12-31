@@ -19,7 +19,7 @@ use picha_core::{
     folders,
     immich::{Client, ImmichError},
     import::{self, Compared, ImportError, ImportEvent, import_compared},
-    overlay::{self, Overlay, OverlayError},
+    make_video::{self, MakeError, NewVideo},
     still::{self, Still, StillError},
     sync::{self, Controls, Records, SyncError, SyncEvent, Unlocated, sync},
 };
@@ -399,7 +399,7 @@ pub enum Input {
     /// Save a frame of a video in the library.
     SaveStill(Still),
     /// Make a copy of a video with its telemetry on top.
-    SaveOverlay(Overlay),
+    SaveOverlay(NewVideo),
     /// Move these photos, which were saved from videos, to the trash.
     TrashFrames(Vec<PathBuf>),
     /// Whether the window fills the screen has changed.
@@ -442,7 +442,7 @@ pub enum CommandOutput {
     /// How much of a copy with telemetry has been made, from 0 to 1.
     OverlayProgress(f64),
     /// The copy was saved in this file, or not.
-    OverlayEnded(PathBuf, Result<(), OverlayError>),
+    OverlayEnded(PathBuf, Result<(), MakeError>),
     /// These photos are in the trash now.
     FramesTrashed(Vec<PathBuf>),
     /// A frame of a video was saved as this photo.
@@ -1047,7 +1047,7 @@ impl Component for App {
                 if result.is_ok() {
                     toast::show(format!("Saved {}", progress::name(&copy)));
                 }
-                let has_failed = !matches!(result, Ok(()) | Err(OverlayError::Cancelled));
+                let has_failed = !matches!(result, Ok(()) | Err(MakeError::Cancelled));
                 self.end_job(Outcome::from(result), Afterwards::keep(has_failed));
             }
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
@@ -1972,7 +1972,7 @@ impl App {
     }
 
     /// Makes a copy of a video in the background, which reports back through `update_cmd`.
-    fn start_overlay(&mut self, overlay: Overlay, sender: &ComponentSender<Self>) {
+    fn start_overlay(&mut self, overlay: NewVideo, sender: &ComponentSender<Self>) {
         if self.job.is_some() {
             toast::show("Wait until the other job is done, then try again");
             return;
@@ -1993,7 +1993,7 @@ impl App {
             let copy = overlay.copy.clone();
             let events = output.clone();
             let on_progress = move |done| events.emit(CommandOutput::OverlayProgress(done));
-            let result = overlay::save(&exiftool, overlay, on_progress, cancel).await;
+            let result = make_video::save(&exiftool, overlay, on_progress, cancel).await;
             output.emit(CommandOutput::OverlayEnded(copy, result));
         });
     }

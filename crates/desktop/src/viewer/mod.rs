@@ -18,7 +18,9 @@ use std::{
 
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::civil::DateTime;
-use picha_core::{local_time, media::MediaKind, overlay::Overlay, scan::MediaFile, still::Still};
+use picha_core::{
+    local_time, make_video::NewVideo, media::MediaKind, scan::MediaFile, still::Still,
+};
 use picha_telemetry::mp4::{Mp4Error, find_packets};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -147,7 +149,7 @@ pub enum Output {
     /// Save a frame of a video as a photo.
     Save(Still),
     /// Make a copy of a video with its telemetry on top.
-    SaveOverlay(Overlay),
+    SaveOverlay(NewVideo),
     /// Add locations to photos from the track of this video.
     UseTrack(PathBuf),
 }

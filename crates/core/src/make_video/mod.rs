@@ -1,4 +1,4 @@
-//! Making a copy of a video with its telemetry on top. The video itself is only read.
+//! Making a video from another: faster, with its telemetry on top, or both. The original is only read.
 
 mod draw;
 mod ride;
@@ -7,7 +7,7 @@ use std::{
     fmt::Write,
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -34,6 +34,8 @@ use crate::{
 };
 
 const PANELS: [Panel; 2] = [Panel::Outline, Panel::Readings];
+/// A faster video has at most about this many frames a second. The others would only make the file larger.
+const MAX_RATE: i32 = 61;
 /// The overlay changes at most about this many times a second, also in videos with more frames.
 const MAX_CHANGES: i32 = 31;
 /// How often to report the progress, and to look whether to stop.
@@ -41,7 +43,7 @@ const REPORT_EVERY: gst::ClockTime = gst::ClockTime::from_mseconds(200);
 
 /// Why a copy wasn't made.
 #[derive(Debug, thiserror::Error)]
-pub enum OverlayError {
+pub enum MakeError {
     #[error("the camera never knew where it was, so there is nothing to show")]
     NoTrack,
     #[error("there is already a file at {}", .0.display())]
@@ -70,62 +72,73 @@ pub enum OverlayError {
 
 /// A copy to make.
 #[derive(Debug, Clone)]
-pub struct Overlay {
+pub struct NewVideo {
     /// The original, straight from a camera that records its telemetry.
     pub video: PathBuf,
     /// Where the copy goes, as an MP4.
     pub copy: PathBuf,
     /// Whether it may take the place of a file that is there already.
     pub replace: bool,
-    pub colours: Colours,
+    /// How many times as fast it plays, at least 1.
+    pub speed: u32,
+    /// The colours of its telemetry, or `None` to leave that out.
+    pub telemetry: Option<Colours>,
 }
 
-/// Makes a copy of a video with its speed, altitude, distance and way on top. It has the size, frame rate, sound, time
-/// and place of the original, but no telemetry of its own.
+/// Makes a copy of a video that is faster, or has its speed, altitude, distance and way on top. It has the size, time
+/// and place of the original, but no telemetry of its own. The sound is only kept at the original speed.
 ///
 /// `on_progress` gets how much is done, from 0 to 1, a few times a second.
 ///
 /// # Errors
 ///
-/// Returns an error if the video can't be read or has no GPS track, if the copy can't be made or saved, or if it was
-/// cancelled. No unfinished copy is left behind.
+/// Returns an error if the video can't be read or has no GPS track to show, if the copy can't be made or saved, or if it
+/// was cancelled. No unfinished copy is left behind.
 pub async fn save(
     exiftool: &Exiftool,
-    overlay: Overlay,
+    new: NewVideo,
     on_progress: impl FnMut(f64) + Send + 'static,
     cancel: CancellationToken,
-) -> Result<(), OverlayError> {
-    if is_same_file(&overlay.video, &overlay.copy) {
-        return Err(OverlayError::SameFile);
+) -> Result<(), MakeError> {
+    if is_same_file(&new.video, &new.copy) {
+        return Err(MakeError::SameFile);
     }
-    if !overlay.replace && overlay.copy.exists() {
-        return Err(OverlayError::Exists(overlay.copy));
+    if !new.replace && new.copy.exists() {
+        return Err(MakeError::Exists(new.copy));
     }
-    let metadata = metadata::read(exiftool, &overlay.video).await?;
-    let path = overlay.copy.clone();
-    let failed = |source| OverlayError::Save {
+    let metadata = metadata::read(exiftool, &new.video).await?;
+    let path = new.copy.clone();
+    let failed = |source| MakeError::Save {
         path: path.clone(),
         source,
     };
-    let temporary = temporary(&overlay.copy).map_err(failed)?;
+    let temporary = temporary(&new.copy).map_err(failed)?;
 
-    let (video, colours) = (overlay.video.clone(), overlay.colours);
+    let (video, telemetry) = (new.video.clone(), new.telemetry);
+    let speed = new.speed.max(1);
     let stop = cancel.clone();
     let temporary = run_blocking(move || {
         let format = frame::format(&video)?;
         let encoder = Encoder::find(&format)?;
-        let ride = Ride::new(&Recording::open(&video)?.stretches()).ok_or(OverlayError::NoTrack)?;
+        let telemetry = match telemetry {
+            Some(colours) => {
+                let stretches = Recording::open(&video)?.stretches();
+                let ride = Ride::new(&stretches, speed).ok_or(MakeError::NoTrack)?;
+                Some((ride, colours))
+            }
+            None => None,
+        };
+        let plan = Plan::new(format, speed);
         make(
             &video,
             &temporary,
-            &format,
+            &plan,
             encoder,
-            ride,
-            colours,
+            telemetry,
             on_progress,
             &stop,
         )?;
-        Ok::<_, OverlayError>(temporary)
+        Ok::<_, MakeError>(temporary)
     })
     .await?;
 
@@ -134,13 +147,13 @@ pub async fn save(
     let options: Vec<_> = options.iter().map(String::as_str).collect();
     let answer = exiftool.run(&options, &[&temporary]).await?;
     if !answer.is_ok {
-        return Err(OverlayError::Write(answer.messages));
+        return Err(MakeError::Write(answer.messages));
     }
     if cancel.is_cancelled() {
-        return Err(OverlayError::Cancelled);
+        return Err(MakeError::Cancelled);
     }
 
-    let modified = fs::metadata(&overlay.video).and_then(|metadata| metadata.modified());
+    let modified = fs::metadata(&new.video).and_then(|metadata| metadata.modified());
     // `exiftool` has replaced the file, so it has to be opened again.
     let file = fs::File::options().write(true).open(&temporary);
     file.and_then(|file| {
@@ -148,14 +161,14 @@ pub async fn save(
         file.sync_all()
     })
     .map_err(failed)?;
-    if overlay.replace {
+    if new.replace {
         temporary
             .persist(&path)
             .map_err(|error| failed(error.error))
     } else {
         temporary.persist_noclobber(&path).map_err(|error| {
             if error.error.kind() == io::ErrorKind::AlreadyExists {
-                OverlayError::Exists(path.clone())
+                MakeError::Exists(path.clone())
             } else {
                 failed(error.error)
             }
@@ -231,8 +244,8 @@ impl Preview {
     /// # Errors
     ///
     /// Returns an error if the video can't be read, or has no GPS track.
-    pub fn open(video: &Path, position: Duration, side: u32) -> Result<Self, OverlayError> {
-        let ride = Ride::new(&Recording::open(video)?.stretches()).ok_or(OverlayError::NoTrack)?;
+    pub fn open(video: &Path, position: Duration, side: u32) -> Result<Self, MakeError> {
+        let ride = Ride::new(&Recording::open(video)?.stretches(), 1).ok_or(MakeError::NoTrack)?;
         // At the very end, there is no frame.
         let frame = frame::exact(video, position).or_else(|_| frame::early(video, side))?;
         let frame = if frame.width().max(frame.height()) > side {
@@ -252,8 +265,8 @@ impl Preview {
     /// # Errors
     ///
     /// Returns an error if there isn't enough memory.
-    pub fn draw(&self, colours: Colours) -> Result<RgbImage, OverlayError> {
-        let failed = |_| OverlayError::Make("the preview is too large".to_owned());
+    pub fn draw(&self, colours: Colours) -> Result<RgbImage, MakeError> {
+        let failed = |_| MakeError::Make("the preview is too large".to_owned());
         let size = |length: u32| i32::try_from(length).map_err(failed);
         let size = (size(self.frame.width())?, size(self.frame.height())?);
         let moment = self.ride.at(self.time);
@@ -261,7 +274,7 @@ impl Preview {
         for panel in PANELS {
             let area = panel.area(size.0, size.1);
             let pixels = draw::draw(panel, size, &self.ride, &moment, colours)
-                .map_err(|error| OverlayError::Make(error.to_string()))?;
+                .map_err(|error| MakeError::Make(error.to_string()))?;
             let columns = area.x..area.x + area.width;
             let places =
                 (area.y..area.y + area.height).flat_map(|y| columns.clone().map(move |x| (x, y)));
@@ -282,8 +295,11 @@ impl Preview {
 struct Encoder {
     /// The element of `GStreamer`.
     name: &'static str,
-    /// Its settings, and what has to come after it.
-    options: &'static str,
+    settings: &'static str,
+    /// Those for a faster video. Its frames have less in common, so the same quality would take far more room.
+    faster_settings: &'static str,
+    /// What has to come after it.
+    parser: &'static str,
     /// Whether it runs on the graphics chip, and takes frames that are already there.
     is_hardware: bool,
     max_width: i32,
@@ -294,49 +310,135 @@ impl Encoder {
     const ALL: [Self; 4] = [
         Self {
             name: "vah265enc",
-            options: "rate-control=cqp qpi=22 qpp=24 ! h265parse",
+            settings: "rate-control=cqp qpi=22 qpp=24",
+            faster_settings: "rate-control=cqp qpi=26 qpp=28",
+            parser: "h265parse",
             is_hardware: true,
             max_width: 8192,
         },
         Self {
             name: "vah264enc",
-            options: "rate-control=cqp qpi=20 qpp=22 ! h264parse",
+            settings: "rate-control=cqp qpi=20 qpp=22",
+            faster_settings: "rate-control=cqp qpi=24 qpp=26",
+            parser: "h264parse",
             is_hardware: true,
             max_width: 4096,
         },
         Self {
             name: "x264enc",
-            options: "pass=quant quantizer=20 speed-preset=veryfast ! h264parse",
+            settings: "pass=quant quantizer=20 speed-preset=veryfast",
+            faster_settings: "pass=quant quantizer=24 speed-preset=veryfast",
+            parser: "h264parse",
             is_hardware: false,
             max_width: 8192,
         },
         Self {
             name: "openh264enc",
-            options: "rate-control=bitrate bitrate=45000000 ! h264parse",
+            settings: "rate-control=bitrate bitrate=45000000",
+            faster_settings: "rate-control=bitrate bitrate=45000000",
+            parser: "h264parse",
             is_hardware: false,
             max_width: 3840,
         },
     ];
 
-    fn find(format: &Format) -> Result<Self, OverlayError> {
+    fn find(format: &Format) -> Result<Self, MakeError> {
         let Format { width, height, .. } = *format;
         // The first use of GStreamer, reading the format, has already prepared it.
         Self::ALL
             .into_iter()
             .filter(|encoder| width.max(height) <= encoder.max_width)
             .find(|encoder| gst::ElementFactory::find(encoder.name).is_some())
-            .ok_or(OverlayError::NoEncoder { width, height })
+            .ok_or(MakeError::NoEncoder { width, height })
     }
 }
 
-/// Describes the pipeline, for a video whose frames have this size once they are the right way up.
-fn describe(format: &Format, encoder: Encoder, (width, height): (i32, i32)) -> String {
+/// How the frames of the new video follow from those of the original.
+#[derive(Debug, Clone)]
+struct Plan {
+    /// Of the original.
+    format: Format,
+    speed: u32,
+    /// How many frames the new video has for each second.
+    rate: gst::Fraction,
+}
+
+impl Plan {
+    fn new(format: Format, speed: u32) -> Self {
+        let rate = if speed == 1 {
+            format.rate
+        } else {
+            limit_rate(format.rate, MAX_RATE)
+        };
+        Self {
+            format,
+            speed,
+            rate,
+        }
+    }
+
+    /// How long the new video is.
+    fn length(&self) -> Duration {
+        self.format.length / self.speed
+    }
+
+    /// The size of the frames in pixels, once they are the right way up.
+    fn size(&self) -> (i32, i32) {
+        let Format { width, height, .. } = self.format;
+        match self.format.orientation {
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH => (height, width),
+            _ => (width, height),
+        }
+    }
+
+    /// Which frame of the new video the original shows at `time`, counting from 0.
+    fn slot(&self, time: gst::ClockTime) -> Option<u64> {
+        // Times are rounded, so one could be just short of where the frame belongs.
+        let half = frame_start(1, self.format.rate) / 2;
+        let (numerator, denominator) = parts(self.rate);
+        let slot = (time + half).mul_div_floor(
+            numerator,
+            denominator * gst::ClockTime::SECOND.nseconds() * u64::from(self.speed),
+        )?;
+        Some(slot.nseconds())
+    }
+}
+
+/// When a frame starts, counting from 0.
+fn frame_start(index: u64, rate: gst::Fraction) -> gst::ClockTime {
+    let (numerator, denominator) = parts(rate);
+    gst::ClockTime::SECOND
+        .mul_div_floor(index * denominator, numerator)
+        .unwrap_or(gst::ClockTime::ZERO)
+}
+
+fn parts(rate: gst::Fraction) -> (u64, u64) {
+    (
+        u64::from(rate.numer().unsigned_abs()),
+        u64::from(rate.denom().unsigned_abs()),
+    )
+}
+
+/// Describes the pipeline. Without telemetry, only the video goes into the mixer, which then keeps the rate steady.
+fn describe(plan: &Plan, encoder: Encoder, panels: &[Panel]) -> String {
+    let format = &plan.format;
+    let (width, height) = plan.size();
     let Encoder {
         name,
-        options,
+        settings,
+        faster_settings,
+        parser,
         is_hardware,
         ..
     } = encoder;
+    let settings = if plan.speed > 1 {
+        faster_settings
+    } else {
+        settings
+    };
     let turn = match (format.orientation, is_hardware) {
         (Orientation::NoTransforms, _) => "",
         (_, true) => "! vapostproc video-direction=auto",
@@ -356,8 +458,8 @@ fn describe(format: &Format, encoder: Encoder, (width, height): (i32, i32)) -> S
         Some(colorimetry) if is_hardware => format!(",colorimetry={colorimetry}"),
         _ => String::new(),
     };
-    let rate = format.rate;
-    let places = PANELS.iter().zip(1..).map(|(panel, pad)| {
+    let rate = plan.rate;
+    let places = panels.iter().zip(1..).map(|(panel, pad)| {
         let area = panel.area(width, height);
         // The last picture stays until the end of the video.
         format!(
@@ -370,15 +472,15 @@ fn describe(format: &Format, encoder: Encoder, (width, height): (i32, i32)) -> S
     let mut text = format!(
         "{mixer} name=mix {places} \
          ! {layout},width={width},height={height},framerate={rate}{colorimetry} \
-         ! queue {convert} ! {name} {options} ! queue ! mp4mux name=mux ! filesink name=sink \
+         ! queue {convert} ! {name} {settings} ! {parser} ! queue ! mp4mux name=mux ! filesink name=sink \
          filesrc name=source ! qtdemux name=demux \
-         demux.video_0 ! queue ! decodebin {turn} ! queue ! mix.sink_0 "
+         demux.video_0 ! queue ! decodebin {turn} ! identity name=pick ! queue ! mix.sink_0 "
     );
-    if format.has_sound {
+    if format.has_sound && plan.speed == 1 {
         // Copied as it is.
         text += "demux.audio_0 ! queue ! mux. ";
     }
-    for index in 0..PANELS.len() {
+    for index in 0..panels.len() {
         // Writing to a string can't fail.
         let _ = write!(
             text,
@@ -390,31 +492,19 @@ fn describe(format: &Format, encoder: Encoder, (width, height): (i32, i32)) -> S
 }
 
 /// Makes the copy, and returns once it is complete.
-#[expect(clippy::too_many_arguments)]
 fn make(
     video: &Path,
     copy: &Path,
-    format: &Format,
+    plan: &Plan,
     encoder: Encoder,
-    ride: Ride,
-    colours: Colours,
+    telemetry: Option<(Ride, Colours)>,
     mut on_progress: impl FnMut(f64),
     cancel: &CancellationToken,
-) -> Result<(), OverlayError> {
-    let failed = |error: &dyn std::fmt::Display| OverlayError::Make(error.to_string());
-    let is_sideways = matches!(
-        format.orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let size = if is_sideways {
-        (format.height, format.width)
-    } else {
-        (format.width, format.height)
-    };
-    let pipeline = gst::parse::launch(&describe(format, encoder, size))
+) -> Result<(), MakeError> {
+    let failed = |error: &dyn std::fmt::Display| MakeError::Make(error.to_string());
+    let size = plan.size();
+    let panels: &[Panel] = if telemetry.is_some() { &PANELS } else { &[] };
+    let pipeline = gst::parse::launch(&describe(plan, encoder, panels))
         .map_err(|error| failed(&error))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| failed(&"no pipeline"))?;
@@ -426,15 +516,23 @@ fn make(
     };
     find("source")?.set_property("location", video);
     find("sink")?.set_property("location", copy);
-    let length = format.length;
-    let ride = Arc::new(ride);
-    for (index, panel) in PANELS.into_iter().enumerate() {
-        let source = find(&format!("panel{index}"))?
-            .downcast::<gst_app::AppSrc>()
-            .map_err(|_| failed(&"no source"))?;
-        let ride = Arc::clone(&ride);
-        let draw = move |time| draw::draw(panel, size, &ride, &ride.at(time), colours);
-        feed(&source, panel.area(size.0, size.1), format, draw);
+    if plan.speed > 1 {
+        let pad = find("pick")?.static_pad("src");
+        drop_frames(&pad.ok_or_else(|| failed(&"no pad"))?, plan.clone());
+    }
+    let length = plan.length();
+    if let Some(telemetry) = telemetry.map(Arc::new) {
+        for (index, &panel) in panels.iter().enumerate() {
+            let source = find(&format!("panel{index}"))?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| failed(&"no source"))?;
+            let telemetry = Arc::clone(&telemetry);
+            let draw = move |time| {
+                let (ride, colours) = &*telemetry;
+                draw::draw(panel, size, ride, &ride.at(time), *colours)
+            };
+            feed(&source, panel.area(size.0, size.1), plan, draw);
+        }
     }
 
     let bus = pipeline.bus().ok_or_else(|| failed(&"no bus"))?;
@@ -444,7 +542,7 @@ fn make(
     let wanted = [gst::MessageType::Eos, gst::MessageType::Error];
     loop {
         if cancel.is_cancelled() {
-            return Err(OverlayError::Cancelled);
+            return Err(MakeError::Cancelled);
         }
         let message = bus.timed_pop_filtered(REPORT_EVERY, &wanted);
         match message.as_ref().map(|message| message.view()) {
@@ -460,14 +558,66 @@ fn make(
     }
 }
 
-/// Has a source of the pipeline ask for each picture of a panel when it needs it. `draw` gets the time in seconds.
+/// Lets through only the frames that a faster video shows, with the times at which it shows them.
+fn drop_frames(pad: &gst::Pad, plan: Plan) {
+    // Frames count from the start of the segment, the part of the video that is played, which isn't always at 0.
+    let start = Mutex::new((gst::ClockTime::ZERO, None));
+    let mask = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+    pad.add_probe(mask, move |_, info| {
+        let mut state = start.lock().unwrap_or_else(PoisonError::into_inner);
+        let (start, last) = &mut *state;
+        match &mut info.data {
+            Some(gst::PadProbeData::Event(event)) => {
+                let gst::EventView::Segment(segment) = event.view() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                *start = segment.start().unwrap_or_default();
+                // Without this, whatever comes next would wait for frames until the end of the original.
+                let mut shorter = segment.clone();
+                let stop = segment
+                    .stop()
+                    .map(|stop| *start + stop.saturating_sub(*start) / u64::from(plan.speed));
+                shorter.set_stop(stop);
+                shorter.set_duration(None::<gst::ClockTime>);
+                *event = gst::event::Segment::builder(&shorter)
+                    .seqnum(event.seqnum())
+                    .build();
+            }
+            Some(gst::PadProbeData::Buffer(buffer)) => {
+                let time = buffer.pts().and_then(|time| time.checked_sub(*start));
+                let slot = time.and_then(|time| plan.slot(time));
+                let Some(slot) = slot.filter(|slot| last.is_none_or(|last| *slot > last)) else {
+                    return gst::PadProbeReturn::Drop;
+                };
+                *last = Some(slot);
+                let (from, to) = (
+                    frame_start(slot, plan.rate),
+                    frame_start(slot + 1, plan.rate),
+                );
+                // Copies only the description of the frame, not its pixels, if something else still uses it.
+                let buffer = buffer.make_mut();
+                buffer.set_pts(*start + from);
+                buffer.set_dts(None);
+                buffer.set_duration(to - from);
+            }
+            _ => {}
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Has a source of the pipeline ask for each picture of a panel when it needs it. `draw` gets the time in the original,
+/// in seconds.
 fn feed(
     source: &gst_app::AppSrc,
     area: draw::Area,
-    format: &Format,
+    plan: &Plan,
     draw: impl Fn(f64) -> Result<Vec<u8>, cairo::Error> + Send + 'static,
 ) {
-    let rate = change_rate(format.rate);
+    let rate = limit_rate(plan.rate, MAX_CHANGES);
     let caps = gst::Caps::builder("video/x-raw")
         .field("format", "BGRA")
         .field("width", area.width)
@@ -476,23 +626,16 @@ fn feed(
         .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
         .build();
     source.set_caps(Some(&caps));
-    // In billionths of a second, from the number of a picture.
-    let start = move |index: u64| {
-        let (numerator, denominator) = (i64::from(rate.numer()), i64::from(rate.denom()));
-        gst::ClockTime::SECOND
-            .mul_div_floor(index * denominator.unsigned_abs(), numerator.unsigned_abs())
-            .unwrap_or(gst::ClockTime::ZERO)
-    };
-    let length = format.length;
+    let (length, speed) = (plan.length(), f64::from(plan.speed));
     let mut index = 0;
     let need_data = move |source: &gst_app::AppSrc, _| {
-        let (from, to) = (start(index), start(index + 1));
+        let (from, to) = (frame_start(index, rate), frame_start(index + 1, rate));
         // A picture that lasts longer than the video would make the copy longer too.
         if index > 0 && Duration::from(to) > length {
             let _ = source.end_of_stream();
             return;
         }
-        match draw(Duration::from(from).as_secs_f64()) {
+        match draw(Duration::from(from).as_secs_f64() * speed) {
             Ok(pixels) => {
                 let mut buffer = gst::Buffer::from_mut_slice(pixels);
                 if let Some(buffer) = buffer.get_mut() {
@@ -512,14 +655,15 @@ fn feed(
     source.set_callbacks(callbacks.build());
 }
 
-/// How often to change the overlay: with every frame of the video, or with every second or third, and so on.
-fn change_rate(video: gst::Fraction) -> gst::Fraction {
+/// The rate for only every second frame of a video, or every third, and so on, so that it is less than `limit`. The
+/// same rate if it is already.
+fn limit_rate(video: gst::Fraction, limit: i32) -> gst::Fraction {
     let (numerator, denominator) = (video.numer(), video.denom());
     if numerator <= 0 || denominator <= 0 {
         // The video doesn't say how many frames it has.
         return gst::Fraction::new(30, 1);
     }
-    let frames = (numerator - 1) / (MAX_CHANGES * denominator) + 1;
+    let frames = (numerator - 1) / (limit * denominator) + 1;
     gst::Fraction::new(numerator, denominator * frames)
 }
 
@@ -534,7 +678,9 @@ mod tests {
     /// Comes with ffmpeg, so it is there on any computer that runs the tests.
     const ENCODER: Encoder = Encoder {
         name: "avenc_mpeg4",
-        options: "bitrate=20000000 ! mpeg4videoparse",
+        settings: "bitrate=20000000",
+        faster_settings: "bitrate=20000000",
+        parser: "mpeg4videoparse",
         is_hardware: false,
         max_width: 4096,
     };
@@ -554,7 +700,16 @@ mod tests {
         path
     }
 
-    fn make_copy(video: &Path, cancel: &CancellationToken) -> Result<PathBuf, OverlayError> {
+    fn make_copy(video: &Path, cancel: &CancellationToken) -> Result<PathBuf, MakeError> {
+        make_faster(video, 1, true, cancel)
+    }
+
+    fn make_faster(
+        video: &Path,
+        speed: u32,
+        has_telemetry: bool,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, MakeError> {
         let copy = video.with_file_name("copy.mp4");
         let format = frame::format(video).unwrap();
         // Starts where the GPS already knows the place.
@@ -563,14 +718,13 @@ mod tests {
         for point in stretches.iter_mut().flatten() {
             point.video_time -= start;
         }
-        let ride = Ride::new(&stretches).unwrap();
+        let ride = Ride::new(&stretches, speed).unwrap();
         make(
             video,
             &copy,
-            &format,
+            &Plan::new(format, speed),
             ENCODER,
-            ride,
-            Colours::default(),
+            has_telemetry.then_some((ride, Colours::default())),
             |_| (),
             cancel,
         )?;
@@ -666,7 +820,7 @@ mod tests {
         }
         let preview = Preview {
             frame: RgbImage::from_pixel(640, 360, image::Rgb([128; 3])),
-            ride: Ride::new(&stretches).unwrap(),
+            ride: Ride::new(&stretches, 1).unwrap(),
             time: 1.0,
         };
         let preview = preview.draw(Colours::default()).unwrap();
@@ -677,13 +831,143 @@ mod tests {
         assert!(far * 50 < preview.as_raw().len(), "{far}");
     }
 
+    /// How many frames a video has, and how long it is in seconds.
+    fn frames(video: &Path) -> (u32, f64) {
+        let options = [
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets,duration",
+        ];
+        let text = probe(video, &options);
+        let (length, count) = text
+            .split_once('\n')
+            .expect("only one stream, without sound");
+        (count.parse().unwrap(), length.parse().unwrap())
+    }
+
+    #[test]
+    fn a_faster_video_has_exactly_every_so_many_frames() {
+        const STEP: i32 = 4;
+        let folder = tempfile::tempdir().unwrap();
+        // 60 frames that get lighter one by one, with sound. The second one starts a second into what is stored.
+        let sound = ["-f", "lavfi", "-i", "sine=duration=2", "-c:a", "aac"];
+        let lighter = ["-vf", "geq=lum='8+N*3.4':cb=128:cr=128"];
+        let whole = video(&folder, &[&sound[..], &lighter[..]].concat());
+        for speed in [2, 7, 8, 30] {
+            let copy = make_faster(&whole, speed, false, &CancellationToken::new()).unwrap();
+            let expected = 60_u32.div_ceil(speed);
+            let (count, length) = frames(&copy);
+            assert_eq!(count, expected, "{speed}x");
+            assert!(
+                (length - f64::from(expected) * 1.001 / 30.0).abs() < 0.001,
+                "{length}"
+            );
+            for index in 0..expected {
+                let time = Duration::from_secs_f64((f64::from(index) + 0.5) * 1.001 / 30.0);
+                let level = |video: &Path, time| {
+                    let image = frame::exact(video, time).unwrap().into_rgb8();
+                    i32::from(image.get_pixel(320, 60).0[0])
+                };
+                let original =
+                    Duration::from_secs_f64((f64::from(index * speed) + 0.5) * 1.001 / 30.0);
+                let (got, wanted) = (level(&copy, time), level(&whole, original));
+                assert!(
+                    (got - wanted).abs() < STEP / 2,
+                    "{speed}x, {index}: {got}, not {wanted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_faster_video_shows_the_telemetry_of_its_moments() {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = make_faster(&video(&folder, &[]), 4, true, &CancellationToken::new()).unwrap();
+        assert_eq!(frames(&copy).0, 15);
+        let image = frame::exact(&copy, Duration::from_millis(480)).unwrap();
+        let image = image.into_rgb8();
+        let digits = (290..350).flat_map(|x| (285..320).map(move |y| (x, y)));
+        let white = digits.filter(|(x, y)| image.get_pixel(*x, *y).0.iter().all(|v| *v > 240));
+        assert!(white.count() > 200);
+    }
+
+    #[test]
+    fn finds_the_frame_for_each_time() {
+        let format = |rate: (i32, i32)| Format {
+            width: 640,
+            height: 360,
+            rate: gst::Fraction::new(rate.0, rate.1),
+            length: Duration::from_secs(60),
+            is_deep: false,
+            colorimetry: None,
+            orientation: Orientation::NoTransforms,
+            has_sound: false,
+        };
+        // Also far into a video, as rounding must not add up.
+        for (rate, every) in [
+            ((30000, 1001), 8),
+            ((60000, 1001), 8),
+            ((120_000, 1001), 16),
+        ] {
+            let plan = Plan::new(format(rate), 8);
+            for slot in [0, 1, 5, 100_000] {
+                let time = |index| frame_start(index, plan.format.rate);
+                assert_eq!(plan.slot(time(slot * every)), Some(slot));
+                assert_eq!(plan.slot(time(slot * every + every - 1)), Some(slot));
+            }
+        }
+        assert_eq!(
+            Plan::new(format((120, 1)), 1).rate,
+            gst::Fraction::new(120, 1)
+        );
+        assert_eq!(
+            Plan::new(format((120, 1)), 4).rate,
+            gst::Fraction::new(60, 1)
+        );
+    }
+
+    /// Leaves the videos beside each other in the folder `PICHA_TEST_OUTPUT`, to watch them.
+    #[tokio::test]
+    #[ignore = "needs an encoder, and the path of a GoPro video with GPS in `PICHA_TEST_VIDEO`"]
+    async fn makes_faster_copies_of_a_real_video() {
+        let video = PathBuf::from(std::env::var_os("PICHA_TEST_VIDEO").unwrap());
+        let folder = PathBuf::from(std::env::var_os("PICHA_TEST_OUTPUT").unwrap());
+        let (exiftool, task) = Exiftool::new();
+        tokio::spawn(task);
+        let format = frame::format(&video).unwrap();
+        for (name, speed, telemetry) in [
+            ("8x.mp4", 8, None),
+            ("8x-telemetry.mp4", 8, Some(Colours::default())),
+        ] {
+            let copy = folder.join(name);
+            let started = std::time::Instant::now();
+            let new = NewVideo {
+                video: video.clone(),
+                copy: copy.clone(),
+                replace: true,
+                speed,
+                telemetry,
+            };
+            save(&exiftool, new, |_| (), CancellationToken::new())
+                .await
+                .unwrap();
+            let (count, length) = frames(&copy);
+            println!(
+                "{name}: {count} frames, {length} s, made in {:?}",
+                started.elapsed()
+            );
+            let expected = format.length.as_secs_f64() / f64::from(speed);
+            assert!((length - expected).abs() < 0.05, "{length}, not {expected}");
+        }
+    }
+
     #[test]
     fn stops_when_it_is_cancelled() {
         let folder = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
         let result = make_copy(&video(&folder, &[]), &cancel);
-        assert!(matches!(result, Err(OverlayError::Cancelled)));
+        assert!(matches!(result, Err(MakeError::Cancelled)));
     }
 
     #[tokio::test]
@@ -693,20 +977,21 @@ mod tests {
         let (exiftool, task) = Exiftool::new();
         tokio::spawn(task);
         let save = async |copy: &Path, replace| {
-            let overlay = Overlay {
+            let new = NewVideo {
                 video: video.clone(),
                 copy: copy.to_owned(),
                 replace,
-                colours: Colours::default(),
+                speed: 1,
+                telemetry: Some(Colours::default()),
             };
-            save(&exiftool, overlay, |_| (), CancellationToken::new())
+            save(&exiftool, new, |_| (), CancellationToken::new())
                 .await
                 .unwrap_err()
         };
-        assert!(matches!(save(&video, true).await, OverlayError::SameFile));
+        assert!(matches!(save(&video, true).await, MakeError::SameFile));
         let taken = folder.path().join("taken.mp4");
         fs::write(&taken, "something else").unwrap();
-        assert!(matches!(save(&taken, false).await, OverlayError::Exists(_)));
+        assert!(matches!(save(&taken, false).await, MakeError::Exists(_)));
         // It has no telemetry, or this computer has no encoder.
         save(&taken, true).await;
         assert_eq!(fs::read_to_string(&taken).unwrap(), "something else");
@@ -716,7 +1001,7 @@ mod tests {
     #[test]
     fn changes_at_most_thirty_times_a_second() {
         let rate = |numerator, denominator| {
-            let rate = change_rate(gst::Fraction::new(numerator, denominator));
+            let rate = limit_rate(gst::Fraction::new(numerator, denominator), MAX_CHANGES);
             f64::from(rate.numer()) / f64::from(rate.denom())
         };
         for (video, changes) in [

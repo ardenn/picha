@@ -13,7 +13,7 @@ use picha_core::{
     database::DatabaseError,
     edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
-    overlay::OverlayError,
+    make_video::MakeError,
     sync::{self, SyncError, SyncEvent},
 };
 use relm4::{
@@ -166,11 +166,11 @@ impl From<Result<edit::Summary, EditError>> for Outcome {
     }
 }
 
-impl From<Result<(), OverlayError>> for Outcome {
-    fn from(result: Result<(), OverlayError>) -> Self {
+impl From<Result<(), MakeError>> for Outcome {
+    fn from(result: Result<(), MakeError>) -> Self {
         match result {
             Ok(()) => Self::Completed,
-            Err(OverlayError::Cancelled) => Self::Cancelled,
+            Err(MakeError::Cancelled) => Self::Cancelled,
             Err(error) => Self::failed(error),
         }
     }
