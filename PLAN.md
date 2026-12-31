@@ -417,16 +417,11 @@ Roughly in this order, without dates or promises.
 
 **Next**
 
-- Progress by size with the time left, for imports and metadata changes as well as uploads
-- A history of all jobs, with what happened to each file
-- Leaving files out of an import or upload by hand
-- Changing a server's address and key in the window
+- Speeding up a video before it is uploaded, and adding copies with telemetry to the library
+- Showing which files belong together, such as the parts of a long GoPro recording
 
 **Later**
 
-- Speeding up a video before it is uploaded, and adding copies with telemetry to the library
-- Showing which files belong together, such as the parts of a long GoPro recording
-- A website with documentation
 - A Flatpak that updates by itself
 
 **Further ahead**

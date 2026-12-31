@@ -58,6 +58,20 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-31">
+      <description>
+        <p>More control over what is imported and uploaded, and a record of what happened to it.</p>
+        <ul>
+          <li>Leave files out of uploads, or on their card for good</li>
+          <li>Choose what to import after comparing a card with Immich</li>
+          <li>See the size, speed and time left of imports, and cancel within a large file</li>
+          <li>Look up what each job did with every file, in the history</li>
+          <li>Wait for a server that goes away during an upload, and go on by itself</li>
+          <li>Change a server's address and key in the preferences</li>
+          <li>Check that an API key has all the permissions Picha needs</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-28">
       <description><p>The first release.</p></description>
     </release>
