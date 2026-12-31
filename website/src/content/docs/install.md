@@ -1,10 +1,36 @@
 ---
 title: Install
-description: Build and install Picha as a Flatpak.
+description: Install Picha as a Flatpak, update it, or build it yourself.
 ---
 
-There is no release to download yet, so build the Flatpak yourself. You need Git, Flatpak, and about 5 GB of space for
-the tools.
+You need Flatpak, and a computer with an x86-64 processor, which most have.
+
+1. Download [`picha.flatpak`](https://github.com/ardenn/picha/releases/latest/download/picha.flatpak).
+2. In the folder you downloaded it to, run:
+
+   ```sh
+   flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+   flatpak install --user picha.flatpak
+   ```
+
+   The first command lets Flatpak get the GNOME libraries that Picha needs from Flathub.
+
+Picha is then among your apps. Next, [connect it to Immich](/connect/).
+
+## Update
+
+Picha doesn't update by itself. Download the [latest release](https://github.com/ardenn/picha/releases/latest), and
+install it the same way. Your settings and the record of what was imported are kept.
+
+## What it can reach
+
+The Flatpak can use your home folder, `/run/media`, `/media` and `/mnt`, as Picha comes back to your import folder and
+sources by their paths. It uses the network for your Immich server and for the maps, which come from OpenStreetMap.
+
+## Build it yourself
+
+For changes that haven't been released yet, build the Flatpak. You need Git, Flatpak, and about 5 GB of space for the
+tools.
 
 ```sh
 git clone https://github.com/ardenn/picha.git
@@ -14,29 +40,8 @@ flatpak install --user flathub org.flatpak.Builder org.gnome.Sdk//51 org.freedes
 packaging/build-flatpak.sh --install
 ```
 
-Picha is then among your apps. Next, [connect it to Immich](/connect/).
-
-## On another computer
-
-The build also leaves a bundle, which you can copy to another computer and install there:
-
-```sh
-flatpak install --user target/flatpak/picha.flatpak
-```
-
-## Update
-
-Get the changes and build again. Your settings and the record of what was imported are kept.
-
-```sh
-git pull
-packaging/build-flatpak.sh --install
-```
-
-## What it can reach
-
-The Flatpak can use your home folder, `/run/media`, `/media` and `/mnt`, as Picha comes back to your import folder and
-sources by their paths. It uses the network for your Immich server and for the maps, which come from OpenStreetMap.
+To update it, run `git pull` and the last command again. The build also leaves a bundle in
+`target/flatpak/picha.flatpak`, which you can install on other computers.
 
 ## Without Flatpak
 

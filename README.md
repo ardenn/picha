@@ -26,16 +26,18 @@ The video and screenshots show sample data, with made-up dates and places.
 
 ## Install
 
-There is no release to download yet, so build the Flatpak yourself. This needs about 5 GB of space for the tools:
+Download [`picha.flatpak`](https://github.com/ardenn/picha/releases/latest/download/picha.flatpak), for x86-64
+computers, and install it from the folder it is in. The first command lets Flatpak get the GNOME libraries that Picha
+needs:
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user flathub org.flatpak.Builder org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
-packaging/build-flatpak.sh --install
+flatpak install --user picha.flatpak
 ```
 
-Picha is then among your apps. The bundle in `target/flatpak/picha.flatpak` can be installed on other computers with
-`flatpak install --user picha.flatpak`.
+Picha is then among your apps. It doesn't update by itself: install a [newer
+release](https://github.com/ardenn/picha/releases/latest) the same way. You can also [build the Flatpak
+yourself](https://picha.makalila.dev/install/#build-it-yourself).
 
 The Flatpak can reach your home folder, `/run/media`, `/media` and `/mnt`, as it keeps the paths of your import folder
 and sources.
