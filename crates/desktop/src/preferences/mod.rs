@@ -227,9 +227,15 @@ impl Component for Preferences {
         match input {
             Input::ChooseFolder => {
                 let window = root.root().and_downcast::<gtk::Window>();
-                choose_folder("Choose the Import Folder", window.as_ref(), move |folder| {
-                    sender.input(Input::FolderChosen(folder));
-                });
+                let start = self.import_folder.as_deref();
+                choose_folder(
+                    "Choose the Import Folder",
+                    window.as_ref(),
+                    start,
+                    move |folder| {
+                        sender.input(Input::FolderChosen(folder));
+                    },
+                );
             }
             Input::FolderChosen(folder) => {
                 let saved =

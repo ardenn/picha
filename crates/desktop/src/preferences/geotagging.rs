@@ -125,6 +125,7 @@ impl Component for Geotagging {
                 choose_folder(
                     "Choose a Folder with Tracks",
                     window.as_ref(),
+                    None,
                     move |folder| {
                         sender.input(Input::AddFolder(folder));
                     },

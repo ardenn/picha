@@ -26,7 +26,7 @@ use super::{
     chart::{Chart, Kind},
     track_map::{Progress, TrackMap},
 };
-use crate::toast;
+use crate::{folder_chooser::start_folder, toast};
 
 /// What a body at rest feels, in m/s².
 const GRAVITY: f64 = 9.806_65;
@@ -401,6 +401,7 @@ impl Telemetry {
         // Asks before it replaces a file.
         let dialog = gtk::FileDialog::builder()
             .title("Export Track")
+            .initial_folder(&start_folder(None))
             .initial_name(&*name)
             .default_filter(&filter)
             .build();

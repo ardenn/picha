@@ -45,6 +45,7 @@ use self::{
 };
 use crate::{
     details::{coordinates, utc_offset},
+    folder_chooser::start_folder,
     review_changes::{self, ReviewChanges},
     thumbnails::Thumbnails,
     time_zones, toast,
@@ -1093,6 +1094,7 @@ fn choose_tracks(root: &adw::ToolbarView, sender: &ComponentSender<Geotag>) {
     let dialog = gtk::FileDialog::builder()
         .title("Add Tracks")
         .filters(&filters)
+        .initial_folder(&start_folder(None))
         .build();
     let window = root.root().and_downcast::<gtk::Window>();
     let sender = sender.clone();

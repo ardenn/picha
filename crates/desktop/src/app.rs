@@ -35,7 +35,7 @@ use crate::{
     compare::{self, Compare},
     details::items,
     file_set::Filter,
-    folder_chooser::choose_folder,
+    folder_chooser::{choose_folder, mounted_cards},
     geotag::{self, Geotag},
     history::{self, History},
     job_row::{self, JobRow, Outcome},
@@ -907,7 +907,8 @@ impl Component for App {
             Input::ChooseSource => {
                 let on_chosen = move |folder| sender.input(Input::SourceChosen(folder));
                 let title = "Choose a Folder to Import From";
-                choose_folder(title, Some(root.upcast_ref()), on_chosen);
+                let start = mounted_cards();
+                choose_folder(title, Some(root.upcast_ref()), start.as_deref(), on_chosen);
             }
             Input::SourceChosen(folder) => self.name_source(folder, &sender, root),
             Input::SourceNamed(source) => {
