@@ -1,6 +1,6 @@
 ---
 title: GoPro videos
-description: See the route, speed and altitude of a GoPro video, save frames, and export a copy with telemetry.
+description: See the route, speed and altitude of a GoPro video, save frames, and make faster videos with telemetry.
 ---
 
 Many GoPro cameras record their position and movement while they film. Open such a video, and press **Show Map and
@@ -13,19 +13,35 @@ The HERO12 has no GPS, so its videos have no route. Picha has been used most wit
 ## Save a frame as a photo
 
 Pause the video, and step to the best frame with <kbd>,</kbd> and <kbd>.</kbd>. **Save Frame** makes a photo in full
-resolution, with the time and place of that moment. It goes to your library, and is uploaded with the rest.
+resolution, with the time and place of that moment. It goes to your library as new.
+
+## Make a faster video
+
+**Make Video…** turns a long recording into a short one. It works for any video, not only those of a GoPro.
+
+- **Speed:** 4, 8, 15 or 30 times as fast, or normal. The dialog says how long the new video will be. A faster video has
+  no sound.
+- **Telemetry** puts the speed, altitude, distance and route on top, in colours that you choose. It is there if the
+  video has a route.
+
+The original stays as it is. The new video goes to your library as new, beside the original, with the same time, place
+and camera. Watch it, then upload it or [leave it out](/guides/upload/#leave-files-out-yourself).
+
+Not the right speed? Make another. **Replace** is on by default, and moves the earlier video to the trash once the new
+one is ready. Videos that you uploaded or left out are never replaced.
+
+## Files that belong together
+
+A chain on a photo or video in the library means that it belongs with others: a video with what was made from it, or
+the chapters of a long recording. Select it to see them in its details, and click on one to go there.
 
 ## Use the route for photos
 
 **Use for Geotagging** adds the video as a track, to [place photos](/guides/locations/) from the same time.
 
-## Export
+## Save the route
 
-Under **Export**:
-
-- **Track…** saves the route as GPX, GeoJSON or CSV.
-- **Video with Telemetry…** saves a copy with the speed, altitude, distance and route on top. The original stays as it
-  is. The copy isn't uploaded. To have it in Immich, add its folder as a source.
+**Export Track…** saves the route as GPX, GeoJSON or CSV.
 
 ## Slow motion
 
