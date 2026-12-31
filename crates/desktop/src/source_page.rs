@@ -204,6 +204,8 @@ impl Component for SourcePage {
                     set_visible: !model.activity.is_here() && (model.to_review == 0 || model.files.new_files() > 0),
                     #[watch]
                     set_sensitive: model.can_import(),
+                    #[watch]
+                    set_tooltip_text: model.import_hint(),
                     connect_clicked => Input::Import(After::Nothing),
                 },
 
@@ -676,6 +678,14 @@ impl SourcePage {
 
     fn can_import(&self) -> bool {
         self.is_ready() && self.files.new_files() > 0
+    }
+
+    /// Why nothing can be imported now, if that is only for another job.
+    fn import_hint(&self) -> Option<&'static str> {
+        let is_waiting = self.activity == Activity::Elsewhere
+            && self.is_available()
+            && self.files.new_files() > 0;
+        is_waiting.then_some("Available once the current job is done")
     }
 
     /// Whether there are files that were left in the source, as Immich has another version of them.
