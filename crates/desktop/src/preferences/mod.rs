@@ -35,6 +35,8 @@ pub struct Preferences {
     upload: UploadConfig,
     sources: FactoryVecDeque<SourceEntry>,
     servers: FactoryVecDeque<ServerEntry>,
+    /// The last row of the servers.
+    add_server_row: adw::ButtonRow,
     default_server: Option<ServerId>,
     /// Two of the tabs. They stop working if this is dropped.
     geotagging: Controller<Geotagging>,
@@ -116,19 +118,6 @@ impl Component for Preferences {
                 servers_group -> adw::PreferencesGroup {
                     set_title: "Servers",
                     set_description: Some("Picha opens with the default server."),
-
-                    #[wrap(Some)]
-                    set_header_suffix = &gtk::Button {
-                        set_valign: gtk::Align::Center,
-                        add_css_class: "flat",
-                        connect_clicked => Input::AddServer,
-
-                        // An icon and a label side by side, for use inside a button.
-                        adw::ButtonContent {
-                            set_icon_name: "list-add-symbolic",
-                            set_label: "Add…",
-                        },
-                    },
                 },
 
                 adw::PreferencesGroup {
@@ -216,6 +205,7 @@ impl Component for Preferences {
                 .map_or_else(|_| UploadConfig::default(), |config| config.upload.clone()),
             sources,
             servers,
+            add_server_row: add_row("Add Server…", &sender, || Input::AddServer),
             default_server: None,
             geotagging: Geotagging::builder()
                 .launch(config.as_ref().cloned().unwrap_or_default())
@@ -370,6 +360,7 @@ impl Preferences {
 impl Preferences {
     fn show_servers(&mut self, config: Config) {
         self.default_server = config.default;
+        self.move_add_row_last();
         for (id, server) in config.servers {
             self.push_server(id, server);
         }
@@ -401,6 +392,8 @@ impl Preferences {
             let mut servers = self.servers.guard();
             servers.remove(index);
             servers.insert(index, entry);
+            drop(servers);
+            self.move_add_row_last();
         }
     }
 
@@ -469,6 +462,7 @@ impl Preferences {
             others: self.others(),
         };
         self.servers.guard().push_back(entry);
+        self.move_add_row_last();
     }
 
     fn remove_server_entry(&mut self, id: &ServerId) {
@@ -483,6 +477,15 @@ impl Preferences {
     }
 
     /// Tells every row which server is the default, and how many there are.
+    /// New rows always go to the end of the list.
+    fn move_add_row_last(&self) {
+        let group = self.servers.widget();
+        if self.add_server_row.parent().is_some() {
+            group.remove(&self.add_server_row);
+        }
+        group.add(&self.add_server_row);
+    }
+
     fn update_server_entries(&self) {
         self.servers
             .broadcast(server_entry::Input::OthersChanged(self.others()));
@@ -494,6 +497,21 @@ impl Preferences {
             count: self.servers.len(),
         }
     }
+}
+
+/// A row that is a button, to add something to the list it is in.
+fn add_row<C: Component>(
+    title: &str,
+    sender: &ComponentSender<C>,
+    input: impl Fn() -> C::Input + 'static,
+) -> adw::ButtonRow {
+    let row = adw::ButtonRow::builder()
+        .title(title)
+        .start_icon_name("list-add-symbolic")
+        .build();
+    let sender = sender.clone();
+    row.connect_activated(move |_| sender.input(input()));
+    row
 }
 
 fn server_config(connection: &Connection) -> ServerConfig {

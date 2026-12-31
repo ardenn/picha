@@ -6,6 +6,7 @@ use adw::prelude::*;
 use picha_core::config::{self, CameraConfig, Config, ConfigError};
 use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
+use super::add_row;
 use crate::{folder_chooser::choose_folder, time_zones};
 
 pub struct Geotagging {
@@ -13,6 +14,8 @@ pub struct Geotagging {
     zones: gtk::StringList,
     folders_group: adw::PreferencesGroup,
     folder_rows: Vec<adw::ActionRow>,
+    /// The last row of the folders.
+    add_folder_row: adw::ButtonRow,
     /// The second tab.
     cameras_page: adw::PreferencesPage,
     cameras_group: adw::PreferencesGroup,
@@ -52,19 +55,6 @@ impl Component for Geotagging {
             add = folders_group -> adw::PreferencesGroup {
                 set_title: "Tracks",
                 set_description: Some("GPX files in these folders are used for photos from around the same time."),
-
-                #[wrap(Some)]
-                set_header_suffix = &gtk::Button {
-                    set_valign: gtk::Align::Center,
-                    add_css_class: "flat",
-                    connect_clicked => Input::ChooseFolder,
-
-                    // An icon and a label side by side, for use inside a button.
-                    adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Add Folder…",
-                    },
-                },
             },
 
             add = &adw::PreferencesGroup {
@@ -116,6 +106,7 @@ impl Component for Geotagging {
             zones: time_zones::names("This Computer’s"),
             folders_group: adw::PreferencesGroup::default(),
             folder_rows: Vec::new(),
+            add_folder_row: add_row("Add Folder…", &sender, || Input::ChooseFolder),
             cameras_page: adw::PreferencesPage::default(),
             cameras_group: adw::PreferencesGroup::default(),
         };
@@ -192,6 +183,9 @@ impl Geotagging {
         for row in self.folder_rows.drain(..) {
             self.folders_group.remove(&row);
         }
+        if self.add_folder_row.parent().is_some() {
+            self.folders_group.remove(&self.add_folder_row);
+        }
         for folder in &self.config.geotag.gpx_dirs {
             // A list row with a title and subtitle, and room for widgets at either end.
             let row = adw::ActionRow::new();
@@ -207,6 +201,7 @@ impl Geotagging {
             self.folders_group.add(&row);
             self.folder_rows.push(row);
         }
+        self.folders_group.add(&self.add_folder_row);
     }
 
     fn show_cameras(&self, sender: &ComponentSender<Self>) {
