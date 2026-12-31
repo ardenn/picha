@@ -17,6 +17,8 @@ pub enum JobKind {
     Upload,
     /// A change to metadata.
     Edit,
+    /// Making a video from another.
+    Make,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +82,7 @@ pub struct JobFile {
 pub struct Job {
     pub id: i64,
     pub kind: JobKind,
-    /// The name that the source had, the ID of the server, or a description of the change.
+    /// The name that the source or the original had, the ID of the server, or a description of the change.
     pub name: String,
     /// Where its files are. `None` for changes from before jobs were recorded.
     pub folder: Option<PathBuf>,
@@ -296,6 +298,7 @@ const KINDS: Names<JobKind> = &[
     (JobKind::Import, "import"),
     (JobKind::Upload, "upload"),
     (JobKind::Edit, "edit"),
+    (JobKind::Make, "make"),
 ];
 
 const OUTCOMES: Names<JobOutcome> = &[

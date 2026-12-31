@@ -1,8 +1,8 @@
 //! The page that shows one photo or video at a time, in place of the page it was opened from.
 
 mod chart;
-mod export_video;
 mod follow;
+mod make_video;
 mod route;
 mod telemetry;
 mod track_map;
@@ -18,9 +18,7 @@ use std::{
 
 use adw::{gdk, gio, glib, prelude::*};
 use jiff::civil::DateTime;
-use picha_core::{
-    local_time, make_video::NewVideo, media::MediaKind, scan::MediaFile, still::Still,
-};
+use picha_core::{local_time, make_video::Order, media::MediaKind, scan::MediaFile, still::Still};
 use picha_telemetry::mp4::{Mp4Error, find_packets};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -29,7 +27,7 @@ use relm4::{
 use tracing::warn;
 
 pub use self::video::Speed;
-use self::{export_video::ExportVideo, telemetry::Telemetry, video::Video};
+use self::{make_video::MakeVideo, telemetry::Telemetry, video::Video};
 use crate::details::load_preview;
 
 /// The longest side of a photo, in pixels, if the size of the screen isn't known.
@@ -69,7 +67,9 @@ pub struct Viewer {
     /// Whether the user wants to see the map and charts, for each video that has them.
     wants_map: bool,
     /// The dialog that was opened last. It stops working if this is dropped.
-    export: Option<Controller<ExportVideo>>,
+    dialog: Option<Controller<MakeVideo>>,
+    /// Where new videos go. `None` if it isn't known.
+    import_folder: Option<PathBuf>,
 }
 
 /// The files to go through, and which one to start with.
@@ -79,6 +79,7 @@ pub struct Init {
     index: usize,
     times: HashMap<PathBuf, DateTime>,
     wants_map: bool,
+    import_folder: Option<PathBuf>,
 }
 
 impl Init {
@@ -93,6 +94,7 @@ impl Init {
             index,
             times: HashMap::new(),
             wants_map: false,
+            import_folder: None,
         })
     }
 
@@ -100,6 +102,14 @@ impl Init {
     pub fn with_map(self) -> Self {
         Self {
             wants_map: true,
+            ..self
+        }
+    }
+
+    /// Adds where the videos go that are made from the ones here.
+    pub fn with_import_folder(self, import_folder: Option<PathBuf>) -> Self {
+        Self {
+            import_folder,
             ..self
         }
     }
@@ -132,8 +142,8 @@ pub enum Input {
     ToggleMap,
     /// Let the user save the track of the video.
     Export,
-    /// Let the user save a copy of the video with its telemetry on top.
-    ExportVideo,
+    /// Let the user make another video from this one.
+    MakeVideo,
     /// The user wants to add locations to photos from this video.
     UseTrack,
     /// Sent by the component with the map and charts.
@@ -148,8 +158,8 @@ pub enum Output {
     Close,
     /// Save a frame of a video as a photo.
     Save(Still),
-    /// Make a copy of a video with its telemetry on top.
-    SaveOverlay(NewVideo),
+    /// Make a video from another.
+    MakeVideo(Order),
     /// Add locations to photos from the track of this video.
     UseTrack(PathBuf),
 }
@@ -239,12 +249,19 @@ impl Component for Viewer {
                     connect_clicked => Input::UseTrack,
                 },
 
-                // A button that opens a menu.
-                pack_end = &gtk::MenuButton {
-                    set_label: "Export",
-                    set_menu_model: Some(&export_menu),
+                pack_end = &gtk::Button {
+                    set_label: "Export Track…",
                     #[watch]
                     set_visible: model.shows_map(),
+                    connect_clicked => Input::Export,
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Make Video…",
+                    set_tooltip_text: Some("Speed It Up or Add Telemetry"),
+                    #[watch]
+                    set_visible: model.is_video(),
+                    connect_clicked => Input::MakeVideo,
                 },
             },
 
@@ -364,6 +381,7 @@ impl Component for Viewer {
             index,
             times,
             wants_map,
+            import_folder,
         }: Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
@@ -382,7 +400,8 @@ impl Component for Viewer {
             format: None,
             telemetry: None,
             has_telemetry: false,
-            export: None,
+            dialog: None,
+            import_folder,
             wants_map,
         };
         if model.files.iter().any(|file| file.kind == MediaKind::Video) {
@@ -397,10 +416,6 @@ impl Component for Viewer {
             root.add_bottom_bar(telemetry.widget());
             model.telemetry = Some(telemetry);
         }
-        let export_menu = gio::Menu::new();
-        export_menu.append(Some("Track…"), Some("viewer.export-track"));
-        export_menu.append(Some("Video with Telemetry…"), Some("viewer.export-video"));
-        root.insert_action_group("viewer", Some(&export_actions(&sender)));
         let widgets = view_output!();
         if let Some(video) = &model.video {
             widgets.screen.set_child(Some(video.model().surface()));
@@ -491,7 +506,7 @@ impl Component for Viewer {
                     telemetry.emit(telemetry::Input::Export);
                 }
             }
-            Input::ExportVideo => self.open_export(&sender, root),
+            Input::MakeVideo => self.open_make_video(&sender, root),
             Input::UseTrack => {
                 let _ = sender.output(Output::UseTrack(self.file().path.clone()));
             }
@@ -596,8 +611,8 @@ impl Viewer {
         }
     }
 
-    /// Opens the dialog to save a copy of the video with its telemetry on top.
-    fn open_export(&mut self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
+    /// Opens the dialog to make another video from the one that is shown.
+    fn open_make_video(&mut self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
         let Some(telemetry) = &self.telemetry else {
             return;
         };
@@ -605,14 +620,15 @@ impl Viewer {
         if let Some(video) = &self.video {
             video.emit(video::Input::Pause);
         }
-        let dialog = ExportVideo::builder()
-            .launch(export_video::Init {
-                video: self.file().path.clone(),
+        let dialog = MakeVideo::builder()
+            .launch(make_video::Init {
+                video: self.file().clone(),
+                import_folder: self.import_folder.clone(),
                 position: telemetry.model().position(),
             })
-            .forward(sender.output_sender(), Output::SaveOverlay);
+            .forward(sender.output_sender(), Output::MakeVideo);
         dialog.widget().present(Some(root));
-        self.export = Some(dialog);
+        self.dialog = Some(dialog);
     }
 
     /// Shows or hides the parts with telemetry. On a full screen, only the values on top of the video stay.
@@ -700,20 +716,6 @@ impl Viewer {
             None => position,
         }
     }
-}
-
-/// What the menu for exporting does.
-fn export_actions(sender: &ComponentSender<Viewer>) -> gio::SimpleActionGroup {
-    let actions = gio::SimpleActionGroup::new();
-    let track: fn() -> Input = || Input::Export;
-    let video: fn() -> Input = || Input::ExportVideo;
-    for (name, input) in [("export-track", track), ("export-video", video)] {
-        let action = gio::SimpleAction::new(name, None);
-        let sender = sender.clone();
-        action.connect_activate(move |_, _| sender.input(input()));
-        actions.add_action(&action);
-    }
-    actions
 }
 
 /// Looks only at the index of the video, which is quick even for a large one.

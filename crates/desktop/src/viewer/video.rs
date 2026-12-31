@@ -649,7 +649,12 @@ impl Video {
 
     /// Whether there is sound, and how long playing it takes.
     fn summary(&self) -> String {
+        let has_sound = self
+            .player
+            .audio_streams()
+            .is_some_and(|streams| streams.n_streams() > 0);
         let sound = match self.speed() {
+            _ if !has_sound => "No sound",
             Speed::Normal => "With sound",
             Speed::Half | Speed::Slow => "No sound when slowed",
             Speed::Double | Speed::Quadruple | Speed::Octuple => "No sound when sped up",

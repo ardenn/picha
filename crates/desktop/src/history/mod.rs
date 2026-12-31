@@ -21,11 +21,12 @@ use crate::{report::Report, toast};
 const MAX_ENTRIES: u32 = 100;
 
 /// The kinds of jobs that can be shown on their own. The names are those of the buttons.
-const FILTERS: [(&str, Option<JobKind>); 4] = [
+const FILTERS: [(&str, Option<JobKind>); 5] = [
     ("all", None),
     ("imports", Some(JobKind::Import)),
     ("uploads", Some(JobKind::Upload)),
     ("metadata", Some(JobKind::Edit)),
+    ("videos", Some(JobKind::Make)),
 ];
 
 pub struct History {
@@ -97,6 +98,10 @@ impl Component for History {
                     add = adw::Toggle {
                         set_name: Some("metadata"),
                         set_label: Some("Metadata"),
+                    },
+                    add = adw::Toggle {
+                        set_name: Some("videos"),
+                        set_label: Some("Videos"),
                     },
                     connect_active_name_notify[sender] => move |group| {
                         let name = group.active_name();
@@ -263,6 +268,7 @@ impl History {
             Some(JobKind::Import) => "No Imports Yet",
             Some(JobKind::Upload) => "No Uploads Yet",
             Some(JobKind::Edit) => "No Changes Yet",
+            Some(JobKind::Make) => "No Videos Made Yet",
         }
     }
 }

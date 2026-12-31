@@ -9,6 +9,7 @@ use jiff::ZonedDateTime;
 use picha_core::{
     edit::{self, EditEvent, Working},
     import::{self, FileReading, ImportEvent, Reading, ReadingPace, Step},
+    make_video::MakeEvent,
     sync::{self, SyncEvent},
     transfer::{ActiveUpload, Transfer},
 };
@@ -62,7 +63,7 @@ pub struct Progress {
     is_paused: bool,
     /// Whether an import only reads files that the user doesn't want. Those are then its results.
     pub is_declining: bool,
-    /// Its ID in the history, once it is there. An export of a video isn't recorded.
+    /// Its ID in the history, once it is there.
     pub job: Option<i64>,
     pub status: String,
     /// The name of the file the job is busy with.
@@ -424,16 +425,23 @@ impl Progress {
         }
     }
 
-    /// This much of the copy of a video is done, from 0 to 1.
-    pub fn apply_overlay(&mut self, video: &Path, made: f64) {
+    /// Takes in how far a video is that is made from the one with the name `original`.
+    pub fn apply_make(&mut self, original: &str, event: MakeEvent) {
+        let made = match event {
+            MakeEvent::Recorded(job) => {
+                self.job = Some(job);
+                return;
+            }
+            MakeEvent::Progress(made) => made,
+        };
         self.files = 1;
-        self.file = name(video);
+        original.clone_into(&mut self.file);
         self.made = Some(made);
         self.status = format!("{:.0}% done", (made * 100.0).floor());
     }
 
-    /// The copy of a video is there.
-    pub fn finish_overlay(&mut self) {
+    /// The video is there.
+    pub fn finish_make(&mut self) {
         self.succeeded = 1;
         self.processed = 1;
         self.made = Some(1.0);
@@ -617,12 +625,14 @@ mod tests {
     #[test]
     fn shows_how_much_of_a_video_is_made() {
         let mut progress = Progress::new();
-        progress.apply_overlay(Path::new("GoPro/GX010155.MP4"), 0.439);
+        progress.apply_make("GX010155.MP4", MakeEvent::Recorded(7));
+        progress.apply_make("GX010155.MP4", MakeEvent::Progress(0.439));
+        assert_eq!(progress.job, Some(7));
         assert_eq!(progress.percent(), 43);
         assert_eq!(progress.status, "43% done");
         assert_eq!(progress.file, "GX010155.MP4");
-        progress.finish_overlay();
-        assert_eq!(progress.outcome("saved"), "1 saved");
+        progress.finish_make();
+        assert_eq!(progress.outcome("made"), "1 made");
     }
 
     fn after(events: impl IntoIterator<Item = SyncEvent>) -> Progress {

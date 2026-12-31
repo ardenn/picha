@@ -21,6 +21,7 @@ use crate::{
     gopro::Gps,
     media::MediaKind,
     metadata::{self, Location, Metadata, MetadataError},
+    recipe,
     scan::MediaFile,
     sync::run_blocking,
 };
@@ -161,10 +162,7 @@ pub async fn find_location(exiftool: &Exiftool, still: &Path) -> Option<Location
 /// Where the photo goes, such as `2026-12-28/GX010171_frame170.png`.
 fn path_for(import_folder: &Path, still: &Still, today: Date) -> PathBuf {
     let video = &still.video;
-    let folder = match video.path.parent() {
-        Some(folder) if folder.starts_with(import_folder) => folder.to_owned(),
-        _ => import_folder.join(today.to_string()),
-    };
+    let folder = recipe::folder_for(import_folder, &video.path, today);
     let mut name = video.path.file_stem().unwrap_or_default().to_owned();
     name.push(format!("{MARK}{}.png", still.frame));
     folder.join(name)

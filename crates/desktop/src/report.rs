@@ -113,6 +113,7 @@ impl Report {
                 JobKind::Import => "Imported",
                 JobKind::Upload => "Uploaded",
                 JobKind::Edit => "Changed",
+                JobKind::Make => "Made",
             };
             done.push(expander(title, "", &self.done).upcast());
         }
@@ -192,6 +193,7 @@ impl Report {
             JobKind::Import => "Dealt With Before",
             JobKind::Upload => "Already in Immich",
             JobKind::Edit => "Changed Before",
+            JobKind::Make => "Made Before",
         };
         for (title, count) in [
             (known, self.job.known),
@@ -345,7 +347,7 @@ mod tests {
             numbers(job(JobKind::Upload)),
             "7.3 GB · took 6 min 32 s · 18.6 MB/s on average"
         );
-        for kind in [JobKind::Import, JobKind::Edit] {
+        for kind in [JobKind::Import, JobKind::Edit, JobKind::Make] {
             assert_eq!(numbers(job(kind)), "7.3 GB · took 6 min 32 s");
         }
         let quick = Job {

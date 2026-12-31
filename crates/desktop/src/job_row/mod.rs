@@ -13,7 +13,7 @@ use picha_core::{
     database::DatabaseError,
     edit::{self, EditError, EditEvent, Original},
     import::{self, ImportError, ImportEvent},
-    make_video::MakeError,
+    make_video::{MakeError, MakeEvent},
     sync::{self, SyncError, SyncEvent},
 };
 use relm4::{
@@ -42,8 +42,8 @@ pub enum Kind {
     Sync(String),
     /// A change to metadata, with this description.
     Edit(String),
-    /// A copy of the video with this path, with its telemetry on top.
-    Overlay(PathBuf),
+    /// A video from the one with this name.
+    Make(String),
 }
 
 impl Kind {
@@ -56,8 +56,8 @@ impl Kind {
             (Self::Sync(server), true) => format!("Uploading to {server}"),
             (Self::Sync(server), false) => format!("Upload to {server}"),
             (Self::Edit(description), _) => description.clone(),
-            (Self::Overlay(video), true) => format!("Exporting {}", progress::name(video)),
-            (Self::Overlay(video), false) => format!("Export of {}", progress::name(video)),
+            (Self::Make(original), true) => format!("Making a video from {original}"),
+            (Self::Make(original), false) => format!("Video from {original}"),
         }
     }
 
@@ -68,14 +68,14 @@ impl Kind {
             Self::Decline(_) => "not imported",
             Self::Sync(_) => "uploaded",
             Self::Edit(_) => "changed",
-            Self::Overlay(_) => "saved",
+            Self::Make(_) => "made",
         }
     }
 
-    /// Whether it makes sense to do it again. A change to metadata has to be worked out and reviewed anew, and for an
-    /// export the user chooses a file.
+    /// Whether it makes sense to do it again. A change to metadata has to be worked out and reviewed anew, and a
+    /// video has its choices in a dialog.
     fn can_repeat(&self) -> bool {
-        !matches!(self, Self::Edit(_) | Self::Overlay(_))
+        !matches!(self, Self::Edit(_) | Self::Make(_))
     }
 }
 
@@ -186,8 +186,7 @@ pub enum Input {
     },
     Sync(SyncEvent),
     Edit(EditEvent),
-    /// How much of a video has been made, from 0 to 1.
-    Overlay(f64),
+    Make(MakeEvent),
     /// The job has been told to stop.
     Stopping,
     Ended(Outcome),
@@ -642,10 +641,12 @@ impl Component for JobRow {
                 }
                 self.advance(&sender, |progress| progress.apply_edit(event));
             }
-            Input::Overlay(made) => {
-                if let Kind::Overlay(video) = &self.kind {
-                    let video = video.clone();
-                    self.advance(&sender, |progress| progress.apply_overlay(&video, made));
+            Input::Make(event) => {
+                if let Kind::Make(original) = &self.kind {
+                    let original = original.clone();
+                    self.advance(&sender, |progress| progress.apply_make(&original, event));
+                }
+                if let MakeEvent::Progress(made) = event {
                     self.time_left = rest(self.started.elapsed(), made).map(time_left);
                 }
             }
@@ -656,8 +657,8 @@ impl Component for JobRow {
                 }
             }
             Input::Ended(outcome) => {
-                if matches!(self.kind, Kind::Overlay(_)) && outcome == Outcome::Completed {
-                    self.progress.finish_overlay();
+                if matches!(self.kind, Kind::Make(_)) && outcome == Outcome::Completed {
+                    self.progress.finish_make();
                 }
                 info!(
                     "{}: {outcome:?}, {}",

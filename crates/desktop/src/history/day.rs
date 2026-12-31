@@ -28,6 +28,7 @@ impl Entry {
             JobKind::Import => job_row::Kind::Import(name),
             JobKind::Upload => job_row::Kind::Sync(name),
             JobKind::Edit => job_row::Kind::Edit(name),
+            JobKind::Make => job_row::Kind::Make(name),
         }
         .title(false);
         Self { job, title, edit }
@@ -44,6 +45,7 @@ impl Entry {
             JobKind::Import => (self.job.done, "imported"),
             JobKind::Upload => (self.job.done, "uploaded"),
             JobKind::Edit => (self.job.done, "changed"),
+            JobKind::Make => (self.job.done, "made"),
         };
         match self.job.failed {
             0 => format!("{count} {verb}"),
@@ -200,6 +202,7 @@ fn icon(entry: &Entry) -> gtk::Image {
             JobKind::Import => "folder-download-symbolic",
             JobKind::Upload => "send-to-symbolic",
             JobKind::Edit => "document-edit-symbolic",
+            JobKind::Make => "video-x-generic-symbolic",
         };
         (name, "dim-label")
     };

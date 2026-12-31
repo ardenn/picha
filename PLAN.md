@@ -155,8 +155,11 @@ serves getting a recording into Immich.
 
 - "Save Frame" makes a photo. "Make Video…" makes a copy at 1×, 4×, 8× (the default), 15× or 30×, with or without
   telemetry on top. Telemetry is only offered for a video with GPS.
-- The new file goes to the library, beside the original if that is there, and takes over its time and place.
+- The new file goes to the library, beside the original if that is there, and takes over its time and place, the
+  camera, and what people wrote about it, such as a title. Serial numbers, IDs and settings of the camera stay behind.
 - It is left out of uploads until the user includes it, as it has to be watched first to tell whether it is worth it.
+- Trying another speed can replace the earlier video, which then goes to the trash once the new one is ready. One that
+  the user included, left out or uploaded is never replaced.
 - Speeding up drops frames and never mixes them, as that blurs everything that moves. A faster video has no sound.
 - `made_files` records what each was made from, by contents, and how. Changing the metadata of either keeps the link.
 - Each video is made from one file. The chapters of a long recording aren't joined, as smaller videos are easier to
@@ -332,15 +335,15 @@ What isn't obvious from the code, for each part.
 - The player alone knows the position. The map and charts follow it, and can only ask it to seek.
 - Chapters of a long recording open one by one in the viewer, as there is no real one to test a joined timeline with.
 
-### Exported videos
+### Made videos
 
-- A copy of the video with only lines and text on top, each with a thin dark edge. The speed is the key reading, at the
-  bottom centre under an arc, with the distance to the left and the altitude to the right. The route is small, at the
-  top left, and is left out if the camera stayed within 30 m.
+- The telemetry is only lines and text on top of the video, each with a thin dark edge. The speed is the key reading, at
+  the bottom centre under an arc, with the distance to the left and the altitude to the right. The route is small, at
+  the top left, and is left out if the camera stayed within 30 m.
 - Without GPS, the arc fades and the readings show "–", other than the distance.
 - The colours can differ between videos, to stand out from what is behind them.
-- Picha doesn't upload the copy, and refuses to save it in the import folder. To have it in Immich, add its folder as a
-  source.
+- "Make Video…" is there for every video, and the dialog shows a frame of the result. The command line only adds the
+  telemetry, at normal speed, and saves the copy where the user says, without recording it.
 
 ### Release
 

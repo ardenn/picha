@@ -15,7 +15,7 @@ CREATE INDEX made_files_by_source ON made_files (source_sha1);
 CREATE TABLE new_jobs (
   id           INTEGER PRIMARY KEY,
   kind         TEXT NOT NULL CHECK (kind IN ('import', 'upload', 'edit', 'make')),
-  name         TEXT NOT NULL,                 -- the source's name, the server's ID, or a description of the change
+  name         TEXT NOT NULL,                 -- of the source or original, the server's ID, or what was changed
   folder       TEXT,                          -- that `job_files.path` is within, NULL if it isn't known
   started_at   TEXT NOT NULL CHECK (started_at GLOB '????-??-??T??:??:??Z'),
   ended_at     TEXT CHECK (ended_at GLOB '????-??-??T??:??:??Z'),  -- NULL if it hasn't ended, or that isn't known

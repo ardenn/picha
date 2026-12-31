@@ -19,7 +19,7 @@ use picha_core::{
     folders,
     immich::{Client, ImmichError},
     import::{self, Compared, ImportError, ImportEvent, import_compared},
-    make_video::{self, MakeError, NewVideo},
+    make_video::{self, Made, MakeError, MakeEvent, Order},
     still::{self, Still, StillError},
     sync::{self, Controls, Records, SyncError, SyncEvent, Unlocated, sync},
 };
@@ -172,8 +172,8 @@ pub enum Job {
     },
     /// Changing metadata.
     Edit,
-    /// Making a copy of this video with its telemetry on top.
-    Overlay(PathBuf),
+    /// Making a video from this one.
+    MakeVideo(PathBuf),
 }
 
 impl Job {
@@ -181,7 +181,7 @@ impl Job {
     fn source(&self) -> Option<&Path> {
         match self {
             Self::Import(folder) | Self::ImportOnly(folder, _) => Some(folder),
-            Self::Sync { .. } | Self::Edit | Self::Overlay(_) => None,
+            Self::Sync { .. } | Self::Edit | Self::MakeVideo(_) => None,
         }
     }
 
@@ -210,7 +210,7 @@ impl Job {
                     && (unlocated == other_unlocated || *unlocated == Unlocated::Upload)
             }
             // Two changes needn't be about the same files.
-            (Self::Edit | Self::Overlay(_), _) => false,
+            (Self::Edit | Self::MakeVideo(_), _) => false,
             _ => self == other,
         }
     }
@@ -398,8 +398,8 @@ pub enum Input {
     CloseViewer,
     /// Save a frame of a video in the library.
     SaveStill(Still),
-    /// Make a copy of a video with its telemetry on top.
-    SaveOverlay(NewVideo),
+    /// Make a video from another, in the library.
+    MakeVideo(Order),
     /// Move these photos, which were saved from videos, to the trash.
     TrashFrames(Vec<PathBuf>),
     /// Whether the window fills the screen has changed.
@@ -439,10 +439,9 @@ pub enum CommandOutput {
         /// What was done, if it wasn't itself to undo something.
         description: Option<String>,
     },
-    /// How much of a copy with telemetry has been made, from 0 to 1.
-    OverlayProgress(f64),
-    /// The copy was saved in this file, or not.
-    OverlayEnded(PathBuf, Result<(), MakeError>),
+    MakeEvent(MakeEvent),
+    /// A video was made, and those that it replaces are in the trash.
+    MakeEnded(Result<Made, MakeError>),
     /// These photos are in the trash now.
     FramesTrashed(Vec<PathBuf>),
     /// A frame of a video was saved as this photo.
@@ -955,7 +954,7 @@ impl Component for App {
             Input::CloseGeotag => self.close_geotag(),
             Input::View(files) => self.open_viewer(files, &sender),
             Input::SaveStill(still) => self.save_still(still, &sender),
-            Input::SaveOverlay(overlay) => self.start_overlay(overlay, &sender),
+            Input::MakeVideo(order) => self.start_making(order, &sender),
             Input::TrashFrames(photos) => self.trash_frames(photos, &sender),
             Input::CloseViewer => self.go_back_from_viewer(),
             Input::Fullscreen(is_fullscreen) => self.set_fullscreen(is_fullscreen),
@@ -1040,15 +1039,17 @@ impl Component for App {
                 toast::show("This frame is already in the library");
             }
             CommandOutput::StillSaved(Err(error)) => toast::show_error(error),
-            CommandOutput::OverlayProgress(done) => {
-                self.tell_running_job(job_row::Input::Overlay(done));
+            CommandOutput::MakeEvent(event) => {
+                self.tell_running_job(job_row::Input::Make(event));
             }
-            CommandOutput::OverlayEnded(copy, result) => {
-                if result.is_ok() {
-                    toast::show(format!("Saved {}", progress::name(&copy)));
+            CommandOutput::MakeEnded(result) => {
+                if let Ok(made) = &result {
+                    toast::show(made_message(made));
+                    self.load_library();
                 }
-                let has_failed = !matches!(result, Ok(()) | Err(MakeError::Cancelled));
-                self.end_job(Outcome::from(result), Afterwards::keep(has_failed));
+                let has_failed = !matches!(result, Ok(_) | Err(MakeError::Cancelled));
+                let outcome = Outcome::from(result.map(|_| ()));
+                self.end_job(outcome, Afterwards::keep(has_failed));
             }
             CommandOutput::EditEvent(event) => self.tell_running_job(job_row::Input::Edit(event)),
             CommandOutput::EditEnded {
@@ -1370,11 +1371,11 @@ impl App {
     fn open_viewer(&mut self, files: viewer::Init, sender: &ComponentSender<Self>) {
         self.close_viewer();
         let viewer = Viewer::builder()
-            .launch(files)
+            .launch(files.with_import_folder(self.import_folder.clone()))
             .forward(sender.input_sender(), |output| match output {
                 viewer::Output::Close => Input::CloseViewer,
                 viewer::Output::Save(still) => Input::SaveStill(still),
-                viewer::Output::SaveOverlay(overlay) => Input::SaveOverlay(overlay),
+                viewer::Output::MakeVideo(order) => Input::MakeVideo(order),
                 viewer::Output::UseTrack(video) => Input::OpenTracks(vec![video]),
             });
         viewer.emit(viewer::Input::Fullscreen(self.is_fullscreen));
@@ -1402,16 +1403,7 @@ impl App {
         }
         photos.retain(|photo| still::is_still(photo));
         sender.spawn_oneshot_command(move || {
-            photos.retain(
-                |photo| match gio::File::for_path(photo).trash(gio::Cancellable::NONE) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        let problem = format!("could not move {} to the trash", photo.display());
-                        toast::show_error(anyhow::Error::from(error).context(problem));
-                        false
-                    }
-                },
-            );
+            photos.retain(|photo| move_to_trash(photo));
             CommandOutput::FramesTrashed(photos)
         });
     }
@@ -1471,9 +1463,9 @@ impl App {
         self.preferences_action.set_enabled(job.is_none());
         self.server_action.set_enabled(job.is_none());
         let is_upload = matches!(job, Some(Job::Sync { .. }));
-        let is_export = matches!(job, Some(Job::Overlay(_)));
+        let is_making = matches!(job, Some(Job::MakeVideo(_)));
         self.asks_to_close.set(job.is_some());
-        self.stay_awake(is_export || (is_upload && self.keep_awake));
+        self.stay_awake(is_making || (is_upload && self.keep_awake));
         self.job = job;
         self.percent = 0;
         FIRST_STATUS.clone_into(&mut self.status);
@@ -1521,8 +1513,8 @@ impl App {
     fn close(&mut self, window: &adw::ApplicationWindow) {
         self.stop_job();
         self.closes_after_job = match self.job {
-            // They finish the file they are at, and an export deletes its unfinished copy, which can be huge.
-            Some(Job::Import(_) | Job::ImportOnly(..) | Job::Edit | Job::Overlay(_)) => true,
+            // They finish the file they are at, and an unfinished video is deleted, which can be huge.
+            Some(Job::Import(_) | Job::ImportOnly(..) | Job::Edit | Job::MakeVideo(_)) => true,
             Some(Job::Sync { .. }) | None => false,
         };
         if !self.closes_after_job {
@@ -1757,7 +1749,7 @@ impl App {
                         .any(|row| row.is_available && row.source.folder == *folder)
             }
             Job::Sync { server, .. } => self.can_sync() && self.server_id.as_ref() == Some(server),
-            Job::Edit | Job::Overlay(_) => false,
+            Job::Edit | Job::MakeVideo(_) => false,
         }
     }
 
@@ -1787,7 +1779,7 @@ impl App {
             Job::Sync {
                 unlocated, only, ..
             } => self.start_sync(unlocated, only, sender),
-            Job::Edit | Job::Overlay(_) => {}
+            Job::Edit | Job::MakeVideo(_) => {}
         }
     }
 
@@ -1971,30 +1963,36 @@ impl App {
         });
     }
 
-    /// Makes a copy of a video in the background, which reports back through `update_cmd`.
-    fn start_overlay(&mut self, overlay: NewVideo, sender: &ComponentSender<Self>) {
+    /// Makes a video in the background, which reports back through `update_cmd`.
+    fn start_making(&mut self, order: Order, sender: &ComponentSender<Self>) {
         if self.job.is_some() {
             toast::show("Wait until the other job is done, then try again");
             return;
         }
-        let folder = self.import_folder.as_deref();
-        if folder.is_some_and(|folder| overlay.copy.starts_with(folder)) {
-            toast::show("Choose a folder outside the import folder, or the copy would be uploaded");
+        let Some(folder) = self.import_folder.clone() else {
+            toast::show("The import folder isn’t known, so nothing was made");
             return;
-        }
-        let video = overlay.video.clone();
-        self.start_job(
-            Job::Overlay(video.clone()),
-            job_row::Kind::Overlay(video),
-            sender,
-        );
+        };
+        let original = order.original.path.clone();
+        let kind = job_row::Kind::Make(progress::name(&original));
+        self.start_job(Job::MakeVideo(original), kind, sender);
+
         let (exiftool, cancel) = (self.exiftool.clone(), self.cancel.clone());
         sender.command(move |output, _| async move {
-            let copy = overlay.copy.clone();
             let events = output.clone();
-            let on_progress = move |done| events.emit(CommandOutput::OverlayProgress(done));
-            let result = make_video::save(&exiftool, overlay, on_progress, cancel).await;
-            output.emit(CommandOutput::OverlayEnded(copy, result));
+            let on_event = move |event| events.emit(CommandOutput::MakeEvent(event));
+            let make = async {
+                let database = Database::open_default()?;
+                make_video::make_for_library(&exiftool, database, &folder, order, on_event, cancel)
+                    .await
+            };
+            let result = make.await;
+            if let Ok(made) = &result {
+                for video in &made.replaced {
+                    move_to_trash(video);
+                }
+            }
+            output.emit(CommandOutput::MakeEnded(result));
         });
     }
 
@@ -2164,10 +2162,10 @@ fn ask_to_close(job: &Job, sender: &ComponentSender<App>, window: &adw::Applicat
             "Picha closes after the file it is changing. The rest stay as they are.",
             "Keep Changing",
         ),
-        Job::Overlay(_) => (
-            "Stop Exporting?",
+        Job::MakeVideo(_) => (
+            "Stop Making the Video?",
             "The video isn't finished, and what there is of it will be deleted.",
-            "Keep Exporting",
+            "Keep Going",
         ),
     };
     // A short question with a button for each answer.
@@ -2287,6 +2285,27 @@ fn upload_config() -> UploadConfig {
 fn import_folder() -> Result<PathBuf, ConfigError> {
     Config::load(&config::default_path()?)?.import_folder()
 }
+/// Moves a file to the trash, and returns whether that worked. Shows an error if it didn't.
+fn move_to_trash(file: &Path) -> bool {
+    match gio::File::for_path(file).trash(gio::Cancellable::NONE) {
+        Ok(()) => true,
+        Err(error) => {
+            let problem = format!("could not move {} to the trash", file.display());
+            toast::show_error(anyhow::Error::from(error).context(problem));
+            false
+        }
+    }
+}
+
+fn made_message(made: &Made) -> String {
+    let name = progress::name(&made.video);
+    match made.replaced.as_slice() {
+        [] => format!("Saved {name} to the library"),
+        [earlier] => format!("Saved {name} instead of {}", progress::name(earlier)),
+        earlier => format!("Saved {name} instead of {} videos", earlier.len()),
+    }
+}
+
 fn trashed_message(photos: &[PathBuf]) -> String {
     match photos {
         [photo] => {

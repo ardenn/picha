@@ -455,6 +455,29 @@ impl Database {
         Ok(files.collect::<Result<_, _>>()?)
     }
 
+    /// Returns the videos that Picha made from the one with the checksum `source`, unless the user has included them in
+    /// uploads or left them out by hand. Each comes with its path within the import folder and its checksum. They may
+    /// be gone.
+    pub(crate) fn untouched_videos_from(
+        &self,
+        source: &Checksum,
+    ) -> Result<Vec<(PathBuf, Checksum)>, DatabaseError> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT path, sha1, recipe
+             FROM made_files JOIN passed_over USING (sha1) JOIN file_checksums USING (sha1)
+             WHERE source_sha1 = ?1 AND NOT by_user
+               AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.sha1 = made_files.sha1)",
+        )?;
+        let files = statement.query_map([source], |row| {
+            let path = row.get::<_, String>("path")?.into();
+            Ok((path, row.get("sha1")?, row.get("recipe")?))
+        })?;
+        let files = files.collect::<Result<Vec<(PathBuf, Checksum, Recipe)>, _>>()?;
+        let is_video = |recipe| matches!(recipe, Recipe::Video { .. });
+        let videos = files.into_iter().filter(|(.., recipe)| is_video(*recipe));
+        Ok(videos.map(|(path, checksum, _)| (path, checksum)).collect())
+    }
+
     /// Whether a file with these contents was ever imported, even if it has since been deleted.
     ///
     /// # Errors

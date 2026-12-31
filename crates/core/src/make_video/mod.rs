@@ -1,12 +1,14 @@
 //! Making a video from another: faster, with its telemetry on top, or both. The original is only read.
 
 mod draw;
+mod library;
 mod ride;
 
 use std::{
+    ffi::OsString,
     fmt::Write,
     fs, io,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -14,15 +16,17 @@ use std::{
 use gst::prelude::*;
 use image::{RgbImage, imageops::FilterType, metadata::Orientation};
 use jiff::SignedDuration;
-use picha_telemetry::Recording;
+use picha_telemetry::{GpsPoint, Recording};
 use tempfile::TempPath;
 use tokio_util::sync::CancellationToken;
 
 use draw::Panel;
 pub use draw::{Colour, Colours};
+pub use library::{Made, MakeEvent, Order, earlier, make_for_library};
 use ride::Ride;
 
 use crate::{
+    database::DatabaseError,
     edit::plan::{
         QUICKTIME_TIME, VIDEO_LOCATION, VIDEO_TIME, video_location, write_offset, write_time,
     },
@@ -30,6 +34,7 @@ use crate::{
     frame::{self, Format, FrameError, Running},
     gopro::Mp4Error,
     metadata::{self, Location, Metadata, MetadataError},
+    recipe,
     sync::run_blocking,
 };
 
@@ -60,6 +65,10 @@ pub enum MakeError {
     Read(#[from] FrameError),
     #[error("could not make the video: {0}")]
     Make(String),
+    #[error("could not read {}", path.display())]
+    Hash { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
     #[error("could not save {}", path.display())]
     Save { path: PathBuf, source: io::Error },
     #[error(transparent)]
@@ -106,6 +115,17 @@ pub async fn save(
     if !new.replace && new.copy.exists() {
         return Err(MakeError::Exists(new.copy));
     }
+    let finished = render(exiftool, &new, on_progress, &cancel).await?;
+    persist(finished, &new.copy, new.replace)
+}
+
+/// Makes the video under a temporary name beside where it goes. Dropping the result deletes it.
+async fn render(
+    exiftool: &Exiftool,
+    new: &NewVideo,
+    on_progress: impl FnMut(f64) + Send + 'static,
+    cancel: &CancellationToken,
+) -> Result<TempPath, MakeError> {
     let metadata = metadata::read(exiftool, &new.video).await?;
     let path = new.copy.clone();
     let failed = |source| MakeError::Save {
@@ -142,9 +162,16 @@ pub async fn save(
     })
     .await?;
 
-    let mut options = vec!["-overwrite_original".to_owned()];
-    options.extend(tags(&metadata));
-    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let original = path::absolute(&new.video).map_err(failed)?;
+    let mut options: Vec<OsString> = vec!["-overwrite_original".into()];
+    // These come first, as they would win over anything that is copied before them.
+    options.extend(tags(&metadata).into_iter().map(OsString::from));
+    options.extend(recipe::copy_from(&original));
+    options.extend(recipe::FOR_VIDEO.map(OsString::from));
+    if metadata.position.is_some() {
+        // The same place, but with its height if that is known. The `#` keeps it from being rounded.
+        options.push(format!("-{VIDEO_LOCATION}#<{VIDEO_LOCATION}#").into());
+    }
     let answer = exiftool.run(&options, &[&temporary]).await?;
     if !answer.is_ok {
         return Err(MakeError::Write(answer.messages));
@@ -161,19 +188,26 @@ pub async fn save(
         file.sync_all()
     })
     .map_err(failed)?;
-    if new.replace {
-        temporary
-            .persist(&path)
-            .map_err(|error| failed(error.error))
+    Ok(temporary)
+}
+
+/// Moves a finished video to `path`.
+fn persist(finished: TempPath, path: &Path, replace: bool) -> Result<(), MakeError> {
+    let result = if replace {
+        finished.persist(path)
     } else {
-        temporary.persist_noclobber(&path).map_err(|error| {
-            if error.error.kind() == io::ErrorKind::AlreadyExists {
-                MakeError::Exists(path.clone())
-            } else {
-                failed(error.error)
+        finished.persist_noclobber(path)
+    };
+    result.map_err(|error| {
+        if !replace && error.error.kind() == io::ErrorKind::AlreadyExists {
+            MakeError::Exists(path.to_owned())
+        } else {
+            MakeError::Save {
+                path: path.to_owned(),
+                source: error.error,
             }
-        })
-    }
+        }
+    })
 }
 
 fn is_same_file(video: &Path, copy: &Path) -> bool {
@@ -197,12 +231,9 @@ fn temporary(copy: &Path) -> io::Result<TempPath> {
     Ok(file.into_temp_path())
 }
 
-/// What to tell `exiftool` to write, for a copy of a video that says this about itself.
+/// What to tell `exiftool` about the time and place, for a copy of a video that says this about itself.
 fn tags(video: &Metadata) -> Vec<String> {
     let mut tags = Vec::new();
-    if let Some(camera) = &video.camera {
-        tags.push(format!("-Keys:Model={camera}"));
-    }
     if let Some(taken) = video.taken {
         let time = write_time(taken);
         if let Some(offset) = video.offset {
@@ -231,9 +262,11 @@ fn tags(video: &Metadata) -> Vec<String> {
 #[derive(Debug)]
 pub struct Preview {
     frame: RgbImage,
-    ride: Ride,
+    /// Where the camera went. Empty if it has no GPS, or that never knew.
+    stretches: Vec<Vec<GpsPoint>>,
     /// In seconds.
     time: f64,
+    length: Duration,
 }
 
 impl Preview {
@@ -243,9 +276,12 @@ impl Preview {
     ///
     /// # Errors
     ///
-    /// Returns an error if the video can't be read, or has no GPS track.
+    /// Returns an error if the video can't be read, or if it is damaged.
     pub fn open(video: &Path, position: Duration, side: u32) -> Result<Self, MakeError> {
-        let ride = Ride::new(&Recording::open(video)?.stretches(), 1).ok_or(MakeError::NoTrack)?;
+        // Most cameras record no telemetry, which counts as an error.
+        let recording = Recording::open(video);
+        let stretches = recording.map_or_else(|_| Vec::new(), |recording| recording.stretches());
+        let length = frame::format(video)?.length;
         // At the very end, there is no frame.
         let frame = frame::exact(video, position).or_else(|_| frame::early(video, side))?;
         let frame = if frame.width().max(frame.height()) > side {
@@ -255,25 +291,43 @@ impl Preview {
         };
         Ok(Self {
             frame: frame.into_rgb8(),
-            ride,
+            stretches,
             time: position.as_secs_f64(),
+            length,
         })
     }
 
-    /// Draws the telemetry on the frame.
+    /// Whether there is telemetry to show.
+    #[must_use]
+    pub fn has_track(&self) -> bool {
+        self.stretches.iter().any(|stretch| !stretch.is_empty())
+    }
+
+    /// How long the original is.
+    #[must_use]
+    pub fn length(&self) -> Duration {
+        self.length
+    }
+
+    /// Draws the frame as it is in a video that plays `speed` times as fast, with its telemetry in these colours, if
+    /// any.
     ///
     /// # Errors
     ///
-    /// Returns an error if there isn't enough memory.
-    pub fn draw(&self, colours: Colours) -> Result<RgbImage, MakeError> {
+    /// Returns an error if there isn't enough memory, or if there is no telemetry to show.
+    pub fn draw(&self, speed: u32, telemetry: Option<Colours>) -> Result<RgbImage, MakeError> {
+        let mut image = self.frame.clone();
+        let Some(colours) = telemetry else {
+            return Ok(image);
+        };
+        let ride = Ride::new(&self.stretches, speed.max(1)).ok_or(MakeError::NoTrack)?;
         let failed = |_| MakeError::Make("the preview is too large".to_owned());
         let size = |length: u32| i32::try_from(length).map_err(failed);
         let size = (size(self.frame.width())?, size(self.frame.height())?);
-        let moment = self.ride.at(self.time);
-        let mut image = self.frame.clone();
+        let moment = ride.at(self.time);
         for panel in PANELS {
             let area = panel.area(size.0, size.1);
-            let pixels = draw::draw(panel, size, &self.ride, &moment, colours)
+            let pixels = draw::draw(panel, size, &ride, &moment, colours)
                 .map_err(|error| MakeError::Make(error.to_string()))?;
             let columns = area.x..area.x + area.width;
             let places =
@@ -820,10 +874,11 @@ mod tests {
         }
         let preview = Preview {
             frame: RgbImage::from_pixel(640, 360, image::Rgb([128; 3])),
-            ride: Ride::new(&stretches, 1).unwrap(),
+            stretches,
             time: 1.0,
+            length: Duration::from_secs(2),
         };
-        let preview = preview.draw(Colours::default()).unwrap();
+        let preview = preview.draw(1, Some(Colours::default())).unwrap();
         let copy = copy.into_rgb8();
         let pairs = preview.as_raw().iter().zip(copy.as_raw());
         let far = pairs.filter(|(a, b)| a.abs_diff(**b) > 40).count();
@@ -1017,7 +1072,6 @@ mod tests {
     #[test]
     fn describes_the_copy_like_the_video() {
         let video = Metadata {
-            camera: Some("HERO13 Black".into()),
             taken: Some(jiff::civil::date(2026, 11, 15).at(20, 35, 59, 0)),
             offset: Some(jiff::tz::Offset::constant(-4)),
             position: Some(metadata::Position {
@@ -1027,7 +1081,6 @@ mod tests {
             ..Metadata::default()
         };
         let expected = [
-            "-Keys:Model=HERO13 Black",
             "-Keys:CreationDate=2026:11:15 20:35:59-04:00",
             "-QuickTime:CreateDate#=2026:11:16 00:35:59",
             "-Keys:GPSCoordinates=13.0969000 -59.6145000",
