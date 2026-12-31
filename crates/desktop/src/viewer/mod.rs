@@ -657,7 +657,8 @@ impl Viewer {
             let sender = sender.clone();
             self.resting = Some(glib::spawn_future_local(async move {
                 glib::timeout_future(REST).await;
-                sender.input(Input::PointerRests);
+                // Only fails if the viewer has been closed.
+                let _ = sender.input_sender().send(Input::PointerRests);
             }));
         }
     }

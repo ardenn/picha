@@ -405,27 +405,38 @@ impl Component for Video {
             let _ = sender.output(Output::Position(self.position));
         }
     }
+
+    /// Runs when the viewer is closed. The player would otherwise go on until its widget is gone.
+    fn shutdown(&mut self, _widgets: &mut Self::Widgets, _output: relm4::Sender<Output>) {
+        self.close();
+    }
+}
+
+/// Sends an input for something that the player reports. Unlike `ComponentSender::input`, it doesn't panic if the
+/// component is gone, as the player's reports wait in a queue and can arrive after that.
+fn report(sender: &ComponentSender<Video>, input: Input) {
+    let _ = sender.input_sender().send(input);
 }
 
 /// Sends an input whenever something about the player changes.
 fn follow(player: &Player, sender: &ComponentSender<Video>) {
     let on_change = |input: fn() -> Input| {
         let sender = sender.clone();
-        move |_: &Player| sender.input(input())
+        move |_: &Player| report(&sender, input())
     };
     player.connect_position_notify(on_change(|| Input::PositionChanged));
     player.connect_state_notify(on_change(|| Input::StateChanged));
     player.connect_seek_done(on_change(|| Input::SeekDone));
     if let Some(streams) = player.video_streams() {
         let sender = sender.clone();
-        streams.connect_current_stream_notify(move |_| sender.input(Input::StreamChanged));
+        streams.connect_current_stream_notify(move |_| report(&sender, Input::StreamChanged));
     }
     player.connect_missing_plugin({
         let sender = sender.clone();
         move |_, name, details| {
             // The sound or another track can also be what lacks a decoder, and the picture then still plays.
             if details.is_some_and(|details| details.contains("|decoder-video/")) {
-                sender.input(Input::Failed(format!("{name} is not installed")));
+                report(&sender, Input::Failed(format!("{name} is not installed")));
             }
         }
     });
@@ -436,7 +447,7 @@ fn follow(player: &Player, sender: &ComponentSender<Video>) {
             .get(1)
             .and_then(|argument| argument.get::<glib::Error>().ok());
         let reason = error.map_or_else(|| "unknown error".to_owned(), |error| error.to_string());
-        sender.input(Input::Failed(reason));
+        report(&sender, Input::Failed(reason));
         None
     });
 }
@@ -475,7 +486,7 @@ impl Video {
         let item = MediaItem::from_file(&gio::File::for_path(&path));
         item.connect_duration_notify({
             let sender = sender.clone();
-            move |_| sender.input(Input::DurationChanged)
+            move |_| report(&sender, Input::DurationChanged)
         });
         self.path = Some(path);
         queue.add_item(&item);
@@ -697,7 +708,44 @@ fn fraction(divisor: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use relm4::ComponentController;
+
     use super::*;
+
+    #[test]
+    #[ignore = "needs a desktop, and the path of a video in `PICHA_TEST_VIDEO`"]
+    fn can_be_closed_while_it_plays() {
+        let path = PathBuf::from(std::env::var_os("PICHA_TEST_VIDEO").unwrap());
+        adw::init().unwrap();
+        clapper_player::init().unwrap();
+        let window = adw::Window::new();
+        window.present();
+        let run_for = |time: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < time {
+                glib::MainContext::default().iteration(false);
+            }
+        };
+        for round in 0..20 {
+            let video = Video::builder().launch(()).detach();
+            window.set_content(Some(video.widget()));
+            video.emit(Input::Open(path.clone()));
+            let start = Instant::now();
+            while video.model().position < 0.2 {
+                glib::MainContext::default().iteration(false);
+                assert!(start.elapsed().as_secs() < 15, "plays");
+            }
+            // Lets the player report something that isn't handled before the video is closed.
+            std::thread::sleep(Duration::from_millis(100 + round));
+            let player = video.model().player.clone();
+            window.set_content(None::<&gtk::Widget>);
+            drop(video);
+            run_for(Duration::from_millis(200));
+            assert_ne!(player.state(), PlayerState::Playing);
+        }
+    }
 
     #[test]
     fn slows_down_to_a_smooth_frame_rate() {

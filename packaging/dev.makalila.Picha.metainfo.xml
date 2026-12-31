@@ -68,6 +68,7 @@
           <li>See which files belong together: a video with what was made from it, and the chapters of a recording</li>
           <li>Look up the videos that were made in the history</li>
           <li>Keep more of a video's metadata in saved frames, such as its title and tags</li>
+          <li>Leave a video while it plays without the risk of a crash</li>
         </ul>
       </description>
     </release>

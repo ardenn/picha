@@ -617,7 +617,8 @@ impl ShiftTime {
                 adw::gio::spawn_blocking(move || details::load_preview(&path, PREVIEW_SIDE));
             // The outer result is an error if the thread panicked.
             if let Ok(Some(preview)) = preview.await {
-                sender.input(Input::Preview(index, preview));
+                // Only fails if the dialog has been closed.
+                let _ = sender.input_sender().send(Input::Preview(index, preview));
             }
         });
     }
