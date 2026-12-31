@@ -1,9 +1,10 @@
 //! Saving one frame of a video as a photo in the import folder.
 
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::{self, BufWriter, ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     time::Duration,
 };
 
@@ -15,13 +16,15 @@ use jiff::{SignedDuration, ZonedDateTime, civil::Date};
 use tempfile::TempPath;
 
 use crate::{
+    database::{Database, DatabaseError, MadeFile},
     edit::plan::write_offset,
     exiftool::{Exiftool, ExiftoolError},
     frame::{self, FrameError},
     gopro::Gps,
+    hash::hash_file,
     media::MediaKind,
     metadata::{self, Location, Metadata, MetadataError},
-    recipe,
+    recipe::{self, OriginalError, Recipe},
     scan::MediaFile,
     sync::run_blocking,
 };
@@ -44,6 +47,10 @@ pub enum StillError {
     Exiftool(#[from] ExiftoolError),
     #[error("`exiftool` could not write the time and place: {0}")]
     Write(String),
+    #[error(transparent)]
+    Original(#[from] OriginalError),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
 }
 
 /// A frame to save.
@@ -63,12 +70,16 @@ pub struct Still {
 /// gets the camera of the video, and the time and place at which the frame was filmed. The place is that of the whole
 /// video if there is no GPS to tell more.
 ///
+/// The database links it to the video, and holds it back from uploads until the user includes it.
+///
 /// # Errors
 ///
-/// Returns an error if the frame was saved before, if the video can't be read, or if the photo can't be written. No
+/// Returns an error if the frame was saved before, if the video can't be read, or if the photo can't be written or
+/// recorded. No
 /// unfinished photo is left behind.
 pub async fn save(
     exiftool: &Exiftool,
+    mut database: Database,
     import_folder: &Path,
     still: Still,
 ) -> Result<PathBuf, StillError> {
@@ -100,9 +111,12 @@ pub async fn save(
         .await
         .map_err(failed)?;
 
-    let mut options = vec!["-overwrite_original".to_owned()];
-    options.extend(tags(&metadata, still.position, location));
-    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let original = path::absolute(&still.video.path).map_err(failed)?;
+    let mut options: Vec<OsString> = vec!["-overwrite_original".into()];
+    let tags = tags(&metadata, still.position, location);
+    options.extend(tags.into_iter().map(OsString::from));
+    options.extend(recipe::copy_from(&original));
+    options.extend(recipe::FOR_PHOTO.map(OsString::from));
     let answer = exiftool.run(&options, &[&photo]).await?;
     if !answer.is_ok {
         return Err(StillError::Write(answer.messages));
@@ -118,6 +132,28 @@ pub async fn save(
             file.sync_all()
         })
         .map_err(failed)?;
+    let (photo, checksum, size) = run_blocking(move || {
+        let checksum = hash_file(&photo)?;
+        let size = fs::metadata(&photo)?.len();
+        Ok((photo, checksum, size))
+    })
+    .await
+    .map_err(failed)?;
+    let made = MadeFile {
+        checksum,
+        source: recipe::checksum(&mut database, import_folder, &still.video).await?,
+        recipe: Recipe::Frame {
+            number: still.frame,
+        },
+    };
+    let file = MediaFile {
+        path: path.clone(),
+        kind: MediaKind::Photo,
+        size,
+        modified: still.video.modified,
+    };
+    // Recorded before it gets its name, so that it never looks like one to upload.
+    database.record_made(import_folder, &file, &made)?;
     match photo.persist_noclobber(&path) {
         Ok(()) => Ok(path),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
@@ -193,13 +229,9 @@ fn write_png(image: &DynamicImage, folder: &Path) -> io::Result<TempPath> {
     Ok(file.into_temp_path())
 }
 
-/// What to tell `exiftool` to write, for a frame at `position` in a video that says this about itself.
+/// What to tell `exiftool` about the time and place, for a frame at `position` in a video that says this about itself.
 fn tags(video: &Metadata, position: Duration, location: Option<Location>) -> Vec<String> {
     let mut tags = Vec::new();
-    // The model alone if the video doesn't give the make, as with a GoPro.
-    if let Some(camera) = &video.camera {
-        tags.push(format!("-IFD0:Model={camera}"));
-    }
     let taken = video.taken.and_then(|start| {
         let position = SignedDuration::try_from(position).ok()?;
         start.checked_add(position).ok()
@@ -243,7 +275,7 @@ fn tags(video: &Metadata, position: Duration, location: Option<Location>) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use std::{process::Command, time::SystemTime};
+    use std::{process::Command, slice, time::SystemTime};
 
     use jiff::civil::date;
     use tempfile::TempDir;
@@ -267,6 +299,10 @@ mod tests {
                 root: tempfile::tempdir().unwrap(),
                 exiftool,
             }
+        }
+
+        fn database(&self) -> Database {
+            Database::open(&self.root.path().join("state.db")).unwrap()
         }
 
         fn photos(&self) -> PathBuf {
@@ -310,7 +346,7 @@ mod tests {
                 frame,
                 position: Duration::from_secs_f64((f64::from(frame) + 0.5) / 30.0),
             };
-            save(&self.exiftool, &self.photos(), still).await
+            save(&self.exiftool, self.database(), &self.photos(), still).await
         }
     }
 
@@ -418,6 +454,31 @@ mod tests {
             longitude,
         } = found.position.unwrap();
         assert!((latitude - 13.0969).abs() < 1e-4 && (longitude + 59.6145).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn remembers_which_video_it_is_from() {
+        let setup = Setup::new();
+        let video = setup.video();
+        let path = setup.save(&video, 11).await.unwrap();
+        let made = setup.database().made_files().unwrap();
+        let expected = MadeFile {
+            checksum: hash_file(&path).unwrap(),
+            source: hash_file(&video.path).unwrap(),
+            recipe: Recipe::Frame { number: 11 },
+        };
+        assert_eq!(made, slice::from_ref(&expected));
+
+        // Found by how it looks, without reading it again.
+        let look = fs::metadata(&path).unwrap();
+        let file = MediaFile {
+            path,
+            kind: MediaKind::Photo,
+            size: look.len(),
+            modified: look.modified().unwrap(),
+        };
+        let checksum = setup.database().saved_checksum(&setup.photos(), &file);
+        assert_eq!(checksum.unwrap(), Some(expected.checksum));
     }
 
     #[tokio::test]

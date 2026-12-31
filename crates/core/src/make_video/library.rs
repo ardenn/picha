@@ -2,7 +2,6 @@
 
 use std::{
     fs, io,
-    iter::once,
     path::{Path, PathBuf},
 };
 
@@ -101,7 +100,7 @@ async fn follow(
     on_progress: impl FnMut(f64) + Send + 'static,
     cancel: CancellationToken,
 ) -> Result<Made, MakeError> {
-    let source = checksum(database, import_folder, &order.original).await?;
+    let source = recipe::checksum(database, import_folder, &order.original).await?;
     let recipe = Recipe::Video {
         speed: order.speed.max(1),
         telemetry: order.telemetry.is_some(),
@@ -176,7 +175,7 @@ pub fn earlier(
     original: &MediaFile,
 ) -> Result<Vec<PathBuf>, DatabaseError> {
     // One whose checksum isn't known was never made anything from.
-    match saved_checksum(database, import_folder, original)? {
+    match recipe::saved_checksum(database, import_folder, original)? {
         Some(source) => earlier_from(database, import_folder, &source),
         None => Ok(Vec::new()),
     }
@@ -198,47 +197,6 @@ fn earlier_from(
         }
     }
     Ok(videos)
-}
-
-/// The checksum of a file in the import folder or a source, from when it was last read.
-fn saved_checksum(
-    database: &Database,
-    import_folder: &Path,
-    file: &MediaFile,
-) -> Result<Option<Checksum>, DatabaseError> {
-    let sources = database.sources()?.into_iter().map(|source| source.folder);
-    for folder in once(import_folder.to_owned()).chain(sources) {
-        if let Some(checksum) = database.saved_checksum(&folder, file)? {
-            return Ok(Some(checksum));
-        }
-    }
-    Ok(None)
-}
-
-/// The checksum of a file, which is read if that wasn't done before.
-async fn checksum(
-    database: &mut Database,
-    import_folder: &Path,
-    file: &MediaFile,
-) -> Result<Checksum, MakeError> {
-    if let Some(checksum) = saved_checksum(database, import_folder, file)? {
-        return Ok(checksum);
-    }
-    let path = file.path.clone();
-    let checksum = run_blocking(move || hash_file(&path))
-        .await
-        .map_err(|source| MakeError::Hash {
-            path: file.path.clone(),
-            source,
-        })?;
-    let sources = database.sources()?.into_iter().map(|source| source.folder);
-    let folder = once(import_folder.to_owned())
-        .chain(sources)
-        .find(|folder| file.path.starts_with(folder));
-    if let Some(folder) = folder {
-        database.save_checksum(&folder, file, &checksum)?;
-    }
-    Ok(checksum)
 }
 
 /// Where the video goes, such as `2026-12-31/GX010138_8x_telemetry.mp4`. If there is one already, a number is added.

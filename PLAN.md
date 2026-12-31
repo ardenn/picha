@@ -298,8 +298,8 @@ What isn't obvious from the code, for each part.
   rather than the brand where possible.
 - Slow motion starts at the speed that shows 30 frames a second, without sound. Other videos also have 2×, 4× and 8×.
 - **"Save Frame"** makes a PNG in full resolution, with 16 bits for a video that has more than 8, as the aim is the best
-  quality. It only works from a standstill, so that the frame is seen first. Saved frames stay in the library and are
-  uploaded with the rest. They are the only files that Picha can move to the trash.
+  quality. It only works from a standstill, so that the frame is seen first. Saved frames go to
+  the library, and are held back as D10 says. Only they and replaced videos can be moved to the trash.
 - **Times** are shown in the time of the place where a file was recorded. Without a location it is this computer's time
   zone, and without a time zone what the camera said. The dialogs that correct times show the camera's.
 

@@ -1390,7 +1390,11 @@ impl App {
         };
         let exiftool = self.exiftool.clone();
         sender.oneshot_command(async move {
-            CommandOutput::StillSaved(still::save(&exiftool, &folder, still).await)
+            let save = async {
+                let database = Database::open_default()?;
+                still::save(&exiftool, database, &folder, still).await
+            };
+            CommandOutput::StillSaved(save.await)
         });
     }
 

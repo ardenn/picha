@@ -34,7 +34,7 @@ use crate::{
     frame::{self, Format, FrameError, Running},
     gopro::Mp4Error,
     metadata::{self, Location, Metadata, MetadataError},
-    recipe,
+    recipe::{self, OriginalError},
     sync::run_blocking,
 };
 
@@ -65,8 +65,8 @@ pub enum MakeError {
     Read(#[from] FrameError),
     #[error("could not make the video: {0}")]
     Make(String),
-    #[error("could not read {}", path.display())]
-    Hash { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Original(#[from] OriginalError),
     #[error(transparent)]
     Database(#[from] DatabaseError),
     #[error("could not save {}", path.display())]

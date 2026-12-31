@@ -2,12 +2,30 @@
 
 use std::{
     ffi::OsString,
+    io,
+    iter::once,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    database::{Database, DatabaseError},
+    hash::{Checksum, hash_file},
+    scan::MediaFile,
+    sync::run_blocking,
+};
+
+/// Why it isn't known which file another is made from.
+#[derive(Debug, thiserror::Error)]
+pub enum OriginalError {
+    #[error("could not read {}", path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+}
 
 /// How a file was made. The database keeps this as JSON, so its names must never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +77,25 @@ pub(crate) const FOR_VIDEO: [&str; 21] = [
     "-Keys:LocationAccuracyHorizontal<LocationAccuracyHorizontal",
 ];
 
+/// What a photo takes over from its video, as with [`FOR_VIDEO`].
+pub(crate) const FOR_PHOTO: [&str; 15] = [
+    "-IFD0:Make<Make",
+    "-IFD0:Model<Model",
+    "-IFD0:Software<FirmwareVersion",
+    "-IFD0:Software<Software",
+    "-ExifIFD:LensModel<LensModel",
+    "-ExifIFD:FocalLengthIn35mmFormat<FocalLengthIn35mmFormat",
+    "-IFD0:Artist<Author",
+    "-IFD0:Artist<Artist",
+    "-IFD0:Copyright<Copyright",
+    "-XMP-dc:Title<Title",
+    "-XMP-dc:Description<Description",
+    "-XMP-dc:Subject<XMP-dc:Subject",
+    "-XMP-lr:HierarchicalSubject<XMP-lr:HierarchicalSubject",
+    "-XMP-digiKam:TagsList<XMP-digiKam:TagsList",
+    "-XMP-xmp:Rating<Rating",
+];
+
 /// Tells `exiftool` to copy metadata from this file. What to copy has to follow.
 ///
 /// `path` has to be absolute.
@@ -73,6 +110,47 @@ pub(crate) fn copy_from(path: &Path) -> [OsString; 2] {
         }
     }
     ["-TagsFromFile".into(), OsString::from_vec(name)]
+}
+
+/// The checksum of a file in the import folder or a source, from when it was last read.
+pub(crate) fn saved_checksum(
+    database: &Database,
+    import_folder: &Path,
+    file: &MediaFile,
+) -> Result<Option<Checksum>, DatabaseError> {
+    let sources = database.sources()?.into_iter().map(|source| source.folder);
+    for folder in once(import_folder.to_owned()).chain(sources) {
+        if let Some(checksum) = database.saved_checksum(&folder, file)? {
+            return Ok(Some(checksum));
+        }
+    }
+    Ok(None)
+}
+
+/// The checksum of a file, which is read if that wasn't done before.
+pub(crate) async fn checksum(
+    database: &mut Database,
+    import_folder: &Path,
+    file: &MediaFile,
+) -> Result<Checksum, OriginalError> {
+    if let Some(checksum) = saved_checksum(database, import_folder, file)? {
+        return Ok(checksum);
+    }
+    let path = file.path.clone();
+    let checksum = run_blocking(move || hash_file(&path))
+        .await
+        .map_err(|source| OriginalError::Read {
+            path: file.path.clone(),
+            source,
+        })?;
+    let sources = database.sources()?.into_iter().map(|source| source.folder);
+    let folder = once(import_folder.to_owned())
+        .chain(sources)
+        .find(|folder| file.path.starts_with(folder));
+    if let Some(folder) = folder {
+        database.save_checksum(&folder, file, &checksum)?;
+    }
+    Ok(checksum)
 }
 
 /// The folder for a file that is made from this one: that of the original if it is in the import folder, and otherwise
