@@ -642,15 +642,24 @@ impl Component for App {
                                                     set_xalign: 0.0,
                                                     set_hexpand: true,
                                                 },
-                                                gtk::Label {
-                                                    set_tooltip_text: Some("Not Uploaded"),
-                                                    add_css_class: "caption",
+                                                gtk::Box {
+                                                    set_spacing: 4,
                                                     add_css_class: "dim-label",
-                                                    add_css_class: "numeric",
                                                     #[watch]
-                                                    set_label: &model.not_uploaded.to_string(),
+                                                    set_tooltip_text: Some(&format!("{} ready to upload", model.not_uploaded)),
                                                     #[watch]
                                                     set_visible: model.not_uploaded > 0,
+
+                                                    gtk::Image {
+                                                        set_icon_name: Some("document-send-symbolic"),
+                                                        set_pixel_size: 12,
+                                                    },
+                                                    gtk::Label {
+                                                        add_css_class: "caption",
+                                                        add_css_class: "numeric",
+                                                        #[watch]
+                                                        set_label: &model.not_uploaded.to_string(),
+                                                    },
                                                 },
                                             },
 
