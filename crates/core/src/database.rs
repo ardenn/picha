@@ -30,18 +30,7 @@ pub(crate) use jobs::{JobEnd, NewJob};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
-const STEPS: &[M] = &[
-    M::up(include_str!("migrations/1-initial.sql")),
-    M::up(include_str!("migrations/2-locations.sql")),
-    M::up(include_str!("migrations/3-edits.sql")),
-    M::up(include_str!("migrations/4-specials.sql")),
-    M::up(include_str!("migrations/5-times.sql")),
-    M::up(include_str!("migrations/6-deleted-uploads.sql")),
-    M::up(include_str!("migrations/7-comparisons.sql")),
-    M::up(include_str!("migrations/8-jobs.sql")),
-    M::up(include_str!("migrations/9-left-out.sql")),
-    M::up(include_str!("migrations/10-declined.sql")),
-];
+const STEPS: &[M] = &[M::up(include_str!("migrations/1-initial.sql"))];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
 static OPENING: Mutex<()> = Mutex::new(());

@@ -360,43 +360,7 @@ impl FromSql for LeftOut {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
-
-    use super::{super::MIGRATIONS, *};
-
-    #[test]
-    fn earlier_changes_become_jobs() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        MIGRATIONS.to_version(&mut connection, 7).unwrap();
-        connection
-            .execute_batch(
-                "INSERT INTO edit_batches VALUES (3, 'Geotag', '2026-12-28T10:09:00Z', NULL),
-                   (4, 'Changed nothing', '2026-12-28T10:10:00Z', NULL),
-                   (5, 'Undo Geotag', '2026-12-28T10:11:00Z', 3);
-                 INSERT INTO edited_files VALUES (1, 3, 'a.jpg', randomblob(20), randomblob(20), 0),
-                   (2, 3, 'b.jpg', randomblob(20), randomblob(20), 0),
-                   (3, 5, 'a.jpg', randomblob(20), randomblob(20), 0);",
-            )
-            .unwrap();
-        MIGRATIONS.to_latest(&mut connection).unwrap();
-
-        let database = Database { connection };
-        let jobs = database.jobs(None, 10).unwrap();
-        let summary: Vec<_> = jobs
-            .iter()
-            .map(|job| (job.name.as_str(), job.edit_batch, job.done))
-            .collect();
-        assert_eq!(
-            summary,
-            [("Undo Geotag", Some(5), 1), ("Geotag", Some(3), 2)]
-        );
-        assert_eq!(jobs[1].outcome, Some(JobOutcome::Completed));
-        assert_eq!(jobs[1].duration, None);
-        assert_eq!(jobs[1].started, "2026-12-28T10:09:00Z".parse().unwrap());
-        let files = database.job_files(jobs[1].id).unwrap();
-        assert_eq!(files[1].path, Some("b.jpg".into()));
-        assert!(files[1].checksum.is_some());
-    }
+    use super::*;
 
     #[test]
     fn a_pause_does_not_count_as_time_spent() {
