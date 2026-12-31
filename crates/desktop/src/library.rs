@@ -57,6 +57,7 @@ const TILE_SIZE: i32 = 140;
 const STATE_FILTER: usize = 0;
 const KINDS_FILTER: usize = 1;
 
+#[expect(clippy::struct_excessive_bools)]
 pub struct Library {
     /// The folder that is shown, or is being read. `None` until the first one is given.
     folder: Option<PathBuf>,
@@ -87,6 +88,8 @@ pub struct Library {
     /// Photos that were looked at, so that one that can't be read isn't tried over and over.
     located: HashSet<MediaFile>,
     is_locating: bool,
+    /// Whether the files to upload are being looked at.
+    is_preparing_upload: bool,
     /// Stops the search for special videos that was started last.
     labelling: CancellationToken,
     /// What to do as soon as it is known which photos have no location.
@@ -229,6 +232,11 @@ pub enum CommandOutput {
     Overridden(anyhow::Result<()>),
     /// There are no more photos to look at for now.
     Located(Result<(), LocationError>),
+    /// These files are to be uploaded, once the user has been asked about this many without a location.
+    ReadyToUpload {
+        files: Vec<PathBuf>,
+        unlocated: usize,
+    },
 }
 
 /// What was found in a folder.
@@ -535,6 +543,7 @@ impl Component for Library {
             to_locate: Vec::new(),
             located: HashSet::new(),
             is_locating: false,
+            is_preparing_upload: false,
             labelling: CancellationToken::new(),
             after_locating: After::Nothing,
             opened_tracks: Vec::new(),
@@ -628,7 +637,7 @@ impl Component for Library {
                 let others = self.files.new_files() - unlocated;
                 ask_about_unlocated(unlocated, others, None, &sender, root);
             }
-            Input::UploadSelected => self.upload_selected(&sender, root),
+            Input::UploadSelected => self.upload_selected(&sender),
             Input::RejectMatches => self.override_selected(Database::reject_match, &sender),
             Input::LeaveOut => self.leave_out(&sender),
             Input::IncludeInUploads => {
@@ -677,7 +686,7 @@ impl Component for Library {
         &mut self,
         output: CommandOutput,
         sender: ComponentSender<Self>,
-        _root: &Self::Root,
+        root: &Self::Root,
     ) {
         match output {
             // It can be about a folder or server that has been replaced since.
@@ -731,6 +740,16 @@ impl Component for Library {
                 if let Some(folder) = self.folder.clone() {
                     let server = self.server.clone();
                     sender.input(Input::Load { folder, server });
+                }
+            }
+            CommandOutput::ReadyToUpload { files, unlocated } => {
+                self.is_preparing_upload = false;
+                if unlocated == 0 {
+                    // Only fails if the window has been closed.
+                    let _ = sender.output(Output::hold_back(Some(files)));
+                } else {
+                    let others = files.len() - unlocated;
+                    ask_about_unlocated(unlocated, others, Some(files), &sender, root);
                 }
             }
             CommandOutput::Located(result) => {
@@ -951,24 +970,34 @@ impl Library {
     }
 
     /// Uploads the selected files, after a question if some are photos without a location.
-    fn upload_selected(&self, sender: &ComponentSender<Self>, root: &adw::ToolbarView) {
-        let (mut unlocated, mut files) = (0, Vec::new());
-        for (file, marks) in self.selected_to_upload() {
-            unlocated += usize::from(marks.is_unlocated.value());
-            files.push(file.path.clone());
+    fn upload_selected(&mut self, sender: &ComponentSender<Self>) {
+        let Some(folder) = self.folder.clone().filter(|_| !self.is_preparing_upload) else {
+            return;
+        };
+        let selected: Vec<_> = self
+            .selected_to_upload()
+            .into_iter()
+            .map(|(file, _)| file.clone())
+            .collect();
+        if selected.is_empty() {
+            return;
         }
-        if unlocated > 0 {
-            ask_about_unlocated(
+        self.is_preparing_upload = true;
+        // The marks only say it of new files, and not before those have been looked at.
+        sender.spawn_oneshot_command(move || {
+            let count = Database::open_default()
+                .map_err(LocationError::from)
+                .and_then(|database| count_unlocated(&database, &folder, &selected));
+            let unlocated = count.unwrap_or_else(|error| {
+                let error = anyhow::Error::from(error);
+                warn!("could not look for locations: {error:#}");
+                0
+            });
+            CommandOutput::ReadyToUpload {
+                files: selected.into_iter().map(|file| file.path).collect(),
                 unlocated,
-                files.len() - unlocated,
-                Some(files),
-                sender,
-                root,
-            );
-        } else if !files.is_empty() {
-            // Only fails if the window has been closed.
-            let _ = sender.output(Output::hold_back(Some(files)));
-        }
+            }
+        });
     }
 
     fn is_upload_suggested(&self) -> bool {
@@ -1289,7 +1318,6 @@ fn follow_grid(grid: &TypedGridView<Tile, gtk::MultiSelection>, sender: &Compone
     });
 }
 
-/// The heading and text of the question about photos without a location.
 /// Asks what to do with the photos that have no location, and then uploads the rest or everything. If `only` is given,
 /// this is about those files, which are the selected ones.
 fn ask_about_unlocated(
@@ -1302,7 +1330,7 @@ fn ask_about_unlocated(
     let (heading, body) = unlocated_question(unlocated);
     let question = adw::AlertDialog::new(Some(&heading), Some(body));
     question.add_response("cancel", "Cancel");
-    question.add_response("all", "Upload All Without Locations");
+    question.add_response("all", upload_all_label(unlocated, others));
     if others > 0 {
         let label = match others {
             1 => "Upload the Other File".to_owned(),
@@ -1338,6 +1366,34 @@ fn ask_about_unlocated(
     question.present(Some(root));
 }
 
+/// Counts the files that should have a location and don't. Reads them, so it takes a moment.
+fn count_unlocated(
+    database: &Database,
+    folder: &Path,
+    files: &[MediaFile],
+) -> Result<usize, LocationError> {
+    let expected: Vec<_> = files
+        .iter()
+        .filter(|file| location::is_expected(file.kind))
+        .cloned()
+        .collect();
+    let mut count = 0;
+    location::find_missing(database, folder, &expected, |missing| {
+        count += missing.len();
+        true
+    })?;
+    Ok(count)
+}
+
+fn upload_all_label(unlocated: usize, others: usize) -> &'static str {
+    match (unlocated, others) {
+        (1, 0) => "Upload Without Location",
+        (_, 0) => "Upload Without Locations",
+        _ => "Upload All Without Locations",
+    }
+}
+
+/// The heading and text of the question about photos without a location.
 fn unlocated_question(items: usize) -> (String, &'static str) {
     if items == 1 {
         (
@@ -1714,6 +1770,27 @@ mod tests {
         assert_eq!(position_at(2.0, 100), 99);
         // Before the grid has a height.
         assert_eq!(position_at(f64::NAN, 0), 0);
+    }
+
+    #[test]
+    fn counts_only_files_that_should_have_a_location() {
+        let folder = tempfile::tempdir().unwrap();
+        let files =
+            [("a.jpg", MediaKind::Photo), ("a.xmp", MediaKind::Sidecar)].map(|(name, kind)| {
+                let path = folder.path().join(name);
+                std::fs::write(&path, "no metadata").unwrap();
+                MediaFile {
+                    path,
+                    kind,
+                    size: 11,
+                    modified: std::time::UNIX_EPOCH,
+                }
+            });
+        let database = Database::open(&folder.path().join("state.db")).unwrap();
+        assert_eq!(
+            count_unlocated(&database, folder.path(), &files).unwrap(),
+            1
+        );
     }
 
     #[test]
