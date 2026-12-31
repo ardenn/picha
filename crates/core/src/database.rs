@@ -74,8 +74,6 @@ pub enum Withheld {
     PassedOver,
     /// The user left it out by hand.
     ByUser,
-    /// Picha made it from another file, and the user hasn't included it yet.
-    Made,
 }
 
 /// Which file another was made from, going by their contents.
@@ -412,7 +410,7 @@ impl Database {
         Ok(())
     }
 
-    /// Remembers that Picha made a file in `folder` from another. It isn't uploaded until the user includes it.
+    /// Remembers that Picha made a file in `folder` from another.
     ///
     /// # Errors
     ///
@@ -429,7 +427,6 @@ impl Database {
              ON CONFLICT DO UPDATE SET recipe = excluded.recipe",
             (made.checksum, made.source, made.recipe),
         )?;
-        self.record_passed_over(&made.checksum)?;
         self.save_checksum(folder, file, &made.checksum)?;
         transaction.commit()?;
         Ok(())
@@ -455,8 +452,8 @@ impl Database {
         Ok(files.collect::<Result<_, _>>()?)
     }
 
-    /// Returns the videos that Picha made from the one with the checksum `source`, unless the user has included them in
-    /// uploads or left them out by hand. Each comes with its path within the import folder and its checksum. They may
+    /// Returns the videos that Picha made from the one with the checksum `source`, unless they were uploaded or
+    /// the user left them out. Each comes with its path within the import folder and its checksum. They may
     /// be gone.
     pub(crate) fn untouched_videos_from(
         &self,
@@ -464,8 +461,9 @@ impl Database {
     ) -> Result<Vec<(PathBuf, Checksum)>, DatabaseError> {
         let mut statement = self.connection.prepare(
             "SELECT DISTINCT path, sha1, recipe
-             FROM made_files JOIN passed_over USING (sha1) JOIN file_checksums USING (sha1)
-             WHERE source_sha1 = ?1 AND NOT by_user
+             FROM made_files JOIN file_checksums USING (sha1)
+             WHERE source_sha1 = ?1
+               AND NOT EXISTS (SELECT 1 FROM passed_over WHERE passed_over.sha1 = made_files.sha1)
                AND NOT EXISTS (SELECT 1 FROM uploads WHERE uploads.sha1 = made_files.sha1)",
         )?;
         let files = statement.query_map([source], |row| {
@@ -781,20 +779,15 @@ impl Database {
         if is_deleted {
             return Ok(Some(Withheld::Deleted));
         }
-        let passed_over: Option<(bool, bool)> = self
+        let is_by_user = self
             .connection
-            .prepare_cached(
-                "SELECT by_user, EXISTS (SELECT 1 FROM made_files WHERE sha1 = ?1)
-                 FROM passed_over WHERE sha1 = ?1",
-            )?
-            .query_row([checksum], |row| Ok((row.get(0)?, row.get(1)?)))
+            .prepare_cached("SELECT by_user FROM passed_over WHERE sha1 = ?1")?
+            .query_row([checksum], |row| row.get(0))
             .optional()?;
-        if let Some((is_by_user, is_made)) = passed_over {
-            return Ok(Some(match (is_by_user, is_made) {
-                (true, _) => Withheld::ByUser,
-                (false, true) => Withheld::Made,
-                (false, false) => Withheld::PassedOver,
-            }));
+        match is_by_user {
+            Some(true) => return Ok(Some(Withheld::ByUser)),
+            Some(false) => return Ok(Some(Withheld::PassedOver)),
+            None => {}
         }
         let Some(look) = Look::new(folder, file) else {
             return Ok(None);
@@ -1467,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn holds_back_what_it_made_until_the_user_includes_it() {
+    fn what_it_made_is_new_until_the_user_leaves_it_out() {
         let (_folder, database) = new_database();
         let [old, checksum, source] =
             ["old", "made", "source"].map(|text| hash_reader(text.as_bytes()).unwrap());
@@ -1495,11 +1488,11 @@ mod tests {
         };
         database.record_made(folder, &file, &made).unwrap();
         assert_eq!(database.made_files().unwrap(), [made]);
-        assert_eq!(withheld(), Some(Withheld::Made));
-        database.include(&checksum).unwrap();
         assert_eq!(withheld(), None);
         database.leave_out(&checksum).unwrap();
         assert_eq!(withheld(), Some(Withheld::ByUser));
+        database.include(&checksum).unwrap();
+        assert_eq!(withheld(), None);
     }
 
     #[test]

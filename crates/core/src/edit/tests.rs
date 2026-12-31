@@ -444,7 +444,7 @@ async fn a_changed_file_stays_linked_to_what_was_made_from_it() {
         &fixture.files()[1],
         &checksum,
     );
-    assert_eq!(withheld.unwrap(), Some(Withheld::Made));
+    assert_eq!(withheld.unwrap(), None);
 }
 
 #[tokio::test]

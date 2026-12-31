@@ -624,7 +624,7 @@ impl Details {
         match self.locked.withheld {
             Some(Withheld::Deleted) => format!("Upload {files} Again"),
             Some(Withheld::Changed) => format!("Upload {files} as a Second Copy"),
-            Some(Withheld::PassedOver | Withheld::ByUser | Withheld::Made) | None => {
+            Some(Withheld::PassedOver | Withheld::ByUser) | None => {
                 format!("Upload {files}")
             }
         }

@@ -136,9 +136,6 @@ async fn show_events(output: &mut Output<impl Write, impl Write>, mut events: Re
                     SkipReason::Withheld(Withheld::Changed) => "it was changed after its upload",
                     SkipReason::Withheld(Withheld::PassedOver) => "it was passed over before",
                     SkipReason::Withheld(Withheld::ByUser) => "you left it out",
-                    SkipReason::Withheld(Withheld::Made) => {
-                        "Picha made it, and you haven't included it"
-                    }
                 };
                 output.detail(format_args!("Skipped {}: {reason}", path.display()));
                 output.file_finished();

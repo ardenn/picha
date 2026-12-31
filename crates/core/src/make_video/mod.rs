@@ -32,7 +32,7 @@ use crate::{
     },
     exiftool::{Exiftool, ExiftoolError},
     frame::{self, Format, FrameError, Running},
-    gopro::Mp4Error,
+    gopro::{Gps, Mp4Error},
     metadata::{self, Location, Metadata, MetadataError},
     recipe::{self, OriginalError},
     sync::run_blocking,
@@ -135,9 +135,22 @@ async fn render(
     let temporary = temporary(&new.copy).map_err(failed)?;
 
     let (video, telemetry) = (new.video.clone(), new.telemetry);
+    let position = metadata.position;
     let speed = new.speed.max(1);
     let stop = cancel.clone();
-    let temporary = run_blocking(move || {
+    let (temporary, location) = run_blocking(move || {
+        let location = match position {
+            Some(position) => Some(Location {
+                position,
+                elevation: None,
+            }),
+            // Often only the telemetry knows, which the new video won't have.
+            None => Gps::read(&video)
+                .ok()
+                .flatten()
+                .and_then(|gps| gps.start())
+                .map(|filmed| filmed.location),
+        };
         let format = frame::format(&video)?;
         let encoder = Encoder::find(&format)?;
         let telemetry = match telemetry {
@@ -158,14 +171,14 @@ async fn render(
             on_progress,
             &stop,
         )?;
-        Ok::<_, MakeError>(temporary)
+        Ok::<_, MakeError>((temporary, location))
     })
     .await?;
 
     let original = path::absolute(&new.video).map_err(failed)?;
     let mut options: Vec<OsString> = vec!["-overwrite_original".into()];
     // These come first, as they would win over anything that is copied before them.
-    options.extend(tags(&metadata).into_iter().map(OsString::from));
+    options.extend(tags(&metadata, location).into_iter().map(OsString::from));
     options.extend(recipe::copy_from(&original));
     options.extend(recipe::FOR_VIDEO.map(OsString::from));
     if metadata.position.is_some() {
@@ -231,8 +244,9 @@ fn temporary(copy: &Path) -> io::Result<TempPath> {
     Ok(file.into_temp_path())
 }
 
-/// What to tell `exiftool` about the time and place, for a copy of a video that says this about itself.
-fn tags(video: &Metadata) -> Vec<String> {
+/// What to tell `exiftool` about the time and place, for a copy of a video that says this about itself and
+/// was filmed at `location`.
+fn tags(video: &Metadata, location: Option<Location>) -> Vec<String> {
     let mut tags = Vec::new();
     if let Some(taken) = video.taken {
         let time = write_time(taken);
@@ -248,12 +262,10 @@ fn tags(video: &Metadata) -> Vec<String> {
         let time = write_time(utc.unwrap_or(taken));
         tags.push(format!("-{QUICKTIME_TIME}#={time}"));
     }
-    if let Some(position) = video.position {
-        let location = video_location(Location {
-            position,
-            elevation: None,
-        });
-        tags.push(format!("-{VIDEO_LOCATION}={location}"));
+    if let Some(location) = location {
+        let location = video_location(location);
+        // Without the `#`, a height would have to be written in words.
+        tags.push(format!("-{VIDEO_LOCATION}#={location}"));
     }
     tags
 }
@@ -1013,6 +1025,11 @@ mod tests {
             );
             let expected = format.length.as_secs_f64() / f64::from(speed);
             assert!((length - expected).abs() < 0.05, "{length}, not {expected}");
+            let found = metadata::read(&exiftool, &copy).await.unwrap();
+            assert!(
+                found.position.is_some() && found.camera.is_some(),
+                "{found:?}"
+            );
         }
     }
 
@@ -1069,22 +1086,37 @@ mod tests {
         assert!((rate(0, 1) - 30.0).abs() < 0.01);
     }
 
-    #[test]
-    fn describes_the_copy_like_the_video() {
+    #[tokio::test]
+    async fn describes_the_copy_like_the_video() {
         let video = Metadata {
             taken: Some(jiff::civil::date(2026, 11, 15).at(20, 35, 59, 0)),
             offset: Some(jiff::tz::Offset::constant(-4)),
-            position: Some(metadata::Position {
+            ..Metadata::default()
+        };
+        let location = Location {
+            position: metadata::Position {
                 latitude: 13.0969,
                 longitude: -59.6145,
-            }),
-            ..Metadata::default()
+            },
+            elevation: Some(12.34),
         };
         let expected = [
             "-Keys:CreationDate=2026:11:15 20:35:59-04:00",
             "-QuickTime:CreateDate#=2026:11:16 00:35:59",
-            "-Keys:GPSCoordinates=13.0969000 -59.6145000",
+            "-Keys:GPSCoordinates#=13.0969000 -59.6145000 12.3",
         ];
-        assert_eq!(tags(&video), expected);
+        let tags = tags(&video, Some(location));
+        assert_eq!(tags, expected);
+
+        // `exiftool` only warns about what it doesn't understand.
+        let folder = tempfile::tempdir().unwrap();
+        let copy = self::video(&folder, &[]);
+        let (exiftool, task) = Exiftool::new();
+        tokio::spawn(task);
+        let answer = exiftool.run(&tags, &[&copy]).await.unwrap();
+        assert!(answer.is_ok && answer.messages.is_empty(), "{answer:?}");
+        let found = metadata::read(&exiftool, &copy).await.unwrap();
+        assert_eq!((found.taken, found.offset), (video.taken, video.offset));
+        assert_eq!(found.position, Some(location.position));
     }
 }

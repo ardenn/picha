@@ -70,7 +70,7 @@ pub struct Still {
 /// gets the camera of the video, and the time and place at which the frame was filmed. The place is that of the whole
 /// video if there is no GPS to tell more.
 ///
-/// The database links it to the video, and holds it back from uploads until the user includes it.
+/// The database links it to the video.
 ///
 /// # Errors
 ///

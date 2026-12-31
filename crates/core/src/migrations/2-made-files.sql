@@ -1,6 +1,5 @@
--- Photos and videos that Picha made from another file, which are left out of uploads until the user includes them. Goes
--- by contents. A change to the metadata of either file adds a row, as the change may not get as far as replacing the
--- file.
+-- Photos and videos that Picha made from another file. Goes by contents. A change to the metadata of either file adds a
+-- row, as the change may not get as far as replacing the file.
 CREATE TABLE made_files (
   sha1         BLOB NOT NULL CHECK (length(sha1) = 20),
   source_sha1  BLOB NOT NULL CHECK (length(source_sha1) = 20),  -- the file it was made from

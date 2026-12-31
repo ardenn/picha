@@ -1,4 +1,4 @@
-//! Making videos for the library, where they are held back from uploads and linked to their originals.
+//! Making videos for the library, where they are linked to their originals.
 
 use std::{
     fs, io,
@@ -125,7 +125,7 @@ async fn follow(
     .await
     .map_err(save_error(&video))?;
 
-    // Looked up only now, as the user may have included one of them meanwhile.
+    // Looked up only now, as one of them may have been left out meanwhile.
     let replaced = if order.replaces_earlier {
         earlier_from(database, import_folder, &source)?
     } else {
@@ -163,8 +163,8 @@ fn keep(
     Ok(file.size)
 }
 
-/// Finds the videos in the library that were made from this one, and that the user hasn't included in uploads or left
-/// out by hand.
+/// Finds the videos in the library that were made from this one, and that were neither uploaded nor left out by the
+/// user.
 ///
 /// # Errors
 ///
@@ -250,7 +250,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{ServerId, database::Withheld};
+    use crate::ServerId;
 
     struct Setup {
         root: TempDir,
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_video_is_held_back() {
+    fn a_new_video_counts_as_new() {
         let setup = Setup::new();
         let (path, checksum) = setup.make(8);
         let file = look_at(&path).unwrap();
@@ -344,19 +344,18 @@ mod tests {
         assert_eq!(saved, Some(checksum));
         let server: ServerId = "home".parse().unwrap();
         let withheld = setup.database.withheld(&server, &photos, &file, &checksum);
-        assert_eq!(withheld.unwrap(), Some(Withheld::Made));
+        assert_eq!(withheld.unwrap(), None);
     }
 
     #[test]
     fn only_videos_that_the_user_has_not_decided_on_are_replaced() {
         let setup = Setup::new();
         assert_eq!(setup.earlier(), [] as [PathBuf; 0]);
-        let made = [2, 3, 4, 5, 6, 7].map(|speed| setup.make(speed));
-        assert_eq!(setup.earlier().len(), 6);
+        let made = [2, 3, 4, 5, 6].map(|speed| setup.make(speed));
+        assert_eq!(setup.earlier().len(), 5);
 
-        let [untouched, included, left_out, uploaded, deleted, reused] = &made;
+        let [untouched, left_out, uploaded, deleted, reused] = &made;
         let database = &setup.database;
-        database.include(&included.1).unwrap();
         database.leave_out(&left_out.1).unwrap();
         let server = "home".parse().unwrap();
         let now = jiff::Timestamp::UNIX_EPOCH;

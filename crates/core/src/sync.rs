@@ -734,9 +734,7 @@ impl Progress<'_> {
                     SkipReason::NoLocation => self.summary.held_back += 1,
                     SkipReason::Withheld(Withheld::Deleted) => self.summary.deleted += 1,
                     SkipReason::Withheld(Withheld::Changed) => self.summary.changed += 1,
-                    SkipReason::Withheld(
-                        Withheld::PassedOver | Withheld::ByUser | Withheld::Made,
-                    )
+                    SkipReason::Withheld(Withheld::PassedOver | Withheld::ByUser)
                     | SkipReason::AlreadyInImmich
                     | SkipReason::Matched
                     | SkipReason::Sidecar => {}
@@ -775,7 +773,6 @@ impl Progress<'_> {
                     SkipReason::Withheld(Withheld::Changed) => LeftOut::Changed,
                     SkipReason::Withheld(Withheld::PassedOver) => LeftOut::PassedOver,
                     SkipReason::Withheld(Withheld::ByUser) => LeftOut::ByUser,
-                    SkipReason::Withheld(Withheld::Made) => LeftOut::Made,
                 };
                 (path, FileResult::LeftOut(reason))
             }

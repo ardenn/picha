@@ -157,9 +157,9 @@ serves getting a recording into Immich.
   telemetry on top. Telemetry is only offered for a video with GPS.
 - The new file goes to the library, beside the original if that is there, and takes over its time and place, the
   camera, and what people wrote about it, such as a title. Serial numbers, IDs and settings of the camera stay behind.
-- It is left out of uploads until the user includes it, as it has to be watched first to tell whether it is worth it.
+- It counts as new, like an import. The user looks at it, then uploads it or leaves it out.
 - Trying another speed can replace the earlier video, which then goes to the trash once the new one is ready. One that
-  the user included, left out or uploaded is never replaced.
+  was uploaded, or that the user left out, is never replaced.
 - Speeding up drops frames and never mixes them, as that blurs everything that moves. A faster video has no sound.
 - `made_files` records what each was made from, by contents, and how. Changing the metadata of either keeps the link.
 - Each video is made from one file. The chapters of a long recording aren't joined, as smaller videos are easier to
@@ -299,7 +299,7 @@ What isn't obvious from the code, for each part.
 - Slow motion starts at the speed that shows 30 frames a second, without sound. Other videos also have 2×, 4× and 8×.
 - **"Save Frame"** makes a PNG in full resolution, with 16 bits for a video that has more than 8, as the aim is the best
   quality. It only works from a standstill, so that the frame is seen first. Saved frames go to
-  the library, and are held back as D10 says. Only they and replaced videos can be moved to the trash.
+  the library as new. Only they and replaced videos can be moved to the trash.
 - **Times** are shown in the time of the place where a file was recorded. Without a location it is this computer's time
   zone, and without a time zone what the camera said. The dialogs that correct times show the camera's.
 

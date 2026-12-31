@@ -160,7 +160,7 @@ impl Component for MakeVideo {
                         // A titled list of rows, drawn as one rounded box.
                         adw::PreferencesGroup {
                             set_description: Some(
-                                "The original stays as it is. The new video isn’t uploaded until you include it."
+                                "The original stays as it is. The new video goes to the library, as new."
                             ),
 
                             // A list row with a title and subtitle, and room for widgets at either end.

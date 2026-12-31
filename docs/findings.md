@@ -10,6 +10,8 @@ How the tools, formats and libraries that Picha uses turned out to behave, as se
   have to be read back from the new file before it replaces the old one.
 - `-P` keeps the modified time, but only to the second.
 - `-Tag#=value` stores a time as it is. Without the `#`, a video's time gets this computer's time zone added.
+- The place of a video with its height is only understood as three numbers with `-Keys:GPSCoordinates#=`. Without the
+  `#`, two numbers work but three don't.
 - It can't write the separate N/S and E/W letters that Exiv2 adds to XMP. The coordinates have their own.
 - `-TagsFromFile` replaces codes such as `%f` in the name of the file, and has no way to escape a `%`. With `%0f` after
   each, which stands for no letters, any name works.
