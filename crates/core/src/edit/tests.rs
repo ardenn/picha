@@ -7,10 +7,11 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::{
-    database::{EditBatch, EditState, JobOutcome, Source, Withheld},
+    database::{EditBatch, EditState, JobOutcome, MadeFile, Source, Withheld},
     hash::hash_file,
     import, library,
     metadata::{self, Position},
+    recipe::Recipe,
     source,
 };
 
@@ -408,6 +409,42 @@ async fn a_changed_file_stays_passed_over() {
     };
     assert_eq!(withheld(0), Some(Withheld::PassedOver));
     assert_eq!(withheld(1), Some(Withheld::ByUser));
+}
+
+#[tokio::test]
+async fn a_changed_file_stays_linked_to_what_was_made_from_it() {
+    let fixture = Fixture::new(&["a.jpg", "b.jpg"]);
+    let database = fixture.database();
+    let before = fixture.files();
+    let hashes = || [0, 1].map(|index| hash_file(&fixture.files()[index].path).unwrap());
+    let [source, checksum] = hashes();
+    let recipe = Recipe::Frame { number: 7 };
+    let made = MadeFile {
+        checksum,
+        source,
+        recipe,
+    };
+    let folder = before[1].path.parent().unwrap();
+    database.record_made(folder, &before[1], &made).unwrap();
+
+    let planned = fixture.plan(FORWARD).await;
+    fixture.apply(planned).await;
+
+    let [source, checksum] = hashes();
+    assert!(source != made.source && checksum != made.checksum);
+    let changed = MadeFile {
+        checksum,
+        source,
+        recipe,
+    };
+    assert!(database.made_files().unwrap().contains(&changed));
+    let withheld = database.withheld(
+        &"work".parse().unwrap(),
+        folder,
+        &fixture.files()[1],
+        &checksum,
+    );
+    assert_eq!(withheld.unwrap(), Some(Withheld::Made));
 }
 
 #[tokio::test]

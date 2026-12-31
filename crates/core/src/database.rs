@@ -16,13 +16,13 @@ use jiff::{
 };
 use rusqlite::{
     Connection, OptionalExtension, ToSql,
-    types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef},
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use rusqlite_migration::{M, MigrationDefinitionError, Migrations};
 
 use crate::{
-    ServerId, edit::TagChange, folders, hash::Checksum, local_time::Recorded, scan::MediaFile,
-    special::Special,
+    ServerId, edit::TagChange, folders, hash::Checksum, local_time::Recorded, recipe::Recipe,
+    scan::MediaFile, special::Special,
 };
 
 pub use jobs::{FileResult, Job, JobFile, JobKind, JobOutcome, LeftOut};
@@ -30,7 +30,10 @@ pub(crate) use jobs::{JobEnd, NewJob};
 
 /// The steps that build the tables. Databases record how many they have had, so a step that has been released must
 /// never change: add a new one instead.
-const STEPS: &[M] = &[M::up(include_str!("migrations/1-initial.sql"))];
+const STEPS: &[M] = &[
+    M::up(include_str!("migrations/1-initial.sql")),
+    M::up(include_str!("migrations/2-made-files.sql")),
+];
 const MIGRATIONS: Migrations = Migrations::from_slice(STEPS);
 /// Held while a database is opened, as two threads that prepare the same one at once get in each other's way.
 static OPENING: Mutex<()> = Mutex::new(());
@@ -71,6 +74,16 @@ pub enum Withheld {
     PassedOver,
     /// The user left it out by hand.
     ByUser,
+    /// Picha made it from another file, and the user hasn't included it yet.
+    Made,
+}
+
+/// Which file another was made from, going by their contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MadeFile {
+    pub checksum: Checksum,
+    pub source: Checksum,
+    pub recipe: Recipe,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -399,6 +412,49 @@ impl Database {
         Ok(())
     }
 
+    /// Remembers that Picha made a file in `folder` from another. It isn't uploaded until the user includes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be changed.
+    pub fn record_made(
+        &self,
+        folder: &Path,
+        file: &MediaFile,
+        made: &MadeFile,
+    ) -> Result<(), DatabaseError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        self.connection.execute(
+            "INSERT INTO made_files (sha1, source_sha1, recipe) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO UPDATE SET recipe = excluded.recipe",
+            (made.checksum, made.source, made.recipe),
+        )?;
+        self.record_passed_over(&made.checksum)?;
+        self.save_checksum(folder, file, &made.checksum)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Returns all files that Picha made. A file whose metadata was changed is in there with its old contents too, as
+    /// is one made from such a file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database can't be read.
+    pub fn made_files(&self) -> Result<Vec<MadeFile>, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT sha1, source_sha1, recipe FROM made_files")?;
+        let files = statement.query_map([], |row| {
+            Ok(MadeFile {
+                checksum: row.get("sha1")?,
+                source: row.get("source_sha1")?,
+                recipe: row.get("recipe")?,
+            })
+        })?;
+        Ok(files.collect::<Result<_, _>>()?)
+    }
+
     /// Whether a file with these contents was ever imported, even if it has since been deleted.
     ///
     /// # Errors
@@ -702,27 +758,33 @@ impl Database {
         if is_deleted {
             return Ok(Some(Withheld::Deleted));
         }
-        let is_by_user = self
+        let passed_over: Option<(bool, bool)> = self
             .connection
-            .prepare_cached("SELECT by_user FROM passed_over WHERE sha1 = ?1")?
-            .query_row([checksum], |row| row.get(0))
+            .prepare_cached(
+                "SELECT by_user, EXISTS (SELECT 1 FROM made_files WHERE sha1 = ?1)
+                 FROM passed_over WHERE sha1 = ?1",
+            )?
+            .query_row([checksum], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        match is_by_user {
-            Some(true) => return Ok(Some(Withheld::ByUser)),
-            Some(false) => return Ok(Some(Withheld::PassedOver)),
-            None => {}
+        if let Some((is_by_user, is_made)) = passed_over {
+            return Ok(Some(match (is_by_user, is_made) {
+                (true, _) => Withheld::ByUser,
+                (false, true) => Withheld::Made,
+                (false, false) => Withheld::PassedOver,
+            }));
         }
         let Some(look) = Look::new(folder, file) else {
             return Ok(None);
         };
-        // Whatever Picha imports or changes itself is in `imports`, so a new photo that took the name of an old one
-        // doesn't count as changed.
+        // Whatever Picha imports, changes or makes itself is in `imports` or `made_files`, so a new photo that took the
+        // name of an old one doesn't count as changed.
         let is_changed = self
             .connection
             .prepare_cached(
                 "SELECT 1 FROM file_checksums JOIN uploads USING (sha1)
                  WHERE path = ?1 AND server = ?2 AND sha1 != ?3
-                   AND NOT EXISTS (SELECT 1 FROM imports WHERE imports.sha1 = ?3)",
+                   AND NOT EXISTS (SELECT 1 FROM imports WHERE imports.sha1 = ?3)
+                   AND NOT EXISTS (SELECT 1 FROM made_files WHERE made_files.sha1 = ?3)",
             )?
             .exists((look.path, &server, checksum))?;
         Ok(is_changed.then_some(Withheld::Changed))
@@ -854,6 +916,14 @@ impl Database {
         )?;
         self.connection.execute(
             "INSERT INTO passed_over (sha1, by_user) SELECT ?2, by_user FROM passed_over WHERE sha1 = ?1
+             ON CONFLICT DO NOTHING",
+            (edit.old_checksum, edit.new_checksum),
+        )?;
+        // Whether it was made from another file, or others from it.
+        self.connection.execute(
+            "INSERT INTO made_files (sha1, source_sha1, recipe)
+             SELECT ?2, source_sha1, recipe FROM made_files WHERE sha1 = ?1
+             UNION ALL SELECT sha1, ?2, recipe FROM made_files WHERE source_sha1 = ?1
              ON CONFLICT DO NOTHING",
             (edit.old_checksum, edit.new_checksum),
         )?;
@@ -1063,6 +1133,18 @@ impl ToSql for Checksum {
 impl FromSql for Checksum {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         FromSql::column_result(value).map(Self::from_bytes)
+    }
+}
+
+impl ToSql for Recipe {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(serde_json::json!(self).to_string().into())
+    }
+}
+
+impl FromSql for Recipe {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        serde_json::from_str(value.as_str()?).map_err(|error| FromSqlError::Other(error.into()))
     }
 }
 
@@ -1359,6 +1441,100 @@ mod tests {
         assert_eq!(withheld(), Some(Withheld::ByUser));
         database.include(&checksum).unwrap();
         assert_eq!(withheld(), None);
+    }
+
+    #[test]
+    fn holds_back_what_it_made_until_the_user_includes_it() {
+        let (_folder, database) = new_database();
+        let [old, checksum, source] =
+            ["old", "made", "source"].map(|text| hash_reader(text.as_bytes()).unwrap());
+        let server = "home".parse().unwrap();
+        let folder = Path::new("/photos");
+        let file = photo("/photos/a_8x.mp4");
+        let withheld = || {
+            database
+                .withheld(&server, folder, &file, &checksum)
+                .unwrap()
+        };
+        // Another file with this name was uploaded before.
+        database.save_checksum(folder, &file, &old).unwrap();
+        let now = Timestamp::UNIX_EPOCH;
+        database.record_upload(&server, &old, "1", now).unwrap();
+
+        let recipe = Recipe::Video {
+            speed: 8,
+            telemetry: true,
+        };
+        let made = MadeFile {
+            checksum,
+            source,
+            recipe,
+        };
+        database.record_made(folder, &file, &made).unwrap();
+        assert_eq!(database.made_files().unwrap(), [made]);
+        assert_eq!(withheld(), Some(Withheld::Made));
+        database.include(&checksum).unwrap();
+        assert_eq!(withheld(), None);
+        database.leave_out(&checksum).unwrap();
+        assert_eq!(withheld(), Some(Withheld::ByUser));
+    }
+
+    #[test]
+    fn recipes_keep_their_names() {
+        let names = |recipe: Recipe| serde_json::json!(recipe).to_string();
+        assert_eq!(
+            names(Recipe::Frame { number: 7 }),
+            r#"{"frame":{"number":7}}"#
+        );
+        let video = Recipe::Video {
+            speed: 8,
+            telemetry: false,
+        };
+        assert_eq!(names(video), r#"{"video":{"speed":8,"telemetry":false}}"#);
+    }
+
+    #[test]
+    fn allowing_another_kind_of_job_keeps_the_old_ones() {
+        let (_folder, path) = database_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        MIGRATIONS.to_version(&mut connection, 1).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO edit_batches (id, description, created_at) VALUES (4, 'Shift', '2026-12-28T10:00:00Z');
+                 INSERT INTO jobs VALUES
+                   (3, 'import', 'Card', '/card', '2026-12-28T10:00:00Z', NULL, 5, NULL, NULL, 6, 7, NULL),
+                   (9, 'edit', 'Shift', '/photos', '2026-12-28T10:00:00Z', '2026-12-28T10:01:00Z', 0, 'failed',
+                    'full', 0, 1, 4);
+                 INSERT INTO job_files VALUES
+                   (2, 3, 'a.jpg', zeroblob(20), 10, 'done', NULL),
+                   (5, 9, NULL, NULL, NULL, 'failed', 'gone');",
+            )
+            .unwrap();
+        let rows = |connection: &Connection, table: &str| {
+            let mut statement = connection
+                .prepare(&format!("SELECT * FROM {table} ORDER BY id"))
+                .unwrap();
+            let columns = statement.column_count();
+            let rows = statement.query_map([], |row| {
+                (0..columns).map(|column| row.get(column)).collect()
+            });
+            let rows: Vec<Vec<rusqlite::types::Value>> =
+                rows.unwrap().collect::<Result<_, _>>().unwrap();
+            rows
+        };
+        let before = ["jobs", "job_files"].map(|table| rows(&connection, table));
+        assert_eq!(before.each_ref().map(Vec::len), [2, 2]);
+        drop(connection);
+
+        let connection = Database::open(&path).unwrap().connection;
+        let after = ["jobs", "job_files"].map(|table| rows(&connection, table));
+        assert_eq!(after, before);
+        let add = |sql| connection.execute(sql, []);
+        add("INSERT INTO jobs (kind, name, started_at) VALUES ('make', 'a', '2026-12-28T10:00:00Z')")
+            .unwrap();
+        add("INSERT INTO job_files (job, result) VALUES (10, 'done')").unwrap();
+        add("INSERT INTO job_files (job, result) VALUES (11, 'done')").unwrap_err();
     }
 
     #[test]

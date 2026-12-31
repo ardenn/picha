@@ -148,6 +148,21 @@ card. Cards are mixed: old photos stay on them, and not every photo was worth up
 
 - If Immich can't be asked, the dialog says why and offers to import anyway.
 
+### D10 — A recipe makes a new file, and never changes the original
+
+A recipe turns a video into a new photo or video, with a few choices and no timeline. It belongs in Picha only if it
+serves getting a recording into Immich.
+
+- "Save Frame" makes a photo. "Make Video…" makes a copy at 1×, 4×, 8× (the default), 15× or 30×, with or without
+  telemetry on top. Telemetry is only offered for a video with GPS.
+- The new file goes to the library, beside the original if that is there, and takes over its time and place.
+- It is left out of uploads until the user includes it, as it has to be watched first to tell whether it is worth it.
+- Speeding up drops frames and never mixes them, as that blurs everything that moves. A faster video has no sound.
+- `made_files` records what each was made from, by contents, and how. Changing the metadata of either keeps the link.
+- Each video is made from one file. The chapters of a long recording aren't joined, as smaller videos are easier to
+  work with.
+- Files that belong together keep a tile each, with a mark, and the details panel lists the others.
+
 ## Design
 
 ### Design language

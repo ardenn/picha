@@ -31,7 +31,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    const NAMES: [(Self, &str); 10] = [
+    const NAMES: [(Self, &str); 11] = [
         (Self::All, "all"),
         (Self::New, "new"),
         (Self::NoLocation, "no-location"),
@@ -39,6 +39,7 @@ impl Filter {
         (Self::Matched, "matched"),
         (Self::LeftOut, "left-out"),
         (Self::Withheld(Withheld::ByUser), "by-user"),
+        (Self::Withheld(Withheld::Made), "made"),
         (Self::Withheld(Withheld::PassedOver), "passed-over"),
         (Self::Withheld(Withheld::Deleted), "deleted"),
         (Self::Withheld(Withheld::Changed), "changed"),
@@ -304,6 +305,7 @@ fn withheld_label(withheld: Withheld) -> &'static str {
         Withheld::Changed => "Changed after upload",
         Withheld::PassedOver => "Passed over",
         Withheld::ByUser => "Left out by you",
+        Withheld::Made => "Made by Picha",
     }
 }
 

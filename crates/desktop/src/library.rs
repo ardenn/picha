@@ -1081,7 +1081,10 @@ impl Library {
         };
         let is_left_out = |marks: &&Marks| {
             let reason = marks.reason.get();
-            matches!(reason, Some(Withheld::PassedOver | Withheld::ByUser))
+            matches!(
+                reason,
+                Some(Withheld::PassedOver | Withheld::ByUser | Withheld::Made)
+            )
         };
         let to_upload = self.selected_to_upload();
         let first_reason = to_upload.first().and_then(|(_, marks)| marks.reason.get());

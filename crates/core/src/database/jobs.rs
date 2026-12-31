@@ -50,6 +50,8 @@ pub enum LeftOut {
     PassedOver,
     /// The user left it out by hand.
     ByUser,
+    /// Picha made it from another file, and the user hadn't included it.
+    Made,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +315,7 @@ const LEFT_OUT: Names<LeftOut> = &[
     (LeftOut::Changed, "changed"),
     (LeftOut::PassedOver, "passed_over"),
     (LeftOut::ByUser, "by_user"),
+    (LeftOut::Made, "made"),
 ];
 
 fn name_of<T: Copy + PartialEq>(names: Names<T>, value: T) -> &'static str {
