@@ -68,11 +68,11 @@ impl Report {
         let size = (bytes > 0).then(|| format_size(bytes).to_string());
         let duration = self.job.duration;
         let time = duration.map(|duration| format!("took {}", took(duration)));
-        // A change to metadata reads each file several times, so its speed would say little.
-        let is_transfer = matches!(self.job.kind, JobKind::Import | JobKind::Upload);
+        // The others also read files that they don't count, or several times, so their speed would say little.
+        let is_upload = self.job.kind == JobKind::Upload;
         let speed = duration
             .and_then(|duration| bytes.checked_div(duration.as_secs()))
-            .filter(|speed| is_transfer && *speed > 0)
+            .filter(|speed| is_upload && *speed > 0)
             .map(|speed| format!("{}/s on average", format_size(speed)));
         let parts = [size, time, speed];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -341,10 +341,12 @@ mod tests {
                 .replace('\u{a0}', " ")
         };
         assert_eq!(
-            numbers(job(JobKind::Import)),
+            numbers(job(JobKind::Upload)),
             "7.3 GB · took 6 min 32 s · 18.6 MB/s on average"
         );
-        assert_eq!(numbers(job(JobKind::Edit)), "7.3 GB · took 6 min 32 s");
+        for kind in [JobKind::Import, JobKind::Edit] {
+            assert_eq!(numbers(job(kind)), "7.3 GB · took 6 min 32 s");
+        }
         let quick = Job {
             duration: Some(Duration::ZERO),
             bytes: 0,

@@ -153,9 +153,13 @@ impl Compared {
 
     /// Whether an imported file can be uploaded, and by itself. `copies` are in Immich already.
     fn is_for_upload(&self, path: &Path) -> bool {
-        let is_sidecar = MediaKind::from_path(path) == Some(MediaKind::Sidecar);
+        !is_sidecar(path) && !self.is_left_out(path)
+    }
+
+    /// Whether an imported file stays out of uploads.
+    fn is_left_out(&self, path: &Path) -> bool {
         let sets = [&self.copies, &self.passed_over, &self.left_out];
-        !is_sidecar && !sets.iter().any(|set| set.contains(path))
+        !is_sidecar(path) && sets.iter().any(|set| set.contains(path))
     }
 
     /// Whether nothing is to be imported, and it is only about files that the user doesn't want.
@@ -184,6 +188,8 @@ pub struct Summary {
     /// How many of those are there to be uploaded. That leaves out sidecars, and what isn't uploaded by itself. Stays 0 in
     /// a preview.
     pub for_upload: usize,
+    /// How many of those are photos and videos that aren't uploaded by themselves.
+    pub left_out: usize,
     pub skipped: usize,
     /// How many of those that were skipped the user didn't want, as this import was told.
     pub declined: usize,
@@ -341,6 +347,10 @@ fn run(
         .end(database, result, |summary| summary.is_cancelled)
 }
 
+fn is_sidecar(path: &Path) -> bool {
+    MediaKind::from_path(path) == Some(MediaKind::Sidecar)
+}
+
 /// What the user calls a source, or the name of its folder if it isn't saved as one.
 fn source_name(database: &Database, folder: &Path) -> Result<String, DatabaseError> {
     let sources = database.sources()?;
@@ -408,6 +418,7 @@ fn import_sets(
                 Mode::Import(compared) => {
                     let path = copy.from.clone();
                     let is_for_upload = compared.is_for_upload(&path);
+                    let is_left_out = compared.is_left_out(&path);
                     progress.report(ImportEvent::Importing { path });
                     let on_step = |step| {
                         let can_stop = progress.copied(step, size);
@@ -427,6 +438,7 @@ fn import_sets(
                     let is_imported = matches!(event, ImportEvent::Imported { .. });
                     is_begun |= is_imported;
                     progress.summary.for_upload += usize::from(is_imported && is_for_upload);
+                    progress.summary.left_out += usize::from(is_imported && is_left_out);
                     event
                 }
                 Mode::Preview => ImportEvent::Planned {
@@ -863,6 +875,7 @@ mod tests {
         Summary {
             imported,
             for_upload: imported,
+            left_out: 0,
             skipped,
             declined: 0,
             failed,
@@ -1277,8 +1290,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (result.imported, result.for_upload, result.declined),
-            (4, 1, 1)
+            (
+                result.imported,
+                result.for_upload,
+                result.left_out,
+                result.declined
+            ),
+            (4, 1, 2, 1)
         );
         let withheld = ["a.jpg", "b.jpg", "c.jpg"].map(|name| {
             let photos = setup.photos();

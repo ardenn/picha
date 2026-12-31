@@ -96,6 +96,8 @@ pub struct JobRow {
     /// How fast an import or upload goes, and how long the rest will take. Only changes once a second, or it couldn't be read.
     speed: Option<String>,
     time_left: Option<String>,
+    /// How many files of an import are ready to upload, if that isn't all of them.
+    for_upload: Option<String>,
     /// Sends `Input::Tick` every second while an import or upload is running.
     clock: Option<glib::SourceId>,
     started: Instant,
@@ -177,6 +179,11 @@ impl From<Result<(), OverlayError>> for Outcome {
 #[derive(Debug)]
 pub enum Input {
     Import(ImportEvent),
+    /// How many of the imported files are there to be uploaded, and how many aren't.
+    ForUpload {
+        ready: usize,
+        left_out: usize,
+    },
     Sync(SyncEvent),
     Edit(EditEvent),
     /// How much of a video has been made, from 0 to 1.
@@ -597,6 +604,7 @@ impl Component for JobRow {
             retries: Retries::None,
             speed: None,
             time_left: None,
+            for_upload: None,
             clock,
             started: Instant::now(),
             report: None,
@@ -620,6 +628,9 @@ impl Component for JobRow {
     ) {
         match input {
             Input::Import(event) => self.advance(&sender, |progress| progress.apply_import(event)),
+            Input::ForUpload { ready, left_out } => {
+                self.for_upload = upload_counts(ready, left_out);
+            }
             Input::Sync(event) => self.advance(&sender, |progress| progress.apply_sync(event)),
             Input::Edit(event) => {
                 if let EditEvent::Written {
@@ -892,7 +903,12 @@ impl JobRow {
     /// How much was copied, or is left to upload, how fast that goes, and how many files were skipped.
     fn numbers(&self) -> String {
         if let Some(report) = &self.report {
-            return report.numbers();
+            let numbers = report.numbers();
+            return match &self.for_upload {
+                Some(counts) if numbers.is_empty() => counts.clone(),
+                Some(counts) => format!("{counts}\n{numbers}"),
+                None => numbers,
+            };
         }
         let copied = self
             .progress
@@ -1078,6 +1094,10 @@ fn rest(elapsed: Duration, done: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(elapsed.as_secs_f64() * (1.0 - done) / done).ok()
 }
 
+fn upload_counts(ready: usize, left_out: usize) -> Option<String> {
+    (left_out > 0).then(|| format!("{ready} ready to upload · {left_out} left out of uploads"))
+}
+
 /// Says how long a job will take, as roughly as it is known.
 fn time_left(left: Duration) -> String {
     let minutes = (left.as_secs() + 30) / 60;
@@ -1102,6 +1122,15 @@ mod tests {
             ..summary
         };
         assert_eq!(Outcome::from(Ok(summary)), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn says_what_is_left_out_of_uploads() {
+        assert_eq!(upload_counts(9, 0), None);
+        assert_eq!(
+            upload_counts(4, 5).unwrap(),
+            "4 ready to upload · 5 left out of uploads"
+        );
     }
 
     #[test]

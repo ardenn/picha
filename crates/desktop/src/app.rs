@@ -1602,6 +1602,11 @@ impl App {
         let imported = result.as_ref().map_or(0, |summary| summary.imported);
         let declined = result.as_ref().map_or(0, |summary| summary.declined);
         let for_upload = result.as_ref().map_or(0, |summary| summary.for_upload);
+        let left_out = result.as_ref().map_or(0, |summary| summary.left_out);
+        self.tell_running_job(job_row::Input::ForUpload {
+            ready: for_upload,
+            left_out,
+        });
         let is_decline =
             matches!(&self.job, Some(Job::ImportOnly(_, compared)) if compared.only_declines());
         if is_open {
