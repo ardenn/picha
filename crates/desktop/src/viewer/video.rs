@@ -440,9 +440,10 @@ fn follow(player: &Player, sender: &ComponentSender<Video>) {
             }
         }
     });
-    // The bindings have no function for this signal, as they don't know the types of its arguments.
+    // The bindings have no function for this signal, as they don't know the types of its arguments. The last to use the
+    // player can be one of its own threads, which then drops this closure. `connect_local` would panic there.
     let sender = sender.clone();
-    player.connect_local("error", false, move |arguments| {
+    player.connect("error", false, move |arguments| {
         let error = arguments
             .get(1)
             .and_then(|argument| argument.get::<glib::Error>().ok());
@@ -728,22 +729,23 @@ mod tests {
                 glib::MainContext::default().iteration(false);
             }
         };
-        for round in 0..20 {
+        for round in 0..40 {
             let video = Video::builder().launch(()).detach();
             window.set_content(Some(video.widget()));
             video.emit(Input::Open(path.clone()));
             let start = Instant::now();
-            while video.model().position < 0.2 {
+            while video.model().position < 0.1 {
                 glib::MainContext::default().iteration(false);
                 assert!(start.elapsed().as_secs() < 15, "plays");
             }
             // Lets the player report something that isn't handled before the video is closed.
-            std::thread::sleep(Duration::from_millis(100 + round));
-            let player = video.model().player.clone();
+            std::thread::sleep(Duration::from_millis(20 + 3 * round));
+            // Doesn't keep the player, so that whichever thread is the last to use it has to clean it up.
+            let player = video.model().player.downgrade();
             window.set_content(None::<&gtk::Widget>);
             drop(video);
-            run_for(Duration::from_millis(200));
-            assert_ne!(player.state(), PlayerState::Playing);
+            run_for(Duration::from_millis(300));
+            assert!(player.upgrade().is_none(), "the player is gone");
         }
     }
 
