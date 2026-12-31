@@ -405,8 +405,15 @@ impl Component for SourcePage {
         actions.add_action(&compare);
         root.insert_action_group("source", Some(&actions));
         let import_menu = gio::Menu::new();
-        import_menu.append(Some("Import and Upload"), Some("source.import-and-upload"));
-        import_menu.append(Some("Compare with Immich…"), Some("source.compare"));
+        // Sections are drawn with a line between them.
+        for (label, action) in [
+            ("Compare with Immich…", "source.compare"),
+            ("Import and Upload", "source.import-and-upload"),
+        ] {
+            let section = gio::Menu::new();
+            section.append(Some(label), Some(action));
+            import_menu.append_section(None, &section);
+        }
 
         let model = SourcePage {
             import_and_upload,
