@@ -24,7 +24,7 @@
   </description>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/ardenn/picha/0b60b1c5d079f72f7548a232fcc46a0750776ff4/docs/screenshots/gopro.webp</image>
+      <image>https://raw.githubusercontent.com/ardenn/picha/c365a3f57bd97ec892f2ceb74bbf5ce4102c31bd/docs/screenshots/gopro.webp</image>
       <caption>A GoPro video beside a map and charts</caption>
     </screenshot>
     <screenshot>
@@ -58,6 +58,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-31">
+      <description>
+        <p>Make shorter videos from long ones, ready to upload.</p>
+        <ul>
+          <li>Make a video that plays 4, 8, 15 or 30 times as fast, with or without its telemetry on top</li>
+          <li>Find new videos in the library, beside their originals and with their time, place and camera</li>
+          <li>Try another speed, and have it replace the earlier video</li>
+          <li>See which files belong together: a video with what was made from it, and the chapters of a recording</li>
+          <li>Look up the videos that were made in the history</li>
+          <li>Keep more of a video's metadata in saved frames, such as its title and tags</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-31">
       <description>
         <p>More control over what is imported and uploaded, and a record of what happened to it.</p>

@@ -435,11 +435,6 @@ Roughly in this order, without dates or promises.
 
 **Next**
 
-- Speeding up a video before it is uploaded, and adding copies with telemetry to the library
-- Showing which files belong together, such as the parts of a long GoPro recording
-
-**Later**
-
 - A Flatpak that updates by itself
 
 **Further ahead**
